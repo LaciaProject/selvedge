@@ -60,6 +60,7 @@ test("a secret is added and deleted", async ({ page }, info) => {
   await page.getByRole("button", { name: tr(info, "workers.deleteSecret", { name }) }).click();
   await page.getByRole("dialog").getByRole("textbox").fill(name);
   await page.getByRole("dialog").getByRole("button", { name: tr(info, "confirm.delete", { kind: tr(info, "kinds.secret") }) }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("cell", { name, exact: true })).toHaveCount(0);
 });
 
@@ -101,6 +102,7 @@ test("files are uploaded to R2, listed and deleted", async ({ page }, info) => {
   await page.getByRole("button", { name: tr(info, "r2.deleteObject", { name }) }).click();
   await page.getByRole("dialog").getByRole("textbox").fill(name);
   await page.getByRole("dialog").getByRole("button", { name: tr(info, "confirm.delete", { kind: tr(info, "kinds.object") }) }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByText(name)).toHaveCount(0);
 });
 
@@ -136,6 +138,7 @@ test("a token is created, works, and is revoked", async ({ page }, info) => {
   await page.getByRole("button", { name: tr(info, "settings.revoke", { name }) }).click();
   await page.getByRole("dialog").getByRole("textbox").fill(name);
   await page.getByRole("dialog").getByRole("button", { name: tr(info, "settings.revokeButton") }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("cell", { name, exact: true })).toHaveCount(0);
   expect((await apiCall(`/accounts/${env.account}/workers/scripts`, { token: value! })).status).toBe(401);
 });

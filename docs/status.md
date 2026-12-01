@@ -1,6 +1,6 @@
 # 项目进度、功能与局限
 
-截至 2026-11-17。
+截至 2026-12-01。
 
 Selvedge 是一个开源、高可用、兼容 Cloudflare Workers 的平台：用 `wrangler` 部署的 Worker 不用改代码，就能在自己的 Kubernetes 集群上运行。规划中的主要产品都已实现，并通过了单节点、多 runner 集群和 3 可用区 Kubernetes 高可用测试。设计细节见 [RFC 0001](rfcs/0001-architecture.md)，逐项兼容性差异见 [compatibility.md](compatibility.md)。
 
@@ -14,7 +14,7 @@ Selvedge 是一个开源、高可用、兼容 Cloudflare Workers 的平台：用
 
 ## 当前进度
 
-最新发布是 v0.3.3：镜像 `ghcr.io/laciaproject/selvedge:0.3.3`，Helm chart `oci://ghcr.io/laciaproject/charts/selvedge`。它在 v0.3.2 的基础上让 runner 向 API 拉取配置的 GET 请求在连接失败、超时或复用的连接被关闭时重试，API 滚动重启时 runner 不再偶发拿不到 Worker 的配置。v0.3.2 修复了 v0.3.1 及更早版本的一个问题：镜像里没有 `kill` 程序，runner 停止 workerd 进程时 SIGTERM 发不出去，所以部署新版本、闲置回收和 runner 停止时，旧进程都要过 30 秒才被强杀，Durable Object 没有交接，那一刻发往这些对象的请求会失败。v0.3.2 还让 API 和数据服务停止时先继续接受连接 5 秒，组件之间的长连接在应答前被关闭时重发无请求体的请求，并把 workerd 升到 1.20261116.1。v0.3.1 在 v0.3.0 的基础上让网关停止时先排空、启动时等加载完路由并看到健康的 runner 才接流量，滚动升级网关不再丢请求（新增 chart 参数 `gateway.drainDelaySeconds`），并加了 DO 故障注入测试和从上一个发布版本升级的测试。v0.3.0 在 v0.2.0（Containers）的基础上加了容器安全加固、任意信号、内置镜像仓库的垃圾回收，以及 workerd 进程死掉后 Durable Object 不到 1 秒就转移。第一个发布版本是 v0.1.1（`v0.1.0` 标签的发布因镜像路径大小写问题失败，没有产出任何制品）。代码分 53 个 PR 依次合并进 `main`，每个 PR 合并前都通过了 CI。
+最新发布是 v0.4.0：镜像 `ghcr.io/laciaproject/selvedge:0.4.0`，Helm chart `oci://ghcr.io/laciaproject/charts/selvedge`。它在 v0.3.3 的基础上新增了 Web 管理控制台（RFC 0003，基于 Cloudflare 开源的 Kumo 组件，支持中英文、独立域名与端口、标准 OIDC 单点登录和 API token 登录，覆盖 Workers、KV、D1、R2、Queues、Workflows、Durable Objects、Containers 以及账号成员与平台管理）、面向 Prometheus 指标的 Grafana 监控面板（含 Helm ConfigMap 模板），并将 workerd 升到 1.20261129.1。v0.3.3 在 v0.3.2 的基础上让 runner 向 API 拉取配置的 GET 请求在连接失败、超时或复用的连接被关闭时重试，API 滚动重启时 runner 不再偶发拿不到 Worker 的配置。v0.3.2 修复了 v0.3.1 及更早版本的一个问题：镜像里没有 `kill` 程序，runner 停止 workerd 进程时 SIGTERM 发不出去，所以部署新版本、闲置回收和 runner 停止时，旧进程都要过 30 秒才被强杀，Durable Object 没有交接，那一刻发往这些对象的请求会失败。v0.3.2 还让 API 和数据服务停止时先继续接受连接 5 秒，组件之间的长连接在应答前被关闭时重发无请求体的请求，并把 workerd 升到 1.20261116.1。v0.3.1 在 v0.3.0 的基础上让网关停止时先排空、启动时等加载完路由并看到健康的 runner 才接流量，滚动升级网关不再丢请求（新增 chart 参数 `gateway.drainDelaySeconds`），并加了 DO 故障注入测试和从上一个发布版本升级的测试。v0.3.0 在 v0.2.0（Containers）的基础上加了容器安全加固、任意信号、内置镜像仓库的垃圾回收，以及 workerd 进程死掉后 Durable Object 不到 1 秒就转移。第一个发布版本是 v0.1.1（`v0.1.0` 标签的发布因镜像路径大小写问题失败，没有产出任何制品）。代码分 60 个 PR 依次合并进 `main`，每个 PR 合并前都通过了 CI。
 
 | PR | 内容 |
 | --- | --- |
@@ -69,12 +69,20 @@ Selvedge 是一个开源、高可用、兼容 Cloudflare Workers 的平台：用
 | [#56](https://github.com/LaciaProject/selvedge/pull/56) | v0.3.2 |
 | [#57](https://github.com/LaciaProject/selvedge/pull/57) | runner 向 API 发的 GET 在连接失败、超时或长连接被关闭时重试（最多 4 次） |
 | [#59](https://github.com/LaciaProject/selvedge/pull/59) | v0.3.3 |
+| [#60](https://github.com/LaciaProject/selvedge/pull/60) | workerd 升级脚本不再改动发布说明里的历史版本号 |
+| [#62](https://github.com/LaciaProject/selvedge/pull/62) | workerd 1.20261117.1 |
+| [#63](https://github.com/LaciaProject/selvedge/pull/63) | RFC 0003：Web 管理控制台（Kumo、独立域名、标准 OIDC、中英文） |
+| [#64](https://github.com/LaciaProject/selvedge/pull/64) | Grafana 监控面板（RFC 0003 P0）：覆盖 Prometheus 指标，含生成脚本、promtool 校验与 Helm ConfigMap |
+| [#65](https://github.com/LaciaProject/selvedge/pull/65) | Web 管理控制台：实现 RFC 0003，含后端会话/OIDC、中英文 Kumo 前端、Helm/Docker、Playwright 与 Dex 端到端测试 |
+| [#78](https://github.com/LaciaProject/selvedge/pull/78) | workerd 1.20261129.1 |
+| [#82](https://github.com/LaciaProject/selvedge/pull/82) | v0.4.0 |
 
 CI 包含以下几项，测试都由真实的 `wrangler` 和 AWS SDK 发起请求：
 
-- `rust`：单元测试；
-- `e2e`：单节点、双 runner 集群、root 模式（每个账号切换到独立用户运行）、开启 mTLS 的集群；
-- `kind-ha`：3 可用区 Kubernetes 高可用测试；
+- `rust`：单元测试，以及 Grafana 面板生成一致性与 `promtool` 查询校验；
+- `dash`：Web 控制台的 TypeScript 类型检查、ESLint、中英文文案完整性、Vitest 单元测试、构建与首屏体积上限校验；
+- `e2e`：单节点、双 runner 集群、root 模式（每个账号切换到独立用户运行）、开启 mTLS 的集群，以及基于 Playwright 和 Dex 的 Web 控制台端到端测试；
+- `kind-ha`：3 可用区 Kubernetes 高可用测试（含 API 滚动重启期间控制台会话保持）；
 - `kind-containers`：容器跑在 Kata 虚拟机里的 Kubernetes 测试，覆盖镜像推送和拉取、出站隔离、NetworkPolicy、随 runner 回收。单节点的 Docker 版容器测试在 `e2e` 里；
 - `kind-chaos`：DO 在故障下的一致性。客户端不停地对几十个 DO 追加和读取，同时用 Chaos Mesh 和 kubectl 依次让 runner 崩溃、杀 workerd、把一个 runner 和对象存储或其他 runner 隔开、让对象存储变慢丢包、把一个 runner 的时钟调快或调慢 30 秒、滚动重启，最后检查整段历史是否线性一致。每天的 workerd 更新也会跑它；
 - `kind-upgrade`：先装上一个发布版本（GHCR 上的 chart 和镜像），写入各类数据（KV、密钥、R2、DO 存储、D1、队列积压、等待事件的 Workflow、静态资源），然后在压测下 `helm upgrade` 到当前代码，检查数据都在、升级后能继续部署，再滚动重启新版本的网关、数据服务和 API，要求一个请求都不失败。
@@ -123,7 +131,7 @@ Cloudflare Workers 的核心产品都已可用。把 `CLOUDFLARE_API_BASE_URL` �
 
 **可观测性**
 
-- 每个组件在单独的端口上提供 Prometheus 指标，Helm 默认开启：请求数和延迟、runner 健康、连接复用、账号进程的启动和停止原因（含内存超限和卡死）、进程崩溃、CPU 降权、各类绑定调用。指标不带账号 id，序列数不随租户增长。详见 [metrics.md](metrics.md)。
+- 每个组件在单独的端口上提供 Prometheus 指标，Helm 默认开启：请求数和延迟、runner 健康、连接复用、账号进程的启动和停止原因（含内存超限和卡死）、进程崩溃、CPU 降权、各类绑定调用。指标不带账号 id，序列数不随租户增长；配套提供开箱即用的 Grafana 面板（可经 Helm `metrics.grafanaDashboard.enabled` 生成 ConfigMap）。详见 [metrics.md](metrics.md)。
 
 **安全与隔离**
 

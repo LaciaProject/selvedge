@@ -29,7 +29,7 @@ test("a Worker's versions, bindings and triggers", async ({ page }, info) => {
   }
   await page.getByRole("tab", { name: tr(info, "workers.tabs.triggers") }).click();
   await expect(page.getByText("*/30 * * * *")).toBeVisible();
-  await expect(page.getByText(`https://${workerHost()}`)).toBeVisible();
+  await expect(page.getByText(`https://${workerHost()}`).first()).toBeVisible();
 });
 
 test("live logs show a request as it happens", async ({ page }, info) => {

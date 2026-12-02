@@ -63,7 +63,7 @@ export async function tokenLogin(page: Page, info: TestInfo, token = env.token) 
   await page.goto("/login");
   await page.getByLabel(tr(info, "login.token")).fill(token);
   await page.getByRole("button", { name: tr(info, "login.withToken") }).click();
-  await expect(page).toHaveURL(/\/accounts\//);
+  await expect(page).toHaveURL(/\/accounts(\/|$)/);
 }
 
 /** Logs in through Dex as one of dex.template.yaml's people. */

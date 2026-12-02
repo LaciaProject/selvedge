@@ -27,7 +27,7 @@ pub fn routes() -> Router<State> {
         .route("/client/v4/accounts/{account}/workers/tails/by-consumer/{script}", get(tail_producers))
         .route(
             "/client/v4/accounts/{account}/workers/scripts/{script}/settings",
-            get(settings).patch(settings),
+            get(settings).patch(patch_settings),
         )
         .route(
             "/client/v4/accounts/{account}/workers/scripts/{script}/secrets",
@@ -260,88 +260,9 @@ pub(super) async fn create_version(
         return Err(ApiError::bad_request("compatibility_date must be YYYY-MM-DD"));
     }
 
-    let mut bindings = Vec::new();
-    let mut secrets = Vec::new();
-    // The deployed version's bindings, for `inherit` (loaded on first use).
-    let mut deployed: Option<Vec<Binding>> = None;
-    for raw in &meta.bindings {
-        // `{"type": "inherit", "name"}` keeps the deployed version's binding of
-        // that name; wrangler sends it for resources it finds already bound.
-        if raw.get("type").and_then(serde_json::Value::as_str) == Some("inherit") {
-            let name = raw
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| ApiError::bad_request("an `inherit` binding needs `name`"))?;
-            if deployed.is_none() {
-                deployed = Some(state.db.current_bindings(&id, script).await?.unwrap_or_default());
-            }
-            let b = deployed.iter().flatten().find(|b| b.name() == name).cloned().ok_or_else(|| {
-                ApiError::bad_request(format!(
-                    "binding `{name}` cannot be inherited: the deployed version has no binding of that name"
-                ))
-            })?;
-            if bindings.iter().any(|x: &Binding| x.name() == name) {
-                return Err(ApiError::bad_request(format!("duplicate binding `{name}`")));
-            }
-            bindings.push(b);
-            continue;
-        }
-        let mut b = Binding::parse(raw).map_err(ApiError::bad_request)?;
-        if bindings.iter().any(|x: &Binding| x.name() == b.name()) {
-            return Err(ApiError::bad_request(format!("duplicate binding `{}`", b.name())));
-        }
-        match &mut b {
-            Binding::SecretText { name, text } => {
-                if let Some(t) = text.take() {
-                    secrets.push((name.clone(), t));
-                }
-            }
-            Binding::KvNamespace { namespace_id, .. } => {
-                if state.db.kv_namespace_owned(&id, namespace_id).await?.is_none() {
-                    return Err(ApiError::bad_request(format!("KV namespace `{namespace_id}` not found")));
-                }
-            }
-            Binding::Service { service, .. } => {
-                validate_script_name(service).map_err(|e| ApiError::bad_request(e.to_string()))?;
-            }
-            Binding::Queue { queue_name, .. } => {
-                if state.db.queue(&id, queue_name).await?.is_none() {
-                    return Err(ApiError::bad_request(format!("Queue `{queue_name}` not found")));
-                }
-            }
-            Binding::D1 { id: db, .. } => {
-                if state.db.d1_database(&id, db).await?.is_none_or(|d| d.id != *db) {
-                    return Err(ApiError::bad_request(format!("D1 database `{db}` not found")));
-                }
-            }
-            Binding::R2Bucket { bucket_name, .. } => {
-                if state.db.r2_bucket(&id, bucket_name).await?.is_none() {
-                    return Err(ApiError::bad_request(format!("R2 bucket `{bucket_name}` not found")));
-                }
-            }
-            Binding::Workflow { workflow_name, class_name, script_name, .. } => {
-                if !selvedge_core::model::valid_workflow_name(workflow_name) {
-                    return Err(ApiError::bad_request(format!("invalid workflow name `{workflow_name}`")));
-                }
-                if class_name.is_empty() {
-                    return Err(ApiError::bad_request("a `workflow` binding needs `class_name`"));
-                }
-                if let Some(s) = script_name {
-                    validate_script_name(s).map_err(|e| ApiError::bad_request(e.to_string()))?;
-                }
-            }
-            Binding::Assets { .. } => {
-                if assets.is_none() && !meta.keep_assets {
-                    return Err(ApiError::bad_request("an `assets` binding needs assets in the upload"));
-                }
-                if bindings.iter().any(|x: &Binding| matches!(x, Binding::Assets { .. })) {
-                    return Err(ApiError::bad_request("a Worker can have only one `assets` binding"));
-                }
-            }
-            _ => {}
-        }
-        bindings.push(b);
-    }
+    let (bindings, secrets) =
+        parse_and_validate_bindings(state, &id, script, &meta.bindings, assets.is_some() || meta.keep_assets)
+            .await?;
 
     let mut modules = Vec::new();
     for (name, kind, bytes) in parts {
@@ -370,6 +291,98 @@ pub(super) async fn create_version(
         .await?;
     meta.compatibility_date = Some(compatibility_date);
     Ok((version, info, meta))
+}
+
+async fn parse_and_validate_bindings(
+    state: &State,
+    id: &AccountId,
+    script: &str,
+    raw_bindings: &[Value],
+    allow_assets: bool,
+) -> ApiResult<(Vec<Binding>, Vec<(String, String)>)> {
+    let mut bindings = Vec::new();
+    let mut secrets = Vec::new();
+    // The deployed version's bindings, for `inherit` (loaded on first use).
+    let mut deployed: Option<Vec<Binding>> = None;
+    for raw in raw_bindings {
+        // `{"type": "inherit", "name"}` keeps the deployed version's binding of
+        // that name; wrangler sends it for resources it finds already bound.
+        if raw.get("type").and_then(serde_json::Value::as_str) == Some("inherit") {
+            let name = raw
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ApiError::bad_request("an `inherit` binding needs `name`"))?;
+            if deployed.is_none() {
+                deployed = Some(state.db.current_bindings(id, script).await?.unwrap_or_default());
+            }
+            let b = deployed.iter().flatten().find(|b| b.name() == name).cloned().ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "binding `{name}` cannot be inherited: the deployed version has no binding of that name"
+                ))
+            })?;
+            if bindings.iter().any(|x: &Binding| x.name() == name) {
+                return Err(ApiError::bad_request(format!("duplicate binding `{name}`")));
+            }
+            bindings.push(b);
+            continue;
+        }
+        let mut b = Binding::parse(raw).map_err(ApiError::bad_request)?;
+        if bindings.iter().any(|x: &Binding| x.name() == b.name()) {
+            return Err(ApiError::bad_request(format!("duplicate binding `{}`", b.name())));
+        }
+        match &mut b {
+            Binding::SecretText { name, text } => {
+                if let Some(t) = text.take() {
+                    secrets.push((name.clone(), t));
+                }
+            }
+            Binding::KvNamespace { namespace_id, .. } => {
+                if state.db.kv_namespace_owned(id, namespace_id).await?.is_none() {
+                    return Err(ApiError::bad_request(format!("KV namespace `{namespace_id}` not found")));
+                }
+            }
+            Binding::Service { service, .. } => {
+                validate_script_name(service).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            }
+            Binding::Queue { queue_name, .. } => {
+                if state.db.queue(id, queue_name).await?.is_none() {
+                    return Err(ApiError::bad_request(format!("Queue `{queue_name}` not found")));
+                }
+            }
+            Binding::D1 { id: db, .. } => {
+                if state.db.d1_database(id, db).await?.is_none_or(|d| d.id != *db) {
+                    return Err(ApiError::bad_request(format!("D1 database `{db}` not found")));
+                }
+            }
+            Binding::R2Bucket { bucket_name, .. } => {
+                if state.db.r2_bucket(id, bucket_name).await?.is_none() {
+                    return Err(ApiError::bad_request(format!("R2 bucket `{bucket_name}` not found")));
+                }
+            }
+            Binding::Workflow { workflow_name, class_name, script_name, .. } => {
+                if !selvedge_core::model::valid_workflow_name(workflow_name) {
+                    return Err(ApiError::bad_request(format!("invalid workflow name `{workflow_name}`")));
+                }
+                if class_name.is_empty() {
+                    return Err(ApiError::bad_request("a `workflow` binding needs `class_name`"));
+                }
+                if let Some(s) = script_name {
+                    validate_script_name(s).map_err(|e| ApiError::bad_request(e.to_string()))?;
+                }
+            }
+            Binding::Assets { .. } => {
+                if !allow_assets {
+                    return Err(ApiError::bad_request("an `assets` binding needs assets in the upload"));
+                }
+                if bindings.iter().any(|x: &Binding| matches!(x, Binding::Assets { .. })) {
+                    return Err(ApiError::bad_request("a Worker can have only one `assets` binding"));
+                }
+            }
+            _ => {}
+        }
+        bindings.push(b);
+    }
+    Ok((bindings, secrets))
 }
 
 fn is_date(s: &str) -> bool {
@@ -450,6 +463,94 @@ async fn settings(
         .await?
         .ok_or_else(|| ApiError::not_found("This Worker does not exist on your account."))?;
     Ok(ok(json!({ "bindings": bindings, "logpush": false, "tail_consumers": [] })))
+}
+
+#[derive(Deserialize)]
+struct PatchSettingsBody {
+    bindings: Option<Vec<Value>>,
+    compatibility_date: Option<String>,
+    compatibility_flags: Option<Vec<String>>,
+}
+
+/// Updates a Worker's non-secret bindings and/or runtime compatibility settings
+/// when given a JSON body; falls back to returning current settings otherwise
+/// (preserving wrangler's compatibility).
+async fn patch_settings(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, script)): Path<(String, String)>,
+    headers: http::HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let id = script_access(&state, &caller, &account, &script).await?;
+    let is_json = headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| {
+        ct.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if !is_json || body.is_empty() {
+        let bindings = state
+            .db
+            .current_bindings(&id, &script)
+            .await?
+            .ok_or_else(|| ApiError::not_found("This Worker does not exist on your account."))?;
+        return Ok(ok(json!({ "bindings": bindings, "logpush": false, "tail_consumers": [] })));
+    }
+    let patch: PatchSettingsBody =
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")))?;
+    let (main_module, modules) = state
+        .db
+        .current_modules(&id, &script)
+        .await?
+        .ok_or_else(|| ApiError::not_found("This Worker does not exist on your account."))?;
+    let (cur_date, cur_flags) = state.db.current_compat(&id, &script).await?;
+    let compatibility_date = match patch.compatibility_date {
+        Some(d) => {
+            if !is_date(&d) {
+                return Err(ApiError::bad_request("compatibility_date must be YYYY-MM-DD"));
+            }
+            d
+        }
+        None => cur_date,
+    };
+    let compatibility_flags = match patch.compatibility_flags {
+        Some(flags) => {
+            if let Some(f) = flags.iter().find(|f| selvedge_workerd::is_experimental_flag(f)) {
+                return Err(ApiError::bad_request(format!(
+                    "compatibility flag `{f}` is experimental in workerd and cannot be used on Selvedge"
+                )));
+            }
+            flags
+        }
+        None => cur_flags,
+    };
+    let (bindings, secrets) = match patch.bindings {
+        Some(raw) => parse_and_validate_bindings(&state, &id, &script, &raw, true).await?,
+        None => {
+            let cur = state.db.current_bindings(&id, &script).await?.unwrap_or_default();
+            (cur, Vec::new())
+        }
+    };
+    state
+        .db
+        .put_version(
+            &state.secrets,
+            &id,
+            &script,
+            NewVersion {
+                main_module,
+                compatibility_date,
+                compatibility_flags,
+                modules,
+                bindings,
+                keep_bindings: vec!["secret_text".to_owned()],
+                secrets,
+                assets: None,
+                keep_assets: true,
+            },
+            true,
+        )
+        .await?;
+    let updated = state.db.current_bindings(&id, &script).await?.unwrap_or_default();
+    Ok(ok(json!({ "bindings": updated, "logpush": false, "tail_consumers": [] })))
 }
 
 #[derive(Deserialize)]

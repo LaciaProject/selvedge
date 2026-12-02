@@ -17,7 +17,7 @@ pub fn routes() -> Router<State> {
         .route("/client/v4/user/tokens/verify", get(verify))
         .route("/client/v4/memberships", get(memberships))
         .route("/client/v4/accounts", get(list).post(create))
-        .route("/client/v4/accounts/{account}", get(account).delete(delete))
+        .route("/client/v4/accounts/{account}", get(account).put(update).patch(update).delete(delete))
         .route("/client/v4/accounts/{account}/tokens/verify", get(verify))
         .route("/client/v4/accounts/{account}/selvedge/tokens", post(create_token))
 }
@@ -70,6 +70,22 @@ async fn account(
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
     let a = state.db.account(&id).await?.ok_or_else(|| ApiError::not_found("Account not found"))?;
+    Ok(ok(json!({ "id": a.id, "name": a.name, "type": "standard" })))
+}
+
+async fn update(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+    super::JsonBody(body): super::JsonBody<CreateAccount>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 255 {
+        return Err(ApiError::bad_request("account name must be 1-255 characters"));
+    }
+    let a =
+        state.db.rename_account(&id, name).await?.ok_or_else(|| ApiError::not_found("Account not found"))?;
     Ok(ok(json!({ "id": a.id, "name": a.name, "type": "standard" })))
 }
 

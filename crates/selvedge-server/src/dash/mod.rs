@@ -35,6 +35,7 @@ pub struct DashConfig {
     /// The built dashboard (`dash/dist`), if installed.
     pub static_dir: Option<std::path::PathBuf>,
     pub token_login: bool,
+    pub auto_create_account: bool,
     pub session_idle: Duration,
     pub session_max: Duration,
     pub oidc: Option<OidcConfig>,
@@ -266,6 +267,7 @@ async fn config(AxState(d): AxState<State>) -> Response {
     ok(json!({
         "oidc": d.oidc.as_ref().map(|p| json!({ "name": p.cfg.name })),
         "token_login": d.cfg.token_login,
+        "auto_create_account": d.cfg.auto_create_account,
         // For showing Workers' workers.dev-style URLs.
         "workers_dev_zone": d.api.workers_dev_zone,
     }))
@@ -403,10 +405,11 @@ async fn finish_login(
             issuer,
             subject: &id.subject,
             email: id.email.as_deref(),
-            email_verified: id.email_verified,
+            email_verified: id.email_verified || p.cfg.trust_unverified_email,
             name: id.name.as_deref(),
             admin,
             groups: &id.groups,
+            auto_create_account: d.cfg.auto_create_account,
         })
         .await
         .map_err(server_error)?;
@@ -476,9 +479,13 @@ async fn me(AxState(d): AxState<State>, headers: HeaderMap) -> ApiResult<Respons
     };
     Ok(ok(json!({
         "user": caller.user,
+        "groups": caller.user.as_ref().map(|u| u.groups.as_slice()).unwrap_or(&[]),
         "token": token_name.map(|name| json!({ "name": name })),
         "admin": caller.principal == Principal::Admin,
-        "accounts": accounts.iter().map(|a| json!({ "id": a.id, "name": a.name })).collect::<Vec<_>>(),
+        "accounts": accounts
+            .iter()
+            .map(|a| json!({ "id": a.id, "name": a.name, "subdomain": a.subdomain }))
+            .collect::<Vec<_>>(),
     })))
 }
 

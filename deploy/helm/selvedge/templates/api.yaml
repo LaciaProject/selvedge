@@ -50,6 +50,8 @@ spec:
               value: {{ $d.url | quote }}
             - name: SELVEDGE_DASH_TOKEN_LOGIN
               value: {{ $d.tokenLogin | quote }}
+            - name: SELVEDGE_DASH_AUTO_CREATE_ACCOUNT
+              value: {{ $d.autoCreateAccount | quote }}
             - name: SELVEDGE_DASH_SESSION_IDLE
               value: {{ $d.session.idleSeconds | quote }}
             - name: SELVEDGE_DASH_SESSION_MAX
@@ -73,6 +75,8 @@ spec:
               value: {{ join "," $d.oidc.adminGroups | quote }}
             - name: SELVEDGE_OIDC_ADMIN_EMAILS
               value: {{ join "," $d.oidc.adminEmails | quote }}
+            - name: SELVEDGE_OIDC_TRUST_UNVERIFIED_EMAIL
+              value: {{ $d.oidc.trustUnverifiedEmail | quote }}
             {{- end }}
             {{- end }}
             - name: SELVEDGE_MASTER_KEY

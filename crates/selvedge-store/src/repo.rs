@@ -181,6 +181,18 @@ impl Db {
         Ok(row.map(|r| Account { id: id.clone(), name: r.get(0), subdomain: r.get(1) }))
     }
 
+    pub async fn rename_account(&self, id: &AccountId, name: &str) -> Result<Option<Account>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "UPDATE accounts SET name = $2 WHERE id = $1 RETURNING name, subdomain",
+                &[&id.as_str(), &name],
+            )
+            .await?;
+        Ok(row.map(|r| Account { id: id.clone(), name: r.get(0), subdomain: r.get(1) }))
+    }
+
     pub async fn accounts(&self, principal: &Principal) -> Result<Vec<Account>> {
         let client = self.client().await?;
         let rows = match principal {
@@ -580,7 +592,7 @@ impl Db {
         Ok(true)
     }
 
-    async fn current_compat(&self, account: &AccountId, script: &str) -> Result<(String, Vec<String>)> {
+    pub async fn current_compat(&self, account: &AccountId, script: &str) -> Result<(String, Vec<String>)> {
         let row = self
             .client()
             .await?

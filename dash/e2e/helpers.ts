@@ -19,13 +19,16 @@ export const env = {
 export const workerHost = () => `dash-app.${env.subdomain}.workers.test`;
 
 /** A request to the Worker through the gateway. (fetch() cannot set Host.) */
-export function workerGet(path: string): Promise<number> {
+export function workerGet(path: string, extraHeaders: Record<string, string> = {}): Promise<number> {
   const gw = new URL(env.gateway);
   return new Promise((resolve, reject) => {
-    const req = request({ host: gw.hostname, port: gw.port, path, headers: { host: workerHost() } }, (res) => {
-      res.resume();
-      res.on("end", () => resolve(res.statusCode ?? 0));
-    });
+    const req = request(
+      { host: gw.hostname, port: gw.port, path, headers: { host: workerHost(), ...extraHeaders } },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode ?? 0));
+      },
+    );
     req.on("error", reject);
     req.end();
   });

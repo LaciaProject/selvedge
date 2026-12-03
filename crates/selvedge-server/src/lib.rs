@@ -5,6 +5,7 @@
 //! - [`agent`]: the runner agent, one workerd process per account;
 //! - [`gateway`]: hostname routing to runners.
 
+pub mod access;
 pub mod agent;
 pub mod api;
 pub mod containers;

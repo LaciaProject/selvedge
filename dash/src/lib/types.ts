@@ -160,3 +160,71 @@ export type WorkersTlsStatus = {
   message: string | null;
   updated_on: string | null;
 };
+
+export type AccessRule =
+  | { everyone: Record<string, never> }
+  | { email: { email: string } }
+  | { email_domain: { domain: string } }
+  | { group: { name: string } }
+  | { ip: { ip: string } }
+  | { country: { country_code: string } }
+  | { service_token: { token_id: string } }
+  | { any_valid_service_token: Record<string, never> };
+
+export type AccessDecision = "allow" | "deny" | "bypass" | "non_identity";
+
+export type AccessPolicy = {
+  id: string;
+  app_id: string;
+  name: string;
+  decision: AccessDecision;
+  precedence: number;
+  include: AccessRule[];
+  exclude: AccessRule[];
+  require: AccessRule[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type AccessApp = {
+  id: string;
+  account_id: string;
+  name: string;
+  domain: string;
+  aud: string;
+  session_duration: number;
+  enabled: boolean;
+  policies: AccessPolicy[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type AccessServiceToken = {
+  id: string;
+  account_id: string;
+  name: string;
+  client_id: string;
+  expires_at: string | null;
+  last_seen_at: string | null;
+  created_at: string;
+};
+
+export type NewAccessServiceToken = AccessServiceToken & {
+  client_secret: string;
+};
+
+export type AccessJwk = {
+  kty: string;
+  crv: string;
+  alg: string;
+  use: string;
+  kid: string;
+  x: string;
+};
+
+export type AccessEvalOutcome =
+  | { outcome: "bypass"; policy_id: string; policy_name: string }
+  | { outcome: "allow_user"; policy_id: string; policy_name: string }
+  | { outcome: "allow_service_token"; policy_id: string; policy_name: string }
+  | { outcome: "deny"; policy_id: string | null; policy_name: string | null; reason: string }
+  | { outcome: "unauthenticated" };

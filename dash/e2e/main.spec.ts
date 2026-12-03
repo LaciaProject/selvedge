@@ -169,3 +169,68 @@ test("a Worker can be created and quick-edited in the dashboard", async ({ page 
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page).toHaveURL(new RegExp(`/accounts/${env.account}/workers$`));
 });
+
+test("Access protects a Worker path at the gateway with Service Tokens", async ({ page }, info) => {
+  const tag = suffix(info.project.name);
+  const protectedPath = `/access-e2e-${tag}`;
+  const domain = `${workerHost()}${protectedPath}`;
+  await page.goto(`${base()}/access`);
+  await page.getByRole("button", { name: tr(info, "access.addApp") }).first().click();
+  const appDialog = page.getByRole("dialog");
+  await appDialog.getByLabel(tr(info, "access.appName")).fill(`Protected ${tag}`);
+  await appDialog.getByLabel(tr(info, "access.domain")).fill(domain);
+  await appDialog.getByRole("button", { name: tr(info, "common.save") }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByText(domain)).toBeVisible();
+
+  // Create a Service Token via the API (and verify it appears in the UI), then attach a Service Auth policy.
+  const tokRes = await apiCall(`/accounts/${env.account}/access/service_tokens`, {
+    method: "POST",
+    token: env.token,
+    body: { name: `ci-${tag}` },
+  });
+  expect(tokRes.status).toBe(200);
+  const tok = (await tokRes.json()).result as { id: string; client_id: string; client_secret: string };
+  const appsRes = await apiCall(`/accounts/${env.account}/access/apps`, { token: env.token });
+  const app = ((await appsRes.json()).result as { id: string; domain: string }[]).find((a) => a.domain === domain)!;
+  const polRes = await apiCall(`/accounts/${env.account}/access/apps/${app.id}/policies`, {
+    method: "POST",
+    token: env.token,
+    body: {
+      name: "ci-allow",
+      decision: "non_identity",
+      precedence: 1,
+      include: [{ service_token: { token_id: tok.id } }],
+    },
+  });
+  expect(polRes.status).toBe(200);
+
+  // Gateway refreshes routes & Access rules every 2s: verify 401 -> 403 -> 200 -> certs 200.
+  await expect(async () => {
+    expect(await workerGet(protectedPath)).toBe(401);
+  }).toPass({ timeout: 15_000 });
+  expect(
+    await workerGet(protectedPath, {
+      "cf-access-client-id": tok.client_id,
+      "cf-access-client-secret": "wrong-secret",
+    }),
+  ).toBe(403);
+  expect(
+    await workerGet(protectedPath, {
+      "cf-access-client-id": tok.client_id,
+      "cf-access-client-secret": tok.client_secret,
+    }),
+  ).toBe(200);
+  expect(await workerGet("/cdn-cgi/access/certs")).toBe(200);
+
+  // Verify the Policy Simulator UI renders the Service Token decision.
+  await page.reload();
+  await page.getByRole("button", { name: tr(info, "access.testPolicies") }).first().click();
+  await page.getByRole("button", { name: tr(info, "access.testRun") }).click();
+  await expect(page.getByText(tr(info, "access.outcomes.unauthenticated"))).toBeVisible();
+  await page.getByRole("dialog").getByRole("button", { name: tr(info, "common.close") }).click();
+
+  // Clean up so other tests see the original state.
+  await apiCall(`/accounts/${env.account}/access/apps/${app.id}`, { method: "DELETE", token: env.token });
+  await apiCall(`/accounts/${env.account}/access/service_tokens/${tok.id}`, { method: "DELETE", token: env.token });
+});

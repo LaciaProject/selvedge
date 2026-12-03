@@ -4,13 +4,13 @@ import { Grid } from "@cloudflare/kumo/components/grid";
 import { Input } from "@cloudflare/kumo/components/input";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Link } from "@cloudflare/kumo/components/link";
-import { ArrowRightIcon, BuildingsIcon, MagnifyingGlassIcon, PlusIcon } from "@phosphor-icons/react";
+import { ArrowRightIcon, BuildingsIcon, PlusIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { FormDialog } from "../components/dialogs";
-import { EmptyState, Mono, Page } from "../components/ui";
+import { EmptyState, Mono, Page, SearchField } from "../components/ui";
 import { api } from "../lib/api";
 import { useChange } from "../lib/hooks";
 import { authConfigQuery, meQuery, queryClient } from "../lib/session";
@@ -45,18 +45,7 @@ export function Accounts() {
         ) : undefined
       }
     >
-      {accounts.length > 1 && (
-        <div className="flex max-w-sm items-center gap-2">
-          <MagnifyingGlassIcon size={16} className="shrink-0 text-kumo-subtle" />
-          <Input
-            aria-label={t("accounts.filter")}
-            placeholder={t("accounts.filter")}
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            className="w-full"
-          />
-        </div>
-      )}
+      {accounts.length > 1 && <SearchField value={filter} onChange={setFilter} placeholder={t("accounts.filter")} />}
       {accounts.length === 0 ? (
         <EmptyState
           icon={<BuildingsIcon size={32} />}
@@ -77,7 +66,7 @@ export function Accounts() {
           {shown.map((a) => {
             const base = `/accounts/${a.id}`;
             return (
-              <LayerCard key={a.id}>
+              <LayerCard key={a.id} className="transition-colors hover:border-kumo-brand/50">
                 <LayerCard.Primary className="flex flex-col gap-3">
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 flex-col gap-1">

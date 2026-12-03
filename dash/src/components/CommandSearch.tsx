@@ -10,6 +10,7 @@ import {
   GlobeIcon,
   HouseIcon,
   KeyIcon,
+  LockKeyIcon,
   MagnifyingGlassIcon,
   PackageIcon,
   QueueIcon,
@@ -97,6 +98,7 @@ export function CommandSearch({
         { id: "nav-r2", group: navGroup, label: t("nav.r2"), to: `${base}/r2`, icon: PackageIcon },
         { id: "nav-queues", group: navGroup, label: t("nav.queues"), to: `${base}/queues`, icon: QueueIcon },
         { id: "nav-domains", group: navGroup, label: t("nav.domains"), to: `${base}/domains`, icon: GlobeIcon },
+        { id: "nav-access", group: navGroup, label: t("nav.access"), to: `${base}/access`, icon: LockKeyIcon },
         { id: "nav-settings", group: navGroup, label: t("nav.settings"), to: `${base}/settings`, icon: GearIcon },
       );
     }
@@ -228,7 +230,7 @@ export function CommandSearch({
                   aria-selected={selected}
                   onMouseEnter={() => setIndex(i)}
                   onClick={() => choose(item)}
-                  className={`flex w-full items-center justify-between gap-3 rounded-md px-3 py-2 text-left text-sm ${
+                  className={`flex w-full items-center justify-between gap-3 rounded-md px-3 py-2 text-left text-sm transition-colors ${
                     selected ? "bg-kumo-tint text-kumo-default" : "text-kumo-default hover:bg-kumo-tint/60"
                   }`}
                 >
@@ -237,11 +239,15 @@ export function CommandSearch({
                     <span className="truncate font-medium">{item.label}</span>
                     {item.detail && <span className="truncate font-mono text-xs text-kumo-subtle">{item.detail}</span>}
                   </span>
-                  <span className="shrink-0 text-xs text-kumo-subtle">{item.group}</span>
+                  <span className="shrink-0 rounded bg-kumo-canvas px-1.5 py-0.5 text-xs text-kumo-subtle">{item.group}</span>
                 </button>
               );
             })
           )}
+        </div>
+        <div className="flex items-center justify-between gap-4 border-t border-kumo-line bg-kumo-canvas px-4 py-2 text-xs text-kumo-subtle">
+          <span>{t("search.hintNavigate")}</span>
+          <span>{t("search.hintSelect")}</span>
         </div>
       </Dialog>
     </Dialog.Root>

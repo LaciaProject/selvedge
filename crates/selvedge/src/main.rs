@@ -665,6 +665,7 @@ async fn api_state(args: &ApiArgs) -> Result<Arc<ApiState>> {
         gateway_url: args.gateway_url.as_ref().map(|u| u.trim_end_matches('/').to_owned()),
         containers: containers_config(&args.registry, &args.internal.internal_token)?,
         workers_ingress,
+        dash_url: args.dash.dash_url.as_ref().map(|u| u.trim_end_matches('/').to_owned()),
         http: selvedge_server::tls::reqwest(
             reqwest::Client::builder(),
             &[selvedge_server::tls::Role::Gateway],

@@ -4,14 +4,14 @@ import { Input } from "@cloudflare/kumo/components/input";
 import { Link } from "@cloudflare/kumo/components/link";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
-import { CodeIcon, MagnifyingGlassIcon, PlusIcon } from "@phosphor-icons/react";
+import { CodeIcon, PlusIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { FormDialog } from "../../components/dialogs";
-import { Async, EmptyState, Mono, Page, Section, Time } from "../../components/ui";
+import { Async, EmptyState, Mono, Page, SearchField, Section, Time } from "../../components/ui";
 import { useAccount, useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import { authConfigQuery } from "../../lib/session";
 import type { Script } from "../../lib/types";
@@ -46,16 +46,7 @@ export function Workers() {
       }
     >
       {(scripts.data?.length ?? 0) > 0 && (
-        <div className="flex max-w-sm items-center gap-2">
-          <MagnifyingGlassIcon size={16} className="shrink-0 text-kumo-subtle" />
-          <Input
-            aria-label={t("workers.filter")}
-            placeholder={t("workers.filter")}
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            className="w-full"
-          />
-        </div>
+        <SearchField value={filter} onChange={setFilter} placeholder={t("workers.filter")} />
       )}
       <Section title={t("workers.list")} flush>
         <Async

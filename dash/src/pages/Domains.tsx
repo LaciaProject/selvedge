@@ -12,7 +12,7 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
 import { UrlTabs } from "../components/TabbedPage";
-import { Async, EmptyState, Mono, Page, Section } from "../components/ui";
+import { Async, EmptyState, Mono, Page, SearchField, Section } from "../components/ui";
 import { api } from "../lib/api";
 import { useAccount, useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import type { Domain, Route, Script, Zone } from "../lib/types";
@@ -65,14 +65,7 @@ function CustomDomainsTab() {
   return (
     <div className="flex flex-col gap-4">
       {(domains.data?.length ?? 0) > 0 && (
-        <div className="max-w-sm">
-          <Input
-            aria-label={t("domains.filter")}
-            placeholder={t("domains.filter")}
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-          />
-        </div>
+        <SearchField value={filter} onChange={setFilter} placeholder={t("domains.filter")} />
       )}
       <Section
         title={t("domains.tabs.customDomains")}

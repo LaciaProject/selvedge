@@ -13,6 +13,7 @@ import {
   GlobeIcon,
   HouseIcon,
   KeyIcon,
+  LockKeyIcon,
   MagnifyingGlassIcon,
   MoonIcon,
   PackageIcon,
@@ -25,7 +26,7 @@ import {
   UserCircleIcon,
 } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
-import { Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
+import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -52,6 +53,7 @@ const STORAGE_SECTIONS = [
 
 const MANAGE_SECTIONS = [
   { path: "/domains", icon: GlobeIcon, label: "nav.domains" },
+  { path: "/access", icon: LockKeyIcon, label: "nav.access" },
   { path: "/settings", icon: GearIcon, label: "nav.settings" },
 ] as const;
 
@@ -88,48 +90,36 @@ export function Shell() {
     : undefined;
 
   return (
-    <Sidebar.Provider defaultOpen className="h-svh">
+    <Sidebar.Provider defaultOpen contained className="h-svh overflow-hidden">
       <Sidebar>
-        <Sidebar.Header>
-          <a href="/accounts" className="flex items-center gap-2 px-2 py-1 font-semibold">
+        <Sidebar.Header className="px-2.5">
+          <Link
+            to="/accounts"
+            title={t("app.name")}
+            className="flex w-full min-w-0 items-center gap-2.5 rounded-md px-1.5 py-1.5 font-semibold text-kumo-default no-underline transition-colors hover:bg-kumo-tint group-data-[state=collapsed]/sidebar:justify-center group-data-[state=collapsed]/sidebar:px-0"
+          >
             <Logo className="size-6 shrink-0" />
-            <span>{t("app.name")}</span>
-          </a>
+            <span className="truncate tracking-tight group-data-[state=collapsed]/sidebar:hidden">{t("app.name")}</span>
+          </Link>
         </Sidebar.Header>
         <Sidebar.Content>
-          {me && me.accounts.length > 0 && accountItems && (
-            <div className="px-2 pb-2">
-              <Select
-                aria-label={t("nav.account")}
-                value={account ?? (pathname === "/accounts" ? ALL_ACCOUNTS_VALUE : null)}
-                placeholder={t("nav.chooseAccount")}
-                onValueChange={(v) => {
-                  if (!v) return;
-                  if (v === ALL_ACCOUNTS_VALUE) {
-                    navigate({ to: "/accounts" });
-                  } else {
-                    navigate({ to: "/accounts/$account", params: { account: String(v) } });
-                  }
-                }}
-                className="w-full"
-                items={accountItems}
-              >
-                <Select.Option value={ALL_ACCOUNTS_VALUE}>{t("nav.allAccounts")}</Select.Option>
-                {me.accounts.map((a) => (
-                  <Select.Option key={a.id} value={a.id}>
-                    {a.name}
-                  </Select.Option>
-                ))}
-              </Select>
-            </div>
-          )}
           {!base && (
             <Sidebar.Group>
               <Sidebar.Menu>
-                <Sidebar.MenuButton icon={BuildingsIcon} href="/accounts" active={pathname === "/accounts" || pathname === "/"}>
+                <Sidebar.MenuButton
+                  icon={BuildingsIcon}
+                  href="/accounts"
+                  active={pathname === "/accounts" || pathname === "/"}
+                  tooltip={t("nav.allAccounts")}
+                >
                   {t("nav.allAccounts")}
                 </Sidebar.MenuButton>
-                <Sidebar.MenuButton icon={UserCircleIcon} href="/profile" active={pathname === "/profile"}>
+                <Sidebar.MenuButton
+                  icon={UserCircleIcon}
+                  href="/profile"
+                  active={pathname === "/profile"}
+                  tooltip={t("nav.profile")}
+                >
                   {t("nav.profile")}
                 </Sidebar.MenuButton>
               </Sidebar.Menu>
@@ -139,7 +129,7 @@ export function Shell() {
             <>
               <Sidebar.Group>
                 <Sidebar.Menu>
-                  <Sidebar.MenuButton icon={HouseIcon} href={base} active={active("")}>
+                  <Sidebar.MenuButton icon={HouseIcon} href={base} active={active("")} tooltip={t("nav.overview")}>
                     {t("nav.overview")}
                   </Sidebar.MenuButton>
                 </Sidebar.Menu>
@@ -148,7 +138,13 @@ export function Shell() {
                 <Sidebar.GroupLabel>{t("nav.groups.compute")}</Sidebar.GroupLabel>
                 <Sidebar.Menu>
                   {COMPUTE_SECTIONS.map((s) => (
-                    <Sidebar.MenuButton key={s.path} icon={s.icon} href={base + s.path} active={active(s.path)}>
+                    <Sidebar.MenuButton
+                      key={s.path}
+                      icon={s.icon}
+                      href={base + s.path}
+                      active={active(s.path)}
+                      tooltip={t(s.label)}
+                    >
                       {t(s.label)}
                     </Sidebar.MenuButton>
                   ))}
@@ -158,7 +154,13 @@ export function Shell() {
                 <Sidebar.GroupLabel>{t("nav.groups.storage")}</Sidebar.GroupLabel>
                 <Sidebar.Menu>
                   {STORAGE_SECTIONS.map((s) => (
-                    <Sidebar.MenuButton key={s.path} icon={s.icon} href={base + s.path} active={active(s.path)}>
+                    <Sidebar.MenuButton
+                      key={s.path}
+                      icon={s.icon}
+                      href={base + s.path}
+                      active={active(s.path)}
+                      tooltip={t(s.label)}
+                    >
                       {t(s.label)}
                     </Sidebar.MenuButton>
                   ))}
@@ -168,7 +170,13 @@ export function Shell() {
                 <Sidebar.GroupLabel>{t("nav.groups.manage")}</Sidebar.GroupLabel>
                 <Sidebar.Menu>
                   {MANAGE_SECTIONS.map((s) => (
-                    <Sidebar.MenuButton key={s.path} icon={s.icon} href={base + s.path} active={active(s.path)}>
+                    <Sidebar.MenuButton
+                      key={s.path}
+                      icon={s.icon}
+                      href={base + s.path}
+                      active={active(s.path)}
+                      tooltip={t(s.label)}
+                    >
                       {t(s.label)}
                     </Sidebar.MenuButton>
                   ))}
@@ -180,38 +188,73 @@ export function Shell() {
             <Sidebar.Group>
               <Sidebar.GroupLabel>{t("nav.platform")}</Sidebar.GroupLabel>
               <Sidebar.Menu>
-                <Sidebar.MenuButton icon={ShieldCheckIcon} href="/admin" active={pathname.startsWith("/admin")}>
+                <Sidebar.MenuButton
+                  icon={ShieldCheckIcon}
+                  href="/admin"
+                  active={pathname.startsWith("/admin")}
+                  tooltip={t("nav.admin")}
+                >
                   {t("nav.admin")}
                 </Sidebar.MenuButton>
               </Sidebar.Menu>
             </Sidebar.Group>
           )}
         </Sidebar.Content>
-        <Sidebar.Footer>
-          <p className="px-2 text-xs whitespace-normal text-kumo-subtle">{t("app.independent")}</p>
-        </Sidebar.Footer>
       </Sidebar>
-      <div className="flex h-svh min-w-0 flex-1 flex-col overflow-y-auto">
-        <header className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-kumo-hairline bg-kumo-base px-4 py-2">
-          <div className="flex items-center gap-2">
+      <div className="flex h-svh min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="z-10 flex h-[58px] shrink-0 items-center justify-between gap-2 border-b border-kumo-line bg-kumo-base px-4">
+          <div className="flex min-w-0 items-center gap-2">
             <Sidebar.Trigger aria-label={t("nav.toggle")} />
+            {me && me.accounts.length > 0 && accountItems && (
+              <>
+                <span aria-hidden="true" className="hidden h-5 w-px bg-kumo-line sm:block" />
+                <div className="w-40 sm:w-52">
+                  <Select
+                    aria-label={t("nav.account")}
+                    value={account ?? (pathname === "/accounts" ? ALL_ACCOUNTS_VALUE : null)}
+                    placeholder={t("nav.chooseAccount")}
+                    onValueChange={(v) => {
+                      if (!v) return;
+                      if (v === ALL_ACCOUNTS_VALUE) {
+                        navigate({ to: "/accounts" });
+                      } else {
+                        navigate({ to: "/accounts/$account", params: { account: String(v) } });
+                      }
+                    }}
+                    className="w-full"
+                    items={accountItems}
+                  >
+                    <Select.Option value={ALL_ACCOUNTS_VALUE}>{t("nav.allAccounts")}</Select.Option>
+                    {me.accounts.map((a) => (
+                      <Select.Option key={a.id} value={a.id}>
+                        {a.name}
+                      </Select.Option>
+                    ))}
+                  </Select>
+                </div>
+              </>
+            )}
             <Button
               variant="secondary"
               size="sm"
               icon={MagnifyingGlassIcon}
               onClick={() => setSearchOpen(true)}
               aria-label={t("search.open")}
+              className="gap-2"
             >
               <span className="hidden sm:inline">{t("search.button")}</span>
+              <kbd className="hidden rounded border border-kumo-line bg-kumo-canvas px-1.5 py-0.5 font-mono text-[11px] leading-none text-kumo-subtle md:inline-block">
+                {t("search.shortcut")}
+              </kbd>
             </Button>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             <ThemeMenu />
             <LanguageMenu />
             <UserMenu />
           </div>
         </header>
-        <main className="min-w-0 flex-1">
+        <main className="min-w-0 flex-1 overflow-y-auto">
           <Outlet />
         </main>
       </div>
@@ -257,7 +300,7 @@ function LanguageMenu() {
       <DropdownMenu.Trigger
         render={
           <Button variant="ghost" size="sm" icon={TranslateIcon} aria-label={t("nav.language")}>
-            {t(`languages.${i18n.language}`)}
+            <span className="hidden sm:inline">{t(`languages.${i18n.language}`)}</span>
           </Button>
         }
       />
@@ -282,13 +325,13 @@ function UserMenu() {
       <DropdownMenu.Trigger
         render={
           <Button variant="ghost" size="sm" icon={UserCircleIcon}>
-            <span className="max-w-48 truncate">{who}</span>
+            <span className="max-w-36 truncate sm:max-w-48">{who}</span>
           </Button>
         }
       />
       <DropdownMenu.Content>
         {me?.user?.email && <div className="px-3 py-2 text-sm text-kumo-subtle">{me.user.email}</div>}
-        {me?.admin && <div className="px-3 pb-2 text-sm text-kumo-subtle">{t("nav.platformAdmin")}</div>}
+        {me?.admin && <div className="px-3 pb-2 text-xs font-medium text-kumo-brand">{t("nav.platformAdmin")}</div>}
         <DropdownMenu.Item icon={BuildingsIcon} onClick={() => navigate({ to: "/accounts" })}>
           {t("nav.allAccounts")}
         </DropdownMenu.Item>

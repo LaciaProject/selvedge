@@ -1,7 +1,6 @@
 {
   "app": {
-    "name": "Selvedge",
-    "independent": "Selvedge 是独立项目，与 Cloudflare 无关。"
+    "name": "Selvedge"
   },
   "languages": {
     "en": "English",
@@ -12,7 +11,9 @@
     "add": "添加",
     "breadcrumbs": "导航路径",
     "cancel": "取消",
+    "clear": "清除",
     "close": "关闭",
+    "copied": "已复制到剪贴板。",
     "copy": "复制",
     "create": "创建",
     "created": "创建时间",
@@ -56,6 +57,9 @@
     "typeLabel": "输入 {{name}} 以确认"
   },
   "kinds": {
+    "accessApp": "Access 应用",
+    "accessPolicy": "访问策略",
+    "accessServiceToken": "Service Token",
     "account": "账号",
     "binding": "绑定",
     "bucket": "存储桶",
@@ -75,6 +79,7 @@
     "zone": "Zone"
   },
   "nav": {
+    "access": "应用访问控制",
     "account": "账号",
     "admin": "平台管理",
     "allAccounts": "所有账号",
@@ -116,9 +121,12 @@
       "accounts": "账号",
       "navigation": "导航"
     },
+    "hintNavigate": "↑ ↓ 选择 · Esc 关闭",
+    "hintSelect": "Enter 打开",
     "open": "打开快捷搜索",
     "placeholder": "跳转到页面、账号、Worker 或存储资源…",
-    "results": "搜索结果"
+    "results": "搜索结果",
+    "shortcut": "⌘K"
   },
   "accounts": {
     "description": "选择一个账号以管理其 Workers、存储与设置。",
@@ -138,6 +146,123 @@
     "title": "个人资料",
     "tokenSession": "API Token",
     "userId": "用户 ID"
+  },
+  "access": {
+    "title": "应用访问控制",
+    "description": "在网关层通过零信任策略、OIDC 单点登录与 Service Token 保护 Worker 与自定义域名。",
+    "tabs": {
+      "apps": "受保护应用",
+      "tokens": "Service Tokens",
+      "certs": "签名证书"
+    },
+    "appsTitle": "受保护应用",
+    "appsHelp": "命中应用域名及可选路径前缀的流量，必须在网关通过访问策略校验后才会转发给 Worker。",
+    "addApp": "添加应用",
+    "editApp": "编辑应用",
+    "appSaved": "应用配置已保存。",
+    "appDeleted": "已删除应用。",
+    "noApps": "还没有受保护应用",
+    "noAppsHelp": "添加一个应用，为 Worker 或自定义域名开启 OIDC 登录、IP 策略或 Service Token 保护。",
+    "appName": "应用名称",
+    "domain": "域名或路径前缀",
+    "domainHelp": "主机名及可选路径前缀，例如 admin.example.com 或 app.sub.workers.dev/admin。",
+    "quickPick": "从已有 Worker 与域名快速填入",
+    "sessionDuration": "会话有效期",
+    "durations": {
+      "1h": "1 小时",
+      "6h": "6 小时",
+      "24h": "24 小时",
+      "7d": "7 天",
+      "30d": "30 天"
+    },
+    "enabled": "启用访问拦截",
+    "active": "已启用",
+    "disabled": "已停用",
+    "aud": "应用受众标识（AUD）",
+    "policiesCount_one": "{{count}} 条策略",
+    "policiesCount_other": "{{count}} 条策略",
+    "managePolicies": "策略",
+    "testPolicies": "模拟测试",
+    "policiesFor": "{{name}} 的访问策略",
+    "policiesHelp": "优先匹配 Bypass 策略；显式 Deny 始终高于 Allow；Service Token 仅匹配 Service Auth 策略。",
+    "addPolicy": "添加策略",
+    "editPolicy": "编辑策略",
+    "policySaved": "策略已保存。",
+    "policyDeleted": "已删除策略。",
+    "noPolicies": "还没有配置策略",
+    "noPoliciesHelp": "在添加 Allow、Bypass 或 Service Auth 策略前，所有访问该应用的请求都会被拦截。",
+    "policyName": "策略名称",
+    "decision": "动作",
+    "precedence": "顺序",
+    "decisions": {
+      "allow": "允许（Allow）",
+      "deny": "拒绝（Deny）",
+      "bypass": "放行（Bypass）",
+      "non_identity": "服务认证（Service Auth）"
+    },
+    "include": "包含规则（满足任一）",
+    "includeHelp": "请求必须命中至少一条包含规则。",
+    "exclude": "排除规则（命中即不适用）",
+    "excludeHelp": "命中任意排除规则时，当前策略不会生效。",
+    "require": "必须同时满足（全部命中）",
+    "requireHelp": "在命中包含规则的基础上，还必须同时满足此处所有规则。",
+    "addRule": "添加规则",
+    "ruleTypes": {
+      "everyone": "所有人（Everyone）",
+      "email": "指定邮箱",
+      "email_domain": "邮箱域名后缀",
+      "group": "OIDC 用户组",
+      "ip": "IP / CIDR 网段",
+      "country": "国家/地区代码",
+      "service_token": "指定 Service Token",
+      "any_valid_service_token": "任意有效 Service Token"
+    },
+    "rulePlaceholders": {
+      "email": "alice@example.com",
+      "email_domain": "example.com",
+      "group": "engineering",
+      "ip": "10.0.0.0/8",
+      "country": "CN",
+      "service_token": "Service Token ID"
+    },
+    "testTitle": "策略模拟测试 · {{name}}",
+    "testHelp": "输入模拟请求属性，实时验证该应用当前策略链的放行或拒绝结果。",
+    "testRun": "开始模拟",
+    "testEmail": "用户邮箱",
+    "testGroups": "OIDC 用户组（逗号分隔）",
+    "testIp": "客户端 IP",
+    "testCountry": "国家代码（两位字母）",
+    "testServiceToken": "Service Token",
+    "testNone": "无",
+    "outcomes": {
+      "bypass": "命中 Bypass 策略「{{policy}}」，直接放行",
+      "allow_user": "命中 Allow 策略「{{policy}}」，允许该用户访问",
+      "allow_service_token": "命中 Service Auth 策略「{{policy}}」，允许该 Service Token 访问",
+      "deny": "拒绝访问：{{reason}}",
+      "unauthenticated": "未认证（浏览器请求将重定向至 OIDC 登录，API 返回 401）"
+    },
+    "tokensTitle": "Service Tokens",
+    "tokensHelp": "通过 CF-Access-Client-Id 和 CF-Access-Client-Secret 请求头访问受保护应用的机器凭证，适用于 CI、Webhook 与后端服务。",
+    "createToken": "创建 Service Token",
+    "tokenCreated": "已创建 Service Token。",
+    "tokenDeleted": "已吊销 Service Token。",
+    "noTokens": "还没有 Service Token",
+    "noTokensHelp": "创建一个 Service Token 供自动化脚本或服务端调用受保护应用。",
+    "expiresInDays": "有效天数",
+    "expiresPlaceholder": "留空表示永不过期",
+    "neverExpires": "永不过期",
+    "clientId": "Client ID",
+    "clientSecret": "Client Secret",
+    "lastSeen": "最近使用",
+    "expires": "到期时间",
+    "secretOnce": "请立即复制保存 Client Secret，关闭后将无法再次查看。",
+    "curlExample": "调用示例",
+    "certsTitle": "JWT 签名公钥（JWKS）",
+    "certsHelp": "网关验证 CF_Authorization 后会向 Worker 注入 EdDSA（Ed25519）签名的 Cf-Access-Jwt-Assertion 请求头；也可直接在受保护域名访问 /cdn-cgi/access/certs 获取公钥。",
+    "keyId": "密钥 ID（kid）",
+    "algorithm": "算法",
+    "publicKey": "公钥（x）",
+    "workerSnippet": "在 Worker 中读取与验签"
   },
   "domains": {
     "attached": "已添加自定义域名。",
@@ -168,6 +293,7 @@
   },
   "login": {
     "title": "登录 Selvedge",
+    "subtitle": "管理 Workers、存储、域名与平台设置。",
     "withProvider": "使用 {{name}} 登录",
     "or": "或",
     "token": "API Token",

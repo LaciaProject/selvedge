@@ -132,6 +132,10 @@ can call them too.
 | `GET/PUT /accounts/{id}/selvedge/oidc-group` | The account's provider group (`PUT`: admins) |
 | `GET /accounts/{id}/selvedge/tokens`, `DELETE …/tokens/{token}` | List and revoke account tokens (not with an account token) |
 | `GET /accounts/{id}/selvedge/workers-tls` | Per-account automatic `workers.dev` wildcard TLS status (`disabled`, `idle`, `pending`, `ready`, `failed`) |
+| `GET/POST /accounts/{id}/access/apps`, `GET/PUT/DELETE …/apps/{app}` | Manage Selvedge Access protected applications (RFC 0005) |
+| `GET/POST /accounts/{id}/access/apps/{app}/policies`, `PUT/DELETE …/policies/{policy}`, `POST …/test` | Manage ordered Access policies and run the live policy simulator |
+| `GET/POST /accounts/{id}/access/service_tokens`, `DELETE …/{token}` | Manage Access Service Tokens (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) |
+| `GET /accounts/{id}/access/certs` | Public EdDSA (Ed25519) JWKS for verifying `Cf-Access-Jwt-Assertion` |
 | `GET /selvedge/users`, `DELETE /selvedge/users/{user}` | People who have logged in (admins) |
 | `DELETE /accounts/{id}` | Delete an account and everything recorded for it (admins) |
 | `GET /accounts/{id}/r2/buckets/{bucket}/objects` | List objects, with `prefix`, `delimiter`, `cursor` and `per_page`, as Cloudflare does |
@@ -155,6 +159,10 @@ workersIngress:
     issuerName: letsencrypt-dns01   # must support DNS-01 for wildcard certificates
     issuerKind: ClusterIssuer       # or Issuer
 ```
+
+## Application Access Control (Selvedge Access)
+
+Under **Manage Account → Access**, accounts can protect any Worker (`workers.dev` or custom domain, with optional path prefix) at the gateway without modifying Worker code. Policies support `Allow`, `Deny`, `Bypass` and `Service Auth` (`non_identity`) decisions across OIDC emails, email domains, OIDC groups, IP/CIDR ranges, country codes and Service Tokens, and inject standard `Cf-Access-Jwt-Assertion` (EdDSA) and `Cf-Access-Authenticated-User-Email` headers. Public keys are served at `/cdn-cgi/access/certs` on protected domains. See [RFC 0005](rfcs/0005-access.md).
 
 ## Grafana
 

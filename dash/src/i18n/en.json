@@ -1,7 +1,6 @@
 {
   "app": {
-    "name": "Selvedge",
-    "independent": "Selvedge is an independent project, not affiliated with Cloudflare."
+    "name": "Selvedge"
   },
   "languages": {
     "en": "English",
@@ -12,7 +11,9 @@
     "add": "Add",
     "breadcrumbs": "Breadcrumbs",
     "cancel": "Cancel",
+    "clear": "Clear",
     "close": "Close",
+    "copied": "Copied to clipboard.",
     "copy": "Copy",
     "create": "Create",
     "created": "Created",
@@ -56,6 +57,9 @@
     "typeLabel": "Type {{name}} to confirm"
   },
   "kinds": {
+    "accessApp": "Access application",
+    "accessPolicy": "Access policy",
+    "accessServiceToken": "Service token",
     "account": "account",
     "binding": "binding",
     "bucket": "bucket",
@@ -75,6 +79,7 @@
     "zone": "zone"
   },
   "nav": {
+    "access": "Access",
     "account": "Account",
     "admin": "Administration",
     "allAccounts": "All accounts",
@@ -116,9 +121,12 @@
       "accounts": "Accounts",
       "navigation": "Navigation"
     },
+    "hintNavigate": "↑ ↓ to navigate · Esc to close",
+    "hintSelect": "Enter to open",
     "open": "Open quick search",
     "placeholder": "Jump to a page, account, Worker, or storage resource…",
-    "results": "Search results"
+    "results": "Search results",
+    "shortcut": "⌘K"
   },
   "accounts": {
     "description": "Select an account to manage its Workers, storage and settings.",
@@ -138,6 +146,123 @@
     "title": "My profile",
     "tokenSession": "API token",
     "userId": "User ID"
+  },
+  "access": {
+    "title": "Access",
+    "description": "Protect Workers and custom domains at the gateway with Zero Trust policies, OIDC SSO and Service Tokens.",
+    "tabs": {
+      "apps": "Applications",
+      "tokens": "Service Tokens",
+      "certs": "Certificates"
+    },
+    "appsTitle": "Protected applications",
+    "appsHelp": "Requests matching an application's hostname and optional path prefix must pass its Access policies before reaching your Worker.",
+    "addApp": "Add application",
+    "editApp": "Edit application",
+    "appSaved": "Application saved.",
+    "appDeleted": "Application deleted.",
+    "noApps": "No protected applications yet",
+    "noAppsHelp": "Add an application to require OIDC login, IP rules or Service Tokens in front of a Worker.",
+    "appName": "Application name",
+    "domain": "Domain or path prefix",
+    "domainHelp": "Hostname with optional path prefix, e.g. admin.example.com or app.sub.workers.dev/admin.",
+    "quickPick": "Quick fill from existing Workers & domains",
+    "sessionDuration": "Session duration",
+    "durations": {
+      "1h": "1 hour",
+      "6h": "6 hours",
+      "24h": "24 hours",
+      "7d": "7 days",
+      "30d": "30 days"
+    },
+    "enabled": "Enforcement enabled",
+    "active": "Active",
+    "disabled": "Disabled",
+    "aud": "Application Audience (AUD)",
+    "policiesCount_one": "{{count}} policy",
+    "policiesCount_other": "{{count}} policies",
+    "managePolicies": "Policies",
+    "testPolicies": "Test",
+    "policiesFor": "Policies for {{name}}",
+    "policiesHelp": "Bypass policies are checked first. Explicit Deny always overrides Allow. Service Tokens are evaluated against Service Auth policies.",
+    "addPolicy": "Add policy",
+    "editPolicy": "Edit policy",
+    "policySaved": "Policy saved.",
+    "policyDeleted": "Policy deleted.",
+    "noPolicies": "No policies yet",
+    "noPoliciesHelp": "Without an Allow, Bypass or Service Auth policy, every request to this application is blocked.",
+    "policyName": "Policy name",
+    "decision": "Action",
+    "precedence": "Order",
+    "decisions": {
+      "allow": "Allow",
+      "deny": "Deny",
+      "bypass": "Bypass",
+      "non_identity": "Service Auth"
+    },
+    "include": "Include (OR)",
+    "includeHelp": "Request must match at least one Include rule.",
+    "exclude": "Exclude (NOT)",
+    "excludeHelp": "Matching any Exclude rule disqualifies this policy.",
+    "require": "Require (AND)",
+    "requireHelp": "Request must match every Require rule in addition to Include.",
+    "addRule": "Add rule",
+    "ruleTypes": {
+      "everyone": "Everyone",
+      "email": "Email",
+      "email_domain": "Email domain",
+      "group": "OIDC group",
+      "ip": "IP / CIDR",
+      "country": "Country code",
+      "service_token": "Service Token",
+      "any_valid_service_token": "Any valid Service Token"
+    },
+    "rulePlaceholders": {
+      "email": "alice@example.com",
+      "email_domain": "example.com",
+      "group": "engineering",
+      "ip": "10.0.0.0/8",
+      "country": "US",
+      "service_token": "Service token ID"
+    },
+    "testTitle": "Test policies · {{name}}",
+    "testHelp": "Simulate a request against this application's live policy chain.",
+    "testRun": "Evaluate",
+    "testEmail": "User email",
+    "testGroups": "OIDC groups (comma-separated)",
+    "testIp": "Client IP",
+    "testCountry": "Country code (2-letter)",
+    "testServiceToken": "Service Token",
+    "testNone": "None",
+    "outcomes": {
+      "bypass": "Bypassed by policy \"{{policy}}\"",
+      "allow_user": "Allowed for user by policy \"{{policy}}\"",
+      "allow_service_token": "Allowed for Service Token by policy \"{{policy}}\"",
+      "deny": "Denied: {{reason}}",
+      "unauthenticated": "Unauthenticated (browser redirected to OIDC login; API returns 401)"
+    },
+    "tokensTitle": "Service Tokens",
+    "tokensHelp": "Machine credentials sent as CF-Access-Client-Id and CF-Access-Client-Secret headers to reach protected applications without a browser login.",
+    "createToken": "Create Service Token",
+    "tokenCreated": "Service Token created.",
+    "tokenDeleted": "Service Token revoked.",
+    "noTokens": "No Service Tokens yet",
+    "noTokensHelp": "Create a Service Token for CI pipelines, webhooks or backend services.",
+    "expiresInDays": "Expires in days",
+    "expiresPlaceholder": "Leave blank for never",
+    "neverExpires": "Never",
+    "clientId": "Client ID",
+    "clientSecret": "Client Secret",
+    "lastSeen": "Last used",
+    "expires": "Expires",
+    "secretOnce": "Copy the Client Secret now — it will not be shown again.",
+    "curlExample": "Example request",
+    "certsTitle": "JWT signing certificates (JWKS)",
+    "certsHelp": "The gateway verifies CF_Authorization and injects Cf-Access-Jwt-Assertion (EdDSA / Ed25519) into requests forwarded to your Worker. Fetch public keys from /cdn-cgi/access/certs on any protected domain.",
+    "keyId": "Key ID (kid)",
+    "algorithm": "Algorithm",
+    "publicKey": "Public key (x)",
+    "workerSnippet": "Verify inside a Worker"
   },
   "domains": {
     "attached": "Custom domain added.",
@@ -168,6 +293,7 @@
   },
   "login": {
     "title": "Log in to Selvedge",
+    "subtitle": "Manage Workers, storage, domains and platform settings.",
     "withProvider": "Log in with {{name}}",
     "or": "or",
     "token": "API token",

@@ -13,6 +13,7 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDelete, FormDialog } from "../../components/dialogs";
 import { UrlTabs } from "../../components/TabbedPage";
+import { WorkersTlsBadge } from "../../components/TlsStatus";
 import { Async, EmptyState, Page, Section, Time } from "../../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import { meQuery, queryClient } from "../../lib/session";
@@ -56,7 +57,7 @@ function General({ account }: { account?: Account }) {
     () => call("/workers/subdomain", { method: "PUT", json: { subdomain: displayedSub.trim().toLowerCase() } }),
     {
       done: t("settings.subdomainSaved"),
-      invalidate: [["subdomain"]],
+      invalidate: [["subdomain"], ["workers-tls"]],
     },
   );
 
@@ -104,8 +105,10 @@ function General({ account }: { account?: Account }) {
       </Section>
 
       <Section title={t("overview.subdomain")} description={t("settings.subdomainHelp")}>
-        <form
-          className="flex max-w-lg flex-col gap-3"
+        <div className="flex max-w-lg flex-col gap-3">
+          <WorkersTlsBadge />
+          <form
+            className="flex flex-col gap-3"
           onSubmit={(e) => {
             e.preventDefault();
             saveSub.mutate(undefined, {
@@ -125,20 +128,21 @@ function General({ account }: { account?: Account }) {
             }}
             autoComplete="off"
           />
-          <div>
-            <Button
-              type="submit"
-              size="sm"
-              loading={saveSub.isPending}
-              disabled={
-                !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(displayedSub.trim().toLowerCase()) ||
-                displayedSub.trim().toLowerCase() === (subdomain.data?.subdomain ?? "")
-              }
-            >
-              {t("common.save")}
-            </Button>
-          </div>
-        </form>
+            <div>
+              <Button
+                type="submit"
+                size="sm"
+                loading={saveSub.isPending}
+                disabled={
+                  !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(displayedSub.trim().toLowerCase()) ||
+                  displayedSub.trim().toLowerCase() === (subdomain.data?.subdomain ?? "")
+                }
+              >
+                {t("common.save")}
+              </Button>
+            </div>
+          </form>
+        </div>
       </Section>
     </div>
   );

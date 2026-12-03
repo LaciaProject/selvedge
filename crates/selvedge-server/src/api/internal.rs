@@ -6,7 +6,7 @@ use axum::Router;
 use axum::extract::{Path, State as AxState};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use selvedge_core::AccountId;
 use serde_json::json;
 
@@ -16,6 +16,7 @@ use crate::error::{ApiError, ApiResult};
 pub fn routes() -> Router<State> {
     Router::new()
         .route("/internal/v1/routes", get(routes_table))
+        .route("/internal/v1/access/service-jwt", post(access_service_jwt))
         .route("/internal/v1/accounts/{account}/generation", get(generation))
         .route("/internal/v1/generations", get(generations))
         .route("/internal/v1/accounts/{account}/bundle", get(bundle))
@@ -33,13 +34,68 @@ async fn routes_table(
     routes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
     // Zone route patterns; custom domains and workers.dev hostnames win.
     let patterns = state.db.pattern_routes().await?;
-    let body = serde_json::to_vec(&json!({ "routes": routes, "patterns": patterns }))
+    // Access apps, service tokens and public JWKS (RFC 0005).
+    let access_apps = state.db.list_all_enabled_access_apps().await?;
+    let (access_tokens, access_jwks) = if access_apps.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let tokens = state.db.list_all_gateway_service_tokens().await?;
+        let jwks = crate::access::public_jwks(&state.db, &state.secrets).await?;
+        (tokens, jwks)
+    };
+    let access = crate::access::GatewayAccessTable {
+        dash_url: state.dash_url.clone(),
+        jwks: access_jwks,
+        apps: access_apps,
+        service_tokens: access_tokens,
+    };
+    let body = serde_json::to_vec(&json!({ "routes": routes, "patterns": patterns, "access": access }))
         .map_err(anyhow::Error::from)?;
     let etag = format!("\"{}\"", &selvedge_core::sha256_hex(&body)[..32]);
     if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
         return Ok((StatusCode::NOT_MODIFIED, [("etag", etag)]).into_response());
     }
     Ok(([("etag", etag), ("content-type", "application/json".to_owned())], body).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct ServiceJwtReq {
+    app_id: String,
+    account_id: String,
+    token_id: String,
+    client_id: String,
+}
+
+/// Mints a short-lived EdDSA `Cf-Access-Jwt-Assertion` for a Service Token
+/// already validated by a gateway (private signing keys stay on the API).
+async fn access_service_jwt(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Json(body): Json<ServiceJwtReq>,
+) -> ApiResult<Response> {
+    let app = state
+        .db
+        .get_access_app_by_id(&body.app_id)
+        .await?
+        .filter(|a| a.enabled && a.account_id == body.account_id)
+        .ok_or_else(|| ApiError::not_found("Access application not found"))?;
+    let _ = state.db.touch_access_service_token(&body.token_id).await;
+    let key = crate::access::ensure_active_key(&state.db, &state.secrets).await?;
+    let now = crate::access::unix_now();
+    let exp = now + 300;
+    let claims = crate::access::AccessClaims {
+        aud: vec![app.aud],
+        sub: body.token_id,
+        email: None,
+        groups: Vec::new(),
+        common_name: Some(body.client_id),
+        iss: state.dash_url.clone().unwrap_or_else(|| "selvedge".into()),
+        iat: now,
+        exp,
+        token_type: "service".into(),
+    };
+    let jwt = crate::access::sign_jwt(&key, &claims)?;
+    Ok(Json(json!({ "jwt": jwt, "expires_at": exp })).into_response())
 }
 
 fn account_id(raw: &str) -> ApiResult<AccountId> {

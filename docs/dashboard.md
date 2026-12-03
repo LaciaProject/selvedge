@@ -131,6 +131,7 @@ can call them too.
 | `GET/POST /accounts/{id}/selvedge/members`, `DELETE …/members/{member}` | List members; invite (`{"email"}`) or add a known user (`{"user_id"}`) (admins) |
 | `GET/PUT /accounts/{id}/selvedge/oidc-group` | The account's provider group (`PUT`: admins) |
 | `GET /accounts/{id}/selvedge/tokens`, `DELETE …/tokens/{token}` | List and revoke account tokens (not with an account token) |
+| `GET /accounts/{id}/selvedge/workers-tls` | Per-account automatic `workers.dev` wildcard TLS status (`disabled`, `idle`, `pending`, `ready`, `failed`) |
 | `GET /selvedge/users`, `DELETE /selvedge/users/{user}` | People who have logged in (admins) |
 | `DELETE /accounts/{id}` | Delete an account and everything recorded for it (admins) |
 | `GET /accounts/{id}/r2/buckets/{bucket}/objects` | List objects, with `prefix`, `delimiter`, `cursor` and `per_page`, as Cloudflare does |
@@ -140,6 +141,20 @@ can call them too.
 Deleting an account removes its database records and R2 data. Durable Object storage (D1's too)
 stays in the runners' cluster bucket under the account's prefix, which the API cannot reach; the
 operator removes it.
+
+## Automatic HTTPS for Workers (Kubernetes)
+
+Because `workers.dev` URLs have two labels beneath `workersDevZone` (`<script>.<subdomain>.<workersDevZone>`), a single wildcard certificate for `*.<workersDevZone>` cannot cover them. On Kubernetes, Selvedge can opt-in manage one `Ingress` per account (`*.<subdomain>.<workersDevZone>`) wired to `cert-manager`, and surface TLS readiness in the dashboard (Overview, Worker header and Triggers). See [RFC 0004](rfcs/0004-workers-ingress-tls.md).
+
+```yaml
+workersDevZone: workers.example.com
+workersIngress:
+  enabled: true
+  ingressClassName: nginx
+  certManager:
+    issuerName: letsencrypt-dns01   # must support DNS-01 for wildcard certificates
+    issuerKind: ClusterIssuer       # or Issuer
+```
 
 ## Grafana
 

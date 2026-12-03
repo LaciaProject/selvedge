@@ -9,6 +9,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDelete, FormDialog } from "../../components/dialogs";
+import { WorkersTlsBadge } from "../../components/TlsStatus";
 import { Async, EmptyState, Mono, Section, Time } from "../../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import { authConfigQuery } from "../../lib/session";
@@ -70,7 +71,7 @@ export function Triggers({ script }: { script: string }) {
 
   const toggleDev = useChange((enabled: boolean) => call(`${path}/subdomain`, { method: "POST", json: { enabled } }), {
     done: (_, on) => (on ? t("workers.devEnabled") : t("workers.devDisabled")),
-    invalidate: [["workers-dev", script]],
+    invalidate: [["workers-dev", script], ["workers-tls"]],
   });
   const putRoutes = useChange(
     (patterns: string[]) => call(`${path}/routes`, { method: "PUT", json: patterns.map((pattern) => ({ pattern })) }),
@@ -107,7 +108,12 @@ export function Triggers({ script }: { script: string }) {
                 transitioning={toggleDev.isPending}
                 onClick={() => toggleDev.mutate(!d.enabled)}
               />
-              {d.enabled && devUrl && <ClipboardText text={devUrl} size="base" />}
+              {d.enabled && devUrl && (
+                <>
+                  <ClipboardText text={devUrl} size="base" />
+                  <WorkersTlsBadge />
+                </>
+              )}
             </div>
           )}
         </Async>

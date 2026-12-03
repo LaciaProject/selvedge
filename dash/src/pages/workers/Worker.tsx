@@ -9,6 +9,7 @@ import { useTranslation } from "react-i18next";
 import { Crumbs } from "../../components/Crumbs";
 import { ConfirmDelete } from "../../components/dialogs";
 import { UrlTabs } from "../../components/TabbedPage";
+import { WorkersTlsBadge } from "../../components/TlsStatus";
 import { Mono, Page } from "../../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import { authConfigQuery } from "../../lib/session";
@@ -48,9 +49,12 @@ export function Worker() {
       title={script}
       description={
         devUrl ? (
-          <Link href={devUrl} target="_blank" rel="noreferrer">
-            <Mono>{devUrl}</Mono>
-          </Link>
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <Link href={devUrl} target="_blank" rel="noreferrer">
+              <Mono>{devUrl}</Mono>
+            </Link>
+            <WorkersTlsBadge compact />
+          </span>
         ) : undefined
       }
       actions={

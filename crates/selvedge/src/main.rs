@@ -102,7 +102,54 @@ struct ApiArgs {
     #[command(flatten)]
     dash: DashArgs,
     #[command(flatten)]
+    workers_ingress: WorkersIngressArgs,
+    #[command(flatten)]
     drain: DrainArgs,
+}
+
+/// Automatic Kubernetes Ingress and TLS for per-account `workers.dev` wildcard
+/// domains (RFC 0004). Opt-in; runs in the `api` process.
+#[derive(Args, Clone)]
+struct WorkersIngressArgs {
+    /// Automatically reconcile a Kubernetes Ingress for each account's
+    /// `*.<subdomain>.<workersDevZone>` once it publishes a `workers.dev` Worker.
+    #[arg(
+        long,
+        env = "SELVEDGE_WORKERS_INGRESS_ENABLED",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    workers_ingress_enabled: bool,
+    /// Kubernetes IngressClass name for generated Ingresses.
+    #[arg(long, env = "SELVEDGE_WORKERS_INGRESS_CLASS")]
+    workers_ingress_class: Option<String>,
+    /// cert-manager ClusterIssuer or Issuer name attached via annotation.
+    #[arg(long, env = "SELVEDGE_WORKERS_INGRESS_ISSUER_NAME")]
+    workers_ingress_issuer_name: Option<String>,
+    /// `ClusterIssuer` or `Issuer`.
+    #[arg(long, env = "SELVEDGE_WORKERS_INGRESS_ISSUER_KIND", default_value = "ClusterIssuer")]
+    workers_ingress_issuer_kind: String,
+    /// Prefix for generated Ingress and TLS Secret names (`<prefix>-<account>`).
+    #[arg(long, env = "SELVEDGE_WORKERS_INGRESS_PREFIX", default_value = "slv-acct")]
+    workers_ingress_prefix: String,
+    /// Helm release / instance name stamped on managed Ingress labels.
+    #[arg(long, env = "SELVEDGE_WORKERS_INGRESS_INSTANCE", default_value = "selvedge")]
+    workers_ingress_instance: String,
+    /// Kubernetes Service name for the Selvedge gateway backend.
+    #[arg(long, env = "SELVEDGE_WORKERS_INGRESS_GATEWAY_SERVICE", default_value = "selvedge-gateway")]
+    workers_ingress_gateway_service: String,
+    /// Kubernetes Service port for the Selvedge gateway backend.
+    #[arg(long, env = "SELVEDGE_WORKERS_INGRESS_GATEWAY_PORT", default_value_t = 80)]
+    workers_ingress_gateway_port: u16,
+    /// Extra Ingress annotations as a JSON object (`{"k":"v"}`).
+    #[arg(long, env = "SELVEDGE_WORKERS_INGRESS_ANNOTATIONS")]
+    workers_ingress_annotations: Option<String>,
+    /// Extra Ingress labels as a JSON object (`{"k":"v"}`).
+    #[arg(long, env = "SELVEDGE_WORKERS_INGRESS_LABELS")]
+    workers_ingress_labels: Option<String>,
+    /// Periodic reconciliation interval in seconds.
+    #[arg(long, env = "SELVEDGE_WORKERS_INGRESS_INTERVAL", default_value_t = 30)]
+    workers_ingress_interval: u64,
 }
 
 /// The web dashboard (RFC 0003): its own listener, for its own domain.
@@ -606,6 +653,7 @@ async fn api_state(args: &ApiArgs) -> Result<Arc<ApiState>> {
     if let Some(t) = &args.admin_token {
         db.ensure_admin_token(t).await?;
     }
+    let workers_ingress = start_workers_ingress(&db, args)?;
     Ok(Arc::new(ApiState {
         tails: selvedge_server::tail::Hub::start(db.clone()),
         db,
@@ -616,6 +664,7 @@ async fn api_state(args: &ApiArgs) -> Result<Arc<ApiState>> {
         r2_dev_zone: args.r2_dev_zone.clone(),
         gateway_url: args.gateway_url.as_ref().map(|u| u.trim_end_matches('/').to_owned()),
         containers: containers_config(&args.registry, &args.internal.internal_token)?,
+        workers_ingress,
         http: selvedge_server::tls::reqwest(
             reqwest::Client::builder(),
             &[selvedge_server::tls::Role::Gateway],
@@ -624,6 +673,53 @@ async fn api_state(args: &ApiArgs) -> Result<Arc<ApiState>> {
         .timeout(Duration::from_secs(60))
         .build()?,
     }))
+}
+
+fn parse_string_map(raw: Option<&str>, flag: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(std::collections::BTreeMap::new()),
+        Some(s) => serde_json::from_str(s).with_context(|| format!("parsing {flag} as a JSON string map")),
+    }
+}
+
+fn start_workers_ingress(
+    db: &Db,
+    args: &ApiArgs,
+) -> Result<Option<Arc<selvedge_server::ingress::WorkersIngressController>>> {
+    let a = &args.workers_ingress;
+    if !a.workers_ingress_enabled {
+        return Ok(None);
+    }
+    let zone = args
+        .workers_dev_zone
+        .clone()
+        .filter(|z| !z.trim().is_empty())
+        .context("--workers-ingress-enabled requires --workers-dev-zone")?;
+    let issuer_kind = selvedge_server::ingress::IssuerKind::parse(&a.workers_ingress_issuer_kind)?;
+    let cfg = selvedge_server::ingress::WorkersIngressConfig {
+        workers_dev_zone: zone,
+        gateway_service: a.workers_ingress_gateway_service.clone(),
+        gateway_port: a.workers_ingress_gateway_port,
+        ingress_class: a.workers_ingress_class.clone().filter(|s| !s.is_empty()),
+        issuer_name: a.workers_ingress_issuer_name.clone().filter(|s| !s.is_empty()),
+        issuer_kind,
+        name_prefix: a.workers_ingress_prefix.clone(),
+        instance: a.workers_ingress_instance.clone(),
+        annotations: parse_string_map(
+            a.workers_ingress_annotations.as_deref(),
+            "--workers-ingress-annotations",
+        )?,
+        labels: parse_string_map(a.workers_ingress_labels.as_deref(), "--workers-ingress-labels")?,
+        reconcile_interval: Duration::from_secs(a.workers_ingress_interval.max(5)),
+    };
+    let client = Arc::new(selvedge_server::ingress::KubeIngressClient::in_cluster()?);
+    tracing::info!(
+        zone = %cfg.workers_dev_zone,
+        gateway = %cfg.gateway_service,
+        issuer = cfg.issuer_name.as_deref().unwrap_or(""),
+        "starting per-account workers Ingress reconciler"
+    );
+    Ok(Some(selvedge_server::ingress::WorkersIngressController::start(db.clone(), cfg, client)))
 }
 
 /// The API's part in containers, if a registry is configured.

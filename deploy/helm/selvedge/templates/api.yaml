@@ -1,5 +1,44 @@
 {{- $name := include "selvedge.name" . -}}
 {{- $c := dict "root" . "component" "api" -}}
+{{- if .Values.workersIngress.enabled }}
+# Least-privilege RBAC for per-account workers.dev Ingress & TLS status (RFC 0004).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-api
+  labels: {{- include "selvedge.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-api-workers-ingress
+  labels: {{- include "selvedge.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [get, list, create, update, patch, delete]
+  - apiGroups: [cert-manager.io]
+    resources: [certificates]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-api-workers-ingress
+  labels: {{- include "selvedge.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-api-workers-ingress
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}-api
+    namespace: {{ .Release.Namespace }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,6 +55,9 @@ spec:
       {{- include "selvedge.metricsAnnotations" . | nindent 6 }}
     spec:
       {{- include "selvedge.pod" $c | nindent 6 }}
+      {{- if .Values.workersIngress.enabled }}
+      serviceAccountName: {{ $name }}-api
+      {{- end }}
       containers:
         - name: api
           image: {{ include "selvedge.image" . }}
@@ -38,6 +80,39 @@ spec:
             {{- include "selvedge.tlsEnv" . | nindent 12 }}
             - name: SELVEDGE_WORKERS_DEV_ZONE
               value: {{ .Values.workersDevZone | quote }}
+            {{- if .Values.workersIngress.enabled }}
+            {{- $wi := .Values.workersIngress }}
+            - name: SELVEDGE_WORKERS_INGRESS_ENABLED
+              value: "true"
+            - name: SELVEDGE_WORKERS_INGRESS_PREFIX
+              value: {{ $wi.namePrefix | default (printf "%s-acct" $name) | quote }}
+            - name: SELVEDGE_WORKERS_INGRESS_INSTANCE
+              value: {{ .Release.Name | quote }}
+            - name: SELVEDGE_WORKERS_INGRESS_GATEWAY_SERVICE
+              value: {{ printf "%s-gateway" $name | quote }}
+            - name: SELVEDGE_WORKERS_INGRESS_GATEWAY_PORT
+              value: {{ .Values.gateway.service.port | quote }}
+            - name: SELVEDGE_WORKERS_INGRESS_INTERVAL
+              value: {{ $wi.reconcileIntervalSeconds | quote }}
+            {{- with $wi.ingressClassName }}
+            - name: SELVEDGE_WORKERS_INGRESS_CLASS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $wi.certManager.issuerName }}
+            - name: SELVEDGE_WORKERS_INGRESS_ISSUER_NAME
+              value: {{ . | quote }}
+            - name: SELVEDGE_WORKERS_INGRESS_ISSUER_KIND
+              value: {{ $wi.certManager.issuerKind | default "ClusterIssuer" | quote }}
+            {{- end }}
+            {{- with $wi.annotations }}
+            - name: SELVEDGE_WORKERS_INGRESS_ANNOTATIONS
+              value: {{ . | toJson | quote }}
+            {{- end }}
+            {{- with $wi.labels }}
+            - name: SELVEDGE_WORKERS_INGRESS_LABELS
+              value: {{ . | toJson | quote }}
+            {{- end }}
+            {{- end }}
             {{- if and .Values.data.r2S3.enabled .Values.data.r2S3.devZone }}
             - name: SELVEDGE_R2_DEV_ZONE
               value: {{ .Values.data.r2S3.devZone | quote }}

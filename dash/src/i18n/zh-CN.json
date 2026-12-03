@@ -193,6 +193,13 @@
     "quickStartHelp": "使用账号 API Token 将 Wrangler 指向平台 API 即可部署。",
     "recentDeployments": "最近部署的 Worker"
   },
+  "tls": {
+    "ready": "HTTPS 已就绪",
+    "pending": "HTTPS 签发中",
+    "failed": "HTTPS 异常",
+    "pendingHelp": "正在为此账号的 Workers 域名签发通配符 TLS 证书，通常会在一分钟内完成。",
+    "failedHelp": "自动签发 TLS 证书时发生错误，请检查集群的 cert-manager 状态。"
+  },
   "workers": {
     "description": "在这里直接在线创建 Worker，或使用 wrangler 部署与管理。",
     "list": "Workers",

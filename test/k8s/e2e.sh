@@ -106,6 +106,70 @@ check "the session outlasts a rolling restart of the API" "200" "$(dash -o /dev/
 check "and reaches the account" "k8s" "$(dash "$DASH/client/v4/accounts/$ACCOUNT" | json '["result"]["name"]')"
 kill $DASH_PF
 
+# 2b. Automatic per-account workers.dev Ingress & TLS (RFC 0004).
+ING_NAME="slv-acct-$ACCOUNT"
+wait_ingress() {
+  local name=$1 field=$2 want=$3 got=""
+  for _ in $(seq 1 40); do
+    got=$($K get ingress "$name" -o "jsonpath=$field" 2>/dev/null || true)
+    [ "$got" = "$want" ] && { echo "$got"; return; }
+    sleep 0.5
+  done
+  echo "$got"
+}
+wait_tls_status() {
+  local acct=$1 tok=$2 want=$3 got=""
+  for _ in $(seq 1 40); do
+    got=$(curl -sf -H "Authorization: Bearer $tok" "$API/accounts/$acct/selvedge/workers-tls" | json '["result"]["status"]' 2>/dev/null || true)
+    [ "$got" = "$want" ] && { echo "$got"; return; }
+    sleep 0.5
+  done
+  echo "$got"
+}
+check "workers.dev Ingress is created with wildcard host" "*.$SUBDOMAIN.workers.local" \
+  "$(wait_ingress "$ING_NAME" '{.spec.rules[0].host}' "*.$SUBDOMAIN.workers.local")"
+check "Ingress uses configured ingressClassName" "nginx" \
+  "$($K get ingress "$ING_NAME" -o jsonpath='{.spec.ingressClassName}')"
+check "Ingress routes to the gateway service" "slv-gateway" \
+  "$($K get ingress "$ING_NAME" -o jsonpath='{.spec.rules[0].http.paths[0].backend.service.name}')"
+check "Ingress carries cert-manager ClusterIssuer annotation" "selfsigned-test" \
+  "$($K get ingress "$ING_NAME" -o "jsonpath={.metadata.annotations['cert-manager\.io/cluster-issuer']}")"
+check "Ingress configures TLS secret" "$ING_NAME-tls" \
+  "$($K get ingress "$ING_NAME" -o jsonpath='{.spec.tls[0].secretName}')"
+check "workers-tls reports pending before certificate Secret exists" "pending" \
+  "$(wait_tls_status "$ACCOUNT" "$TOKEN" "pending")"
+$K create secret generic "$ING_NAME-tls" --from-literal=tls.crt=dummy-cert --from-literal=tls.key=dummy-key > /dev/null
+check "workers-tls transitions to ready once TLS Secret is populated" "ready" \
+  "$(wait_tls_status "$ACCOUNT" "$TOKEN" "ready")"
+
+TLS_ACCT=$(admin -X POST "$API/accounts" -d '{"name":"tls-lifecycle"}' | json '["result"]["id"]')
+TLS_TOK=$(admin -X POST "$API/accounts/$TLS_ACCT/selvedge/tokens" -d '{"name":"tls"}' | json '["result"]["value"]')
+TLS_SUB=$(curl -sf -H "Authorization: Bearer $TLS_TOK" "$API/accounts/$TLS_ACCT/workers/subdomain" | json '["result"]["subdomain"]')
+TLS_ING="slv-acct-$TLS_ACCT"
+check "new account without Workers reports idle TLS status" "idle" \
+  "$(wait_tls_status "$TLS_ACCT" "$TLS_TOK" "idle")"
+printf 'export default { fetch() { return new Response("ok"); } };\n' > "$WORK/probe.js"
+curl -sf -X PUT "$API/accounts/$TLS_ACCT/workers/scripts/probe" -H "Authorization: Bearer $TLS_TOK" \
+  -F 'metadata={"main_module":"index.js","compatibility_date":"2026-10-01"};type=application/json' \
+  -F "index.js=@$WORK/probe.js;filename=index.js;type=application/javascript+module" > /dev/null
+curl -sf -X POST "$API/accounts/$TLS_ACCT/workers/scripts/probe/subdomain" \
+  -H "Authorization: Bearer $TLS_TOK" -H 'content-type: application/json' -d '{"enabled":true}' > /dev/null
+check "publishing a Worker provisions account Ingress" "*.$TLS_SUB.workers.local" \
+  "$(wait_ingress "$TLS_ING" '{.spec.rules[0].host}' "*.$TLS_SUB.workers.local")"
+curl -sf -X PUT "$API/accounts/$TLS_ACCT/workers/subdomain" \
+  -H "Authorization: Bearer $TLS_TOK" -H 'content-type: application/json' -d '{"subdomain":"renamed-tls-acct"}' > /dev/null
+check "renaming subdomain updates Ingress wildcard host" "*.renamed-tls-acct.workers.local" \
+  "$(wait_ingress "$TLS_ING" '{.spec.rules[0].host}' "*.renamed-tls-acct.workers.local")"
+curl -sf -X POST "$API/accounts/$TLS_ACCT/workers/scripts/probe/subdomain" \
+  -H "Authorization: Bearer $TLS_TOK" -H 'content-type: application/json' -d '{"enabled":false}' > /dev/null
+gone=""
+for _ in $(seq 1 40); do
+  if ! $K get ingress "$TLS_ING" > /dev/null 2>&1; then gone=yes; break; fi
+  sleep 0.5
+done
+check "disabling workers.dev cleans up the managed Ingress" "yes" "$gone"
+admin -X DELETE "$API/accounts/$TLS_ACCT" > /dev/null
+
 # 3. Losing a zone: kill the node of a runner that runs this account.
 victim=""
 for pod in $($K get pods -l app.kubernetes.io/component=runner -o name); do

@@ -23,6 +23,26 @@ replicas:
 # workers.dev enabled. Point a wildcard DNS record at the gateway.
 workersDevZone: workers.local
 
+# Opt-in Kubernetes Ingress and TLS automation for per-account Worker domains
+# `*.<account subdomain>.<workersDevZone>` (RFC 0004).
+# When enabled, the API pod receives a least-privilege namespace Role to manage
+# Ingresses for accounts that have at least one workers.dev Worker and read
+# cert-manager Certificate / Secret readiness for the dashboard.
+workersIngress:
+  enabled: false
+  ingressClassName: ""
+  # Prefix for generated Ingress (`<prefix>-<account>`) and TLS Secret
+  # (`<prefix>-<account>-tls`) names. Defaults to `<release>-acct`.
+  namePrefix: ""
+  reconcileIntervalSeconds: 30
+  certManager:
+    # Name of a DNS-01 capable ClusterIssuer or Issuer for wildcard issuance.
+    issuerName: ""
+    # ClusterIssuer or Issuer.
+    issuerKind: ClusterIssuer
+  annotations: {}
+  labels: {}
+
 # Platform secrets. Leave empty to generate them on install; they are kept in
 # a Secret that `helm uninstall` does not delete. Or name an existing Secret
 # with keys master-key, internal-token, admin-token and cluster-secret.

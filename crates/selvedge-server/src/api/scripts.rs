@@ -213,6 +213,7 @@ async fn upload(
 ) -> ApiResult<Response> {
     let id = script_access(&state, &caller, &account, &script).await?;
     let (version, info, meta) = create_version(&state, &id, &script, form, true).await?;
+    state.notify_workers_ingress();
     let mut result = script_json(&info);
     result["compatibility_date"] = json!(meta.compatibility_date);
     result["compatibility_flags"] = json!(meta.compatibility_flags);
@@ -448,6 +449,7 @@ async fn delete(
             "This Worker does not exist on your account.",
         ));
     }
+    state.notify_workers_ingress();
     Ok(ok(json!({ "id": script })))
 }
 
@@ -656,6 +658,7 @@ async fn put_subdomain(
     if !state.db.set_subdomain(&id, &s).await? {
         return Err(ApiError::new(http::StatusCode::CONFLICT, 10036, "Subdomain is not available"));
     }
+    state.notify_workers_ingress();
     Ok(ok(json!({ "subdomain": s })))
 }
 
@@ -688,6 +691,7 @@ async fn set_script_subdomain(
     if !state.db.set_workers_dev(&id, &script, body.enabled).await? {
         return Err(ApiError::not_found("This Worker does not exist on your account."));
     }
+    state.notify_workers_ingress();
     Ok(ok(json!({ "enabled": body.enabled, "previews_enabled": false })))
 }
 

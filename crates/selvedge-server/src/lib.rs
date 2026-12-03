@@ -13,6 +13,7 @@ pub mod data;
 pub mod dispatch;
 pub mod error;
 pub mod gateway;
+pub mod ingress;
 pub mod kvlogic;
 pub mod metrics;
 pub mod proxy;

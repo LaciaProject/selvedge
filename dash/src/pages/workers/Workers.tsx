@@ -160,7 +160,7 @@ function CreateWorkerDialog({ open, onOpenChange }: { open: boolean; onOpenChang
     },
     {
       done: (script) => t("workers.created", { name: script }),
-      invalidate: [["scripts"]],
+      invalidate: [["scripts"], ["workers-tls"]],
       silentError: true,
     },
   );

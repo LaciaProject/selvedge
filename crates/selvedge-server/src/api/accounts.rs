@@ -20,6 +20,7 @@ pub fn routes() -> Router<State> {
         .route("/client/v4/accounts/{account}", get(account).put(update).patch(update).delete(delete))
         .route("/client/v4/accounts/{account}/tokens/verify", get(verify))
         .route("/client/v4/accounts/{account}/selvedge/tokens", post(create_token))
+        .route("/client/v4/accounts/{account}/selvedge/workers-tls", get(workers_tls))
 }
 
 async fn user(caller: Caller, ext: axum::http::Extensions) -> Response {
@@ -127,8 +128,44 @@ async fn delete(
     if !state.db.delete_account(&id).await? {
         return Err(ApiError::not_found("Account not found"));
     }
+    state.notify_workers_ingress();
     tracing::info!(account = %id, by = super::dash_user(&ext).map(|u| u.id.as_str()), "account deleted");
     Ok(ok(json!({ "id": id })))
+}
+
+/// HTTPS readiness for this account's `*.<subdomain>.<workersDevZone>` Ingress
+/// when Kubernetes auto-provisioning (RFC 0004) is enabled.
+async fn workers_tls(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    if state.workers_ingress.is_none() {
+        return Ok(ok(json!({
+            "enabled": false,
+            "status": "disabled",
+            "host": null,
+            "message": null,
+            "updated_on": null,
+        })));
+    }
+    match state.db.workers_tls(&id).await? {
+        Some(rec) => Ok(ok(json!({
+            "enabled": true,
+            "status": rec.status,
+            "host": rec.host,
+            "message": rec.message,
+            "updated_on": rec.updated_on,
+        }))),
+        None => Ok(ok(json!({
+            "enabled": true,
+            "status": "idle",
+            "host": null,
+            "message": null,
+            "updated_on": null,
+        }))),
+    }
 }
 
 /// Creates an API token scoped to one account. A Selvedge extension. Platform

@@ -13,7 +13,7 @@
   "dependencies": {
     "@cloudflare/kumo": "2.19.0",
     "@phosphor-icons/react": "^2.1.10",
-    "@tanstack/react-query": "^5.108.0",
+    "@tanstack/react-query": "^5.108.4",
     "@tanstack/react-router": "^1.170.46",
     "i18next": "^27.1.5",
     "react": "^19.3.1",

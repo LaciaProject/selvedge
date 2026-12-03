@@ -12,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import { initI18n } from "./i18n";
 import { setUnauthorizedHandler } from "./lib/api";
 import { queryClient } from "./lib/session";
+import { initTheme } from "./lib/theme";
 import { toasts } from "./lib/toast";
 import { router } from "./router";
 
@@ -54,6 +55,7 @@ setUnauthorizedHandler(() => {
   }
 });
 
+initTheme();
 initI18n().then(() => {
   createRoot(document.getElementById("root")!).render(
     <StrictMode>

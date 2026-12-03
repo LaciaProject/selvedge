@@ -71,6 +71,19 @@ test("the provider's group makes members too", async ({ browser }) => {
   await ctx.close();
 });
 
+test("a new user with no memberships gets a personal account automatically", async ({ browser }) => {
+  const ctx = await browser.newContext({ locale: "en-US" });
+  const page = await ctx.newPage();
+  await oidcLogin(page, "carol@example.com");
+  const m = await me(page);
+  expect(m.body.admin).toBe(false);
+  expect(m.body.accounts.map((a: { name: string }) => a.name)).toEqual(["Carol Solo"]);
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Carol Solo");
+  await page.goto("/profile");
+  await expect(page.getByText("carol@example.com")).toBeVisible();
+  await ctx.close();
+});
+
 test("removing a member takes effect at once", async () => {
   const members = (await (await apiCall(`/accounts/${teamId}/selvedge/members`)).json()).result as {
     id: string;

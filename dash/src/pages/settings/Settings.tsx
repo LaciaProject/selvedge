@@ -26,12 +26,121 @@ export function Settings() {
   const tabs = [
     { value: "members", label: t("settings.tabs.members"), render: () => <Members admin={!!me?.admin} /> },
     { value: "tokens", label: t("settings.tabs.tokens"), render: () => <Tokens /> },
+    { value: "general", label: t("settings.tabs.general"), render: () => <General account={info.data} /> },
   ];
   if (me?.admin) tabs.push({ value: "danger", label: t("settings.tabs.danger"), render: () => <Danger name={info.data?.name} /> });
   return (
     <Page title={t("nav.settings")} description={info.data?.name}>
       <UrlTabs current={search.tab} tabs={tabs} />
     </Page>
+  );
+}
+
+function General({ account }: { account?: Account }) {
+  const { t } = useTranslation();
+  const { account: accountId, call } = useAccountApi();
+  const subdomain = useAccountQuery<{ subdomain: string }>(["subdomain"], "/workers/subdomain");
+  const [name, setName] = useState(account?.name ?? "");
+  const [sub, setSub] = useState(subdomain.data?.subdomain ?? "");
+  const [nameDirty, setNameDirty] = useState(false);
+  const [subDirty, setSubDirty] = useState(false);
+
+  const displayedName = nameDirty ? name : (account?.name ?? "");
+  const displayedSub = subDirty ? sub : (subdomain.data?.subdomain ?? "");
+
+  const saveName = useChange(() => call("", { method: "PATCH", json: { name: displayedName.trim() } }), {
+    done: t("settings.nameSaved"),
+    invalidate: [["account"]],
+  });
+  const saveSub = useChange(
+    () => call("/workers/subdomain", { method: "PUT", json: { subdomain: displayedSub.trim().toLowerCase() } }),
+    {
+      done: t("settings.subdomainSaved"),
+      invalidate: [["subdomain"]],
+    },
+  );
+
+  return (
+    <div className="flex flex-col gap-6">
+      <Section title={t("settings.accountProfile")} description={t("settings.accountProfileHelp")}>
+        <div className="flex max-w-lg flex-col gap-4">
+          <div className="flex flex-col gap-1">
+            <span className="text-sm text-kumo-subtle">{t("overview.accountId")}</span>
+            <ClipboardText text={accountId} size="base" />
+          </div>
+          <form
+            className="flex flex-col gap-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              saveName.mutate(undefined, {
+                onSuccess: () => {
+                  setNameDirty(false);
+                  queryClient.invalidateQueries({ queryKey: ["me"] });
+                },
+              });
+            }}
+          >
+            <Input
+              label={t("settings.accountName")}
+              value={displayedName}
+              onChange={(e) => {
+                setName(e.target.value);
+                setNameDirty(true);
+              }}
+              autoComplete="off"
+            />
+            <div>
+              <Button
+                type="submit"
+                size="sm"
+                loading={saveName.isPending}
+                disabled={!displayedName.trim() || displayedName.trim() === (account?.name ?? "")}
+              >
+                {t("common.save")}
+              </Button>
+            </div>
+          </form>
+        </div>
+      </Section>
+
+      <Section title={t("overview.subdomain")} description={t("settings.subdomainHelp")}>
+        <form
+          className="flex max-w-lg flex-col gap-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            saveSub.mutate(undefined, {
+              onSuccess: () => {
+                setSubDirty(false);
+                queryClient.invalidateQueries({ queryKey: ["me"] });
+              },
+            });
+          }}
+        >
+          <Input
+            label={t("overview.subdomain")}
+            value={displayedSub}
+            onChange={(e) => {
+              setSub(e.target.value);
+              setSubDirty(true);
+            }}
+            autoComplete="off"
+          />
+          <div>
+            <Button
+              type="submit"
+              size="sm"
+              loading={saveSub.isPending}
+              disabled={
+                !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(displayedSub.trim().toLowerCase()) ||
+                displayedSub.trim().toLowerCase() === (subdomain.data?.subdomain ?? "")
+              }
+            >
+              {t("common.save")}
+            </Button>
+          </div>
+        </form>
+      </Section>
+    </div>
   );
 }
 

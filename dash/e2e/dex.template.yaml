@@ -35,3 +35,9 @@ staticPasswords:
     emailVerified: true
     userID: 1b1f2d6e-0000-4000-8000-000000000003
     groups: [team-blue]
+  - email: carol@example.com
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: carol
+    name: Carol Solo
+    emailVerified: true
+    userID: 1b1f2d6e-0000-4000-8000-000000000004

@@ -40,6 +40,7 @@ Without the chart, `selvedge api` (or `selvedge all`) takes these flags:
 | `--dash-url` | `SELVEDGE_DASH_URL` | | Its public URL (required with `--dash-listen`) |
 | `--dash-dir` | `SELVEDGE_DASH_DIR` | | The built files (`dash/dist`) |
 | `--dash-token-login` | `SELVEDGE_DASH_TOKEN_LOGIN` | `true` | Allow logging in with an API token |
+| `--dash-auto-create-account` | `SELVEDGE_DASH_AUTO_CREATE_ACCOUNT` | `true` | Auto-provision a personal account on first OIDC login when a user has none |
 | `--dash-session-idle` | `SELVEDGE_DASH_SESSION_IDLE` | 28800 | Seconds a session may sit idle |
 | `--dash-session-max` | `SELVEDGE_DASH_SESSION_MAX` | 86400 | Seconds a session lasts at most |
 
@@ -72,11 +73,12 @@ dash:
     groupsClaim: groups                           # or a dotted path: realm_access.roles
     adminGroups: [platform-admins]
     adminEmails: [ops@example.com]
+    trustUnverifiedEmail: false                   # set true only for trusted internal IdPs that omit email_verified
 ```
 
 The flags are `--oidc-issuer`, `--oidc-client-id`, `--oidc-client-secret`, `--oidc-name`,
-`--oidc-scopes`, `--oidc-groups-claim`, `--oidc-admin-groups` and `--oidc-admin-emails`, or the
-same names as `SELVEDGE_OIDC_*` variables.
+`--oidc-scopes`, `--oidc-groups-claim`, `--oidc-admin-groups`, `--oidc-admin-emails` and
+`--oidc-trust-unverified-email`, or the same names as `SELVEDGE_OIDC_*` variables.
 
 When the ID token lacks the email or the groups, Selvedge asks the userinfo endpoint. A provider
 that offers RP-initiated logout (`end_session_endpoint`) is logged out of too; register
@@ -96,6 +98,10 @@ People are known by the provider's `(issuer, subject)`, not by email, which can 
     not the email.
   - The provider's group: an admin sets the account's group, and everyone in it is a member. Groups
     are read at each login, so leaving the group takes effect at the next one.
+  - Automatic personal account (`dash.autoCreateAccount`, on by default): when a non-admin user logs
+    in for the first time with no memberships or matching group, Selvedge creates a personal account
+    for them so they can start using the dashboard right away. Only platform admins can create
+    additional accounts.
 
 Removing a member takes effect on their next request. Removing a user ends their memberships and
 sessions. Tokens a person made keep working until someone revokes them; the token list marks those

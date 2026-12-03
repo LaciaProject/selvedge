@@ -47,6 +47,18 @@ const home = createRoute({
   component: lazyRouteComponent(() => import("./pages/Home"), "Home"),
 });
 
+const accountsHome = createRoute({
+  getParentRoute: () => app,
+  path: "/accounts",
+  component: lazyRouteComponent(() => import("./pages/Accounts"), "Accounts"),
+});
+
+const profile = createRoute({
+  getParentRoute: () => app,
+  path: "/profile",
+  component: lazyRouteComponent(() => import("./pages/Profile"), "Profile"),
+});
+
 const account = createRoute({ getParentRoute: () => app, path: "/accounts/$account" });
 
 // Pages load when first visited, so the first screen stays small.
@@ -131,6 +143,12 @@ const accountRoutes = [
   }),
   createRoute({
     getParentRoute: () => account,
+    path: "/domains",
+    validateSearch: tabSearch,
+    component: lazyRouteComponent(() => import("./pages/Domains"), "Domains"),
+  }),
+  createRoute({
+    getParentRoute: () => account,
     path: "/settings",
     validateSearch: tabSearch,
     component: lazyRouteComponent(() => import("./pages/settings/Settings"), "Settings"),
@@ -144,7 +162,7 @@ const admin = createRoute({
   component: lazyRouteComponent(() => import("./pages/admin/Admin"), "Admin"),
 });
 
-const tree = root.addChildren([login, app.addChildren([home, account.addChildren(accountRoutes), admin])]);
+const tree = root.addChildren([login, app.addChildren([home, accountsHome, profile, account.addChildren(accountRoutes), admin])]);
 
 export const router = createRouter({
   routeTree: tree,

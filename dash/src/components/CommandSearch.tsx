@@ -1,0 +1,249 @@
+import { Dialog } from "@cloudflare/kumo/components/dialog";
+import { Input } from "@cloudflare/kumo/components/input";
+import {
+  BuildingsIcon,
+  CodeIcon,
+  CubeIcon,
+  DatabaseIcon,
+  FlowArrowIcon,
+  GearIcon,
+  GlobeIcon,
+  HouseIcon,
+  KeyIcon,
+  MagnifyingGlassIcon,
+  PackageIcon,
+  QueueIcon,
+  ShapesIcon,
+  ShieldCheckIcon,
+  UserCircleIcon,
+} from "@phosphor-icons/react";
+import { useQuery } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
+import { type ComponentType, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { accountPath, api } from "../lib/api";
+import { meQuery } from "../lib/session";
+import type { Bucket, D1Database, KvNamespace, Queue, Script, Workflow } from "../lib/types";
+
+type Item = {
+  id: string;
+  group: string;
+  label: string;
+  detail?: string;
+  to: string;
+  icon: ComponentType<{ size?: number; className?: string }>;
+};
+
+export function CommandSearch({
+  open,
+  onOpenChange,
+  account,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  account?: string;
+}) {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const me = useQuery(meQuery).data;
+  const [query, setQuery] = useState("");
+  const [index, setIndex] = useState(0);
+
+  const scripts = useQuery({
+    queryKey: [account, "scripts"],
+    queryFn: () => api<Script[]>(accountPath(account!, "/workers/scripts")),
+    enabled: open && !!account,
+  });
+  const kv = useQuery({
+    queryKey: [account, "kv"],
+    queryFn: () => api<KvNamespace[]>(accountPath(account!, "/storage/kv/namespaces?per_page=100")),
+    enabled: open && !!account,
+  });
+  const d1 = useQuery({
+    queryKey: [account, "d1"],
+    queryFn: () => api<D1Database[]>(accountPath(account!, "/d1/database")),
+    enabled: open && !!account,
+  });
+  const r2 = useQuery({
+    queryKey: [account, "r2"],
+    queryFn: () => api<{ buckets: Bucket[] }>(accountPath(account!, "/r2/buckets")),
+    enabled: open && !!account,
+  });
+  const queues = useQuery({
+    queryKey: [account, "queues"],
+    queryFn: () => api<Queue[]>(accountPath(account!, "/queues")),
+    enabled: open && !!account,
+  });
+  const workflows = useQuery({
+    queryKey: [account, "workflows"],
+    queryFn: () => api<Workflow[]>(accountPath(account!, "/workflows")),
+    enabled: open && !!account,
+  });
+
+  const items = useMemo(() => {
+    const out: Item[] = [];
+    const navGroup = t("search.groups.navigation");
+    if (account) {
+      const base = `/accounts/${account}`;
+      out.push(
+        { id: "nav-overview", group: navGroup, label: t("nav.overview"), to: base, icon: HouseIcon },
+        { id: "nav-workers", group: navGroup, label: t("nav.workers"), to: `${base}/workers`, icon: CodeIcon },
+        { id: "nav-do", group: navGroup, label: t("nav.durableObjects"), to: `${base}/durable-objects`, icon: ShapesIcon },
+        { id: "nav-containers", group: navGroup, label: t("nav.containers"), to: `${base}/containers`, icon: CubeIcon },
+        { id: "nav-workflows", group: navGroup, label: t("nav.workflows"), to: `${base}/workflows`, icon: FlowArrowIcon },
+        { id: "nav-kv", group: navGroup, label: t("nav.kv"), to: `${base}/kv`, icon: KeyIcon },
+        { id: "nav-d1", group: navGroup, label: t("nav.d1"), to: `${base}/d1`, icon: DatabaseIcon },
+        { id: "nav-r2", group: navGroup, label: t("nav.r2"), to: `${base}/r2`, icon: PackageIcon },
+        { id: "nav-queues", group: navGroup, label: t("nav.queues"), to: `${base}/queues`, icon: QueueIcon },
+        { id: "nav-domains", group: navGroup, label: t("nav.domains"), to: `${base}/domains`, icon: GlobeIcon },
+        { id: "nav-settings", group: navGroup, label: t("nav.settings"), to: `${base}/settings`, icon: GearIcon },
+      );
+    }
+    out.push(
+      { id: "nav-accounts", group: navGroup, label: t("nav.allAccounts"), to: "/accounts", icon: BuildingsIcon },
+      { id: "nav-profile", group: navGroup, label: t("nav.profile"), to: "/profile", icon: UserCircleIcon },
+    );
+    if (me?.admin) {
+      out.push({ id: "nav-admin", group: navGroup, label: t("nav.admin"), to: "/admin", icon: ShieldCheckIcon });
+    }
+
+    const acctGroup = t("search.groups.accounts");
+    for (const a of me?.accounts ?? []) {
+      out.push({ id: `acct-${a.id}`, group: acctGroup, label: a.name, detail: a.id, to: `/accounts/${a.id}`, icon: BuildingsIcon });
+    }
+
+    if (account) {
+      const base = `/accounts/${account}`;
+      for (const s of scripts.data ?? []) {
+        out.push({
+          id: `w-${s.id}`,
+          group: t("nav.workers"),
+          label: s.id,
+          to: `${base}/workers/${encodeURIComponent(s.id)}`,
+          icon: CodeIcon,
+        });
+      }
+      for (const n of kv.data ?? []) {
+        out.push({ id: `kv-${n.id}`, group: t("nav.kv"), label: n.title, detail: n.id, to: `${base}/kv/${n.id}`, icon: KeyIcon });
+      }
+      for (const db of d1.data ?? []) {
+        out.push({ id: `d1-${db.uuid}`, group: t("nav.d1"), label: db.name, detail: db.uuid, to: `${base}/d1/${db.uuid}`, icon: DatabaseIcon });
+      }
+      for (const b of r2.data?.buckets ?? []) {
+        out.push({
+          id: `r2-${b.name}`,
+          group: t("nav.r2"),
+          label: b.name,
+          to: `${base}/r2/${encodeURIComponent(b.name)}`,
+          icon: PackageIcon,
+        });
+      }
+      for (const q of queues.data ?? []) {
+        out.push({
+          id: `q-${q.queue_id}`,
+          group: t("nav.queues"),
+          label: q.queue_name,
+          to: `${base}/queues/${q.queue_id}`,
+          icon: QueueIcon,
+        });
+      }
+      for (const wf of workflows.data ?? []) {
+        out.push({
+          id: `wf-${wf.name}`,
+          group: t("nav.workflows"),
+          label: wf.name,
+          to: `${base}/workflows/${encodeURIComponent(wf.name)}`,
+          icon: FlowArrowIcon,
+        });
+      }
+    }
+    return out;
+  }, [account, me, scripts.data, kv.data, d1.data, r2.data, queues.data, workflows.data, t]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return items.slice(0, 20);
+    return items
+      .filter((it) => it.label.toLowerCase().includes(q) || it.group.toLowerCase().includes(q) || it.detail?.toLowerCase().includes(q))
+      .slice(0, 30);
+  }, [items, query]);
+
+  const activeIndex = filtered.length === 0 ? 0 : Math.min(index, filtered.length - 1);
+
+  const handleOpenChange = (next: boolean) => {
+    if (!next) {
+      setQuery("");
+      setIndex(0);
+    }
+    onOpenChange(next);
+  };
+
+  const choose = (item: Item) => {
+    handleOpenChange(false);
+    navigate({ to: item.to });
+  };
+
+  return (
+    <Dialog.Root open={open} onOpenChange={handleOpenChange}>
+      <Dialog size="lg" className="overflow-hidden p-0">
+        <div className="flex items-center gap-2 border-b border-kumo-line px-4 py-3">
+          <MagnifyingGlassIcon size={18} className="shrink-0 text-kumo-subtle" />
+          <Input
+            aria-label={t("search.placeholder")}
+            placeholder={t("search.placeholder")}
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setIndex(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setIndex((i) => Math.min(i + 1, Math.max(0, filtered.length - 1)));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setIndex((i) => Math.max(i - 1, 0));
+              } else if (e.key === "Enter" && filtered[activeIndex]) {
+                e.preventDefault();
+                choose(filtered[activeIndex]);
+              }
+            }}
+            autoFocus
+            className="w-full"
+          />
+        </div>
+        <div className="max-h-96 overflow-y-auto p-2" role="listbox" aria-label={t("search.results")}>
+          {filtered.length === 0 ? (
+            <div className="px-4 py-8 text-center text-sm text-kumo-subtle">{t("search.empty")}</div>
+          ) : (
+            filtered.map((item, i) => {
+              const Icon = item.icon;
+              const selected = i === activeIndex;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  onMouseEnter={() => setIndex(i)}
+                  onClick={() => choose(item)}
+                  className={`flex w-full items-center justify-between gap-3 rounded-md px-3 py-2 text-left text-sm ${
+                    selected ? "bg-kumo-tint text-kumo-default" : "text-kumo-default hover:bg-kumo-tint/60"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <Icon size={16} className="shrink-0 text-kumo-subtle" />
+                    <span className="truncate font-medium">{item.label}</span>
+                    {item.detail && <span className="truncate font-mono text-xs text-kumo-subtle">{item.detail}</span>}
+                  </span>
+                  <span className="shrink-0 text-xs text-kumo-subtle">{item.group}</span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </Dialog>
+    </Dialog.Root>
+  );
+}

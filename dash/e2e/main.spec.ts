@@ -29,7 +29,7 @@ test("a Worker's versions, bindings and triggers", async ({ page }, info) => {
   }
   await page.getByRole("tab", { name: tr(info, "workers.tabs.triggers") }).click();
   await expect(page.getByText("*/30 * * * *")).toBeVisible();
-  await expect(page.getByText(`https://${workerHost()}`)).toBeVisible();
+  await expect(page.getByText(`https://${workerHost()}`).first()).toBeVisible();
 });
 
 test("live logs show a request as it happens", async ({ page }, info) => {
@@ -148,4 +148,24 @@ test("the language can be switched", async ({ page }, info) => {
   await page.getByRole("button", { name: tr(info, "nav.language") }).click();
   await page.getByRole("menuitem", { name: other }).click();
   await expect(page.getByRole("link", { name: other === "English" ? "Overview" : "概览" })).toBeVisible();
+});
+
+test("a Worker can be created and quick-edited in the dashboard", async ({ page }, info) => {
+  const script = `dash-qe-${suffix(info.project.name)}`;
+  await page.goto(`${base()}/workers`);
+  await page.getByRole("button", { name: tr(info, "workers.create") }).click();
+  await page.getByRole("dialog").getByLabel(tr(info, "common.name")).fill(script);
+  await page.getByRole("dialog").getByRole("button", { name: tr(info, "workers.deployButton") }).click();
+  await expect(page).toHaveURL(new RegExp(`/accounts/${env.account}/workers/${script}\\?tab=code`));
+  const editor = page.getByLabel(tr(info, "workers.codeEditor"));
+  await expect(editor).toHaveValue(/Hello from Selvedge!/);
+  await editor.fill(`export default { fetch() { return new Response("updated-${suffix(info.project.name)}"); } };\n`);
+  await page.getByRole("button", { name: tr(info, "workers.saveAndDeploy") }).click();
+  await expect(page.getByText(tr(info, "workers.codeDeployed"))).toBeVisible();
+  // Clean up the created Worker so other tests see the original state.
+  await page.getByRole("button", { name: tr(info, "common.delete") }).click();
+  await page.getByRole("dialog").getByRole("textbox").fill(script);
+  await page.getByRole("dialog").getByRole("button", { name: tr(info, "confirm.delete", { kind: tr(info, "kinds.worker") }) }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page).toHaveURL(new RegExp(`/accounts/${env.account}/workers$`));
 });

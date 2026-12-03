@@ -123,6 +123,15 @@ struct DashArgs {
     /// Allow logging in with an API token.
     #[arg(long, env = "SELVEDGE_DASH_TOKEN_LOGIN", default_value_t = true, action = clap::ArgAction::Set)]
     dash_token_login: bool,
+    /// Automatically create a personal account on first OIDC login when a
+    /// non-admin user has no accounts yet.
+    #[arg(
+        long,
+        env = "SELVEDGE_DASH_AUTO_CREATE_ACCOUNT",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    dash_auto_create_account: bool,
     /// End a session after this many idle seconds.
     #[arg(long, env = "SELVEDGE_DASH_SESSION_IDLE", default_value_t = 8 * 3600)]
     dash_session_idle: u64,
@@ -152,6 +161,15 @@ struct DashArgs {
     /// People with these verified emails are platform admins.
     #[arg(long, env = "SELVEDGE_OIDC_ADMIN_EMAILS", value_delimiter = ',')]
     oidc_admin_emails: Vec<String>,
+    /// Trust the provider's `email` claim even when `email_verified` is omitted
+    /// or false (for internal providers that do not emit `email_verified`).
+    #[arg(
+        long,
+        env = "SELVEDGE_OIDC_TRUST_UNVERIFIED_EMAIL",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    oidc_trust_unverified_email: bool,
 }
 
 /// The dashboard's router, if its listener is configured.
@@ -175,6 +193,7 @@ fn dash_router(a: &DashArgs, state: &Arc<ApiState>) -> Result<Option<(SocketAddr
             groups_claim: a.oidc_groups_claim.clone(),
             admin_groups: nonempty(&a.oidc_admin_groups),
             admin_emails: nonempty(&a.oidc_admin_emails),
+            trust_unverified_email: a.oidc_trust_unverified_email,
         }),
     };
     if oidc.is_none() && !a.dash_token_login {
@@ -185,6 +204,7 @@ fn dash_router(a: &DashArgs, state: &Arc<ApiState>) -> Result<Option<(SocketAddr
             url,
             static_dir: a.dash_dir.clone(),
             token_login: a.dash_token_login,
+            auto_create_account: a.dash_auto_create_account,
             session_idle: Duration::from_secs(a.dash_session_idle),
             session_max: Duration::from_secs(a.dash_session_max),
             oidc,

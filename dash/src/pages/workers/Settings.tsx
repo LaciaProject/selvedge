@@ -2,15 +2,25 @@ import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input, InputArea } from "@cloudflare/kumo/components/input";
 import { Link } from "@cloudflare/kumo/components/link";
+import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
-import { PlusIcon, TrashIcon } from "@phosphor-icons/react";
+import { PencilSimpleIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDelete, FormDialog } from "../../components/dialogs";
 import { Async, EmptyState, Facts, Mono, Section } from "../../components/ui";
 import { useAccount, useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
-import type { Binding, ScriptSettings, Version } from "../../lib/types";
+import type {
+  Binding,
+  Bucket,
+  D1Database,
+  KvNamespace,
+  Queue,
+  Script,
+  ScriptSettings,
+  Version,
+} from "../../lib/types";
 
 /** What a binding points at, linked where the dashboard has a page for it. */
 function BindingTarget({ b }: { b: Binding }) {
@@ -21,6 +31,8 @@ function BindingTarget({ b }: { b: Binding }) {
   switch (b.type) {
     case "plain_text":
       return <Mono>{s("text")}</Mono>;
+    case "json":
+      return <Mono>{JSON.stringify(b.json)}</Mono>;
     case "secret_text":
       return <span className="text-kumo-subtle">{t("workers.secretHidden")}</span>;
     case "kv_namespace":
@@ -55,58 +67,101 @@ export function Settings({ script }: { script: string }) {
   const path = `/workers/scripts/${encodeURIComponent(script)}`;
   const settings = useAccountQuery<ScriptSettings>(["settings", script], `${path}/settings`);
   const versions = useAccountQuery<{ items: Version[] }>(["versions", script], `${path}/versions`);
-  const [adding, setAdding] = useState(false);
-  const [removing, setRemoving] = useState<string>();
+  const [addingSecret, setAddingSecret] = useState(false);
+  const [addingBinding, setAddingBinding] = useState(false);
+  const [editingRuntime, setEditingRuntime] = useState(false);
+  const [removingSecret, setRemovingSecret] = useState<string>();
+  const [removingBinding, setRemovingBinding] = useState<string>();
   const latest = versions.data?.items[0];
+  const nonSecretBindings = (settings.data?.bindings ?? []).filter((b) => b.type !== "secret_text");
+
+  const patchSettings = useChange(
+    (payload: Record<string, unknown>) => call(`${path}/settings`, { method: "PATCH", json: payload }),
+    {
+      invalidate: [
+        ["settings", script],
+        ["versions", script],
+        ["deployments", script],
+      ],
+      silentError: true,
+    },
+  );
 
   const removeSecret = useChange(
     (name: string) => call(`${path}/secrets/${encodeURIComponent(name)}`, { method: "DELETE" }),
-    { done: (_, name) => t("workers.secretDeleted", { name }), invalidate: [["settings", script], ["versions", script]], silentError: true },
+    {
+      done: (_, name) => t("workers.secretDeleted", { name }),
+      invalidate: [
+        ["settings", script],
+        ["versions", script],
+      ],
+      silentError: true,
+    },
   );
 
   return (
     <div className="flex flex-col gap-6">
-      <Section title={t("workers.bindings")} description={t("workers.bindingsHelp")} flush>
+      <Section
+        title={t("workers.bindings")}
+        description={t("workers.bindingsHelp")}
+        actions={
+          <Button size="sm" icon={PlusIcon} onClick={() => setAddingBinding(true)}>
+            {t("workers.addBinding")}
+          </Button>
+        }
+        flush
+      >
         <Async
           query={settings}
           empty={(s) => s.bindings.filter((b) => b.type !== "secret_text").length === 0}
           emptyState={<EmptyState title={t("workers.noBindings")} />}
         >
-          {(s) => (
+          {() => (
             <Table>
               <Table.Header>
                 <Table.Row>
                   <Table.Head>{t("common.name")}</Table.Head>
                   <Table.Head>{t("common.type")}</Table.Head>
                   <Table.Head>{t("workers.target")}</Table.Head>
+                  <Table.Head />
                 </Table.Row>
               </Table.Header>
               <Table.Body>
-                {s.bindings
-                  .filter((b) => b.type !== "secret_text")
-                  .map((b) => (
-                    <Table.Row key={b.name}>
-                      <Table.Cell>
-                        <Mono>{b.name}</Mono>
-                      </Table.Cell>
-                      <Table.Cell>
-                        <Badge variant="neutral">{t(`bindingTypes.${b.type}`, { defaultValue: b.type })}</Badge>
-                      </Table.Cell>
-                      <Table.Cell>
-                        <BindingTarget b={b} />
-                      </Table.Cell>
-                    </Table.Row>
-                  ))}
+                {nonSecretBindings.map((b) => (
+                  <Table.Row key={b.name}>
+                    <Table.Cell>
+                      <Mono>{b.name}</Mono>
+                    </Table.Cell>
+                    <Table.Cell>
+                      <Badge variant="neutral">{t(`bindingTypes.${b.type}`, { defaultValue: b.type })}</Badge>
+                    </Table.Cell>
+                    <Table.Cell>
+                      <BindingTarget b={b} />
+                    </Table.Cell>
+                    <Table.Cell className="w-px text-right whitespace-nowrap">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        shape="square"
+                        aria-label={t("workers.deleteBinding", { name: b.name })}
+                        onClick={() => setRemovingBinding(b.name)}
+                      >
+                        <TrashIcon size={16} />
+                      </Button>
+                    </Table.Cell>
+                  </Table.Row>
+                ))}
               </Table.Body>
             </Table>
           )}
         </Async>
       </Section>
+
       <Section
         title={t("workers.secrets")}
         description={t("workers.secretsHelp")}
         actions={
-          <Button size="sm" icon={PlusIcon} onClick={() => setAdding(true)}>
+          <Button size="sm" icon={PlusIcon} onClick={() => setAddingSecret(true)}>
             {t("workers.addSecret")}
           </Button>
         }
@@ -133,7 +188,7 @@ export function Settings({ script }: { script: string }) {
                           size="sm"
                           shape="square"
                           aria-label={t("workers.deleteSecret", { name: b.name })}
-                          onClick={() => setRemoving(b.name)}
+                          onClick={() => setRemovingSecret(b.name)}
                         >
                           <TrashIcon size={16} />
                         </Button>
@@ -145,7 +200,17 @@ export function Settings({ script }: { script: string }) {
           )}
         </Async>
       </Section>
-      <Section title={t("workers.runtime")}>
+
+      <Section
+        title={t("workers.runtime")}
+        actions={
+          latest && (
+            <Button size="sm" variant="secondary" icon={PencilSimpleIcon} onClick={() => setEditingRuntime(true)}>
+              {t("common.edit")}
+            </Button>
+          )
+        }
+      >
         <Async query={versions}>
           {() => (
             <Facts
@@ -168,17 +233,253 @@ export function Settings({ script }: { script: string }) {
           )}
         </Async>
       </Section>
-      <AddSecret script={script} open={adding} onOpenChange={setAdding} />
+
+      <AddBindingDialog
+        open={addingBinding}
+        onOpenChange={setAddingBinding}
+        existing={nonSecretBindings}
+        onSave={async (next) => {
+          await patchSettings.mutateAsync({ bindings: next });
+        }}
+      />
+      <AddSecret script={script} open={addingSecret} onOpenChange={setAddingSecret} />
+      {editingRuntime && latest && (
+        <EditRuntimeDialog
+          date={latest.resources.script_runtime.compatibility_date}
+          flags={latest.resources.script_runtime.compatibility_flags}
+          onClose={() => setEditingRuntime(false)}
+          onSave={async (compatibility_date, compatibility_flags) => {
+            await patchSettings.mutateAsync({ compatibility_date, compatibility_flags });
+          }}
+        />
+      )}
       <ConfirmDelete
-        open={removing !== undefined}
-        onOpenChange={(o) => !o && setRemoving(undefined)}
-        kind={t("kinds.secret")}
-        name={removing ?? ""}
+        open={removingBinding !== undefined}
+        onOpenChange={(o) => !o && setRemovingBinding(undefined)}
+        kind={t("kinds.binding")}
+        name={removingBinding ?? ""}
         onConfirm={async () => {
-          await removeSecret.mutateAsync(removing!);
+          await patchSettings.mutateAsync({ bindings: nonSecretBindings.filter((b) => b.name !== removingBinding) });
+        }}
+      />
+      <ConfirmDelete
+        open={removingSecret !== undefined}
+        onOpenChange={(o) => !o && setRemovingSecret(undefined)}
+        kind={t("kinds.secret")}
+        name={removingSecret ?? ""}
+        onConfirm={async () => {
+          await removeSecret.mutateAsync(removingSecret!);
         }}
       />
     </div>
+  );
+}
+
+type NewBindingKind = "plain_text" | "json" | "kv_namespace" | "d1" | "r2_bucket" | "queue" | "service";
+
+function AddBindingDialog({
+  open,
+  onOpenChange,
+  existing,
+  onSave,
+}: {
+  open: boolean;
+  onOpenChange: (o: boolean) => void;
+  existing: Binding[];
+  onSave: (bindings: Binding[]) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const kv = useAccountQuery<KvNamespace[]>(["kv"], "/storage/kv/namespaces?per_page=100", { enabled: open });
+  const d1 = useAccountQuery<D1Database[]>(["d1"], "/d1/database", { enabled: open });
+  const r2 = useAccountQuery<{ buckets: Bucket[] }>(["r2"], "/r2/buckets", { enabled: open });
+  const queues = useAccountQuery<Queue[]>(["queues"], "/queues", { enabled: open });
+  const scripts = useAccountQuery<Script[]>(["scripts"], "/workers/scripts", { enabled: open });
+
+  const [kind, setKind] = useState<NewBindingKind>("plain_text");
+  const [name, setName] = useState("");
+  const [text, setText] = useState("");
+  const [target, setTarget] = useState("");
+
+  const kindItems: Record<NewBindingKind, string> = {
+    plain_text: t("bindingTypes.plain_text"),
+    json: t("bindingTypes.json"),
+    kv_namespace: t("bindingTypes.kv_namespace"),
+    d1: t("bindingTypes.d1"),
+    r2_bucket: t("bindingTypes.r2_bucket"),
+    queue: t("bindingTypes.queue"),
+    service: t("bindingTypes.service"),
+  };
+
+  const options =
+    kind === "kv_namespace"
+      ? (kv.data ?? []).map((n) => ({ value: n.id, label: `${n.title} (${n.id})` }))
+      : kind === "d1"
+        ? (d1.data ?? []).map((d) => ({ value: d.uuid, label: `${d.name} (${d.uuid})` }))
+        : kind === "r2_bucket"
+          ? (r2.data?.buckets ?? []).map((b) => ({ value: b.name, label: b.name }))
+          : kind === "queue"
+            ? (queues.data ?? []).map((q) => ({ value: q.queue_name, label: q.queue_name }))
+            : kind === "service"
+              ? (scripts.data ?? []).map((s) => ({ value: s.id, label: s.id }))
+              : [];
+  const chosenTarget = target || options[0]?.value || "";
+
+  const validName = /^[A-Za-z_][A-Za-z0-9_]*$/.test(name.trim());
+  const validValue =
+    kind === "plain_text"
+      ? true
+      : kind === "json"
+        ? (() => {
+            try {
+              JSON.parse(text);
+              return true;
+            } catch {
+              return false;
+            }
+          })()
+        : chosenTarget !== "";
+
+  return (
+    <FormDialog
+      open={open}
+      onOpenChange={(o) => {
+        onOpenChange(o);
+        if (!o) {
+          setKind("plain_text");
+          setName("");
+          setText("");
+          setTarget("");
+        }
+      }}
+      title={t("workers.addBinding")}
+      description={t("workers.addBindingHelp")}
+      submitLabel={t("common.save")}
+      disabled={!validName || !validValue}
+      onSubmit={async () => {
+        const cleanName = name.trim();
+        let entry: Binding;
+        if (kind === "plain_text") {
+          entry = { name: cleanName, type: "plain_text", text };
+        } else if (kind === "json") {
+          entry = { name: cleanName, type: "json", json: JSON.parse(text) };
+        } else if (kind === "kv_namespace") {
+          entry = { name: cleanName, type: "kv_namespace", namespace_id: chosenTarget };
+        } else if (kind === "d1") {
+          entry = { name: cleanName, type: "d1", id: chosenTarget };
+        } else if (kind === "r2_bucket") {
+          entry = { name: cleanName, type: "r2_bucket", bucket_name: chosenTarget };
+        } else if (kind === "queue") {
+          entry = { name: cleanName, type: "queue", queue_name: chosenTarget };
+        } else {
+          entry = { name: cleanName, type: "service", service: chosenTarget };
+        }
+        const next = [...existing.filter((b) => b.name !== cleanName), entry];
+        await onSave(next);
+      }}
+    >
+      <Select
+        label={t("common.type")}
+        value={kind}
+        onValueChange={(v) => {
+          setKind(String(v) as NewBindingKind);
+          setTarget("");
+        }}
+        items={kindItems}
+      >
+        {(Object.keys(kindItems) as NewBindingKind[]).map((k) => (
+          <Select.Option key={k} value={k}>
+            {kindItems[k]}
+          </Select.Option>
+        ))}
+      </Select>
+      <Input
+        label={t("workers.bindingName")}
+        placeholder="MY_VAR"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        autoComplete="off"
+      />
+      {kind === "plain_text" ? (
+        <InputArea
+          label={t("workers.bindingValue")}
+          value={text}
+          onValueChange={setText}
+          rows={3}
+          autoComplete="off"
+          spellCheck={false}
+        />
+      ) : kind === "json" ? (
+        <InputArea
+          label={t("workers.bindingJson")}
+          placeholder='{"enabled": true}'
+          value={text}
+          onValueChange={setText}
+          rows={4}
+          autoComplete="off"
+          spellCheck={false}
+        />
+      ) : (
+        <Select
+          label={t("workers.target")}
+          value={chosenTarget || null}
+          onValueChange={(v) => v && setTarget(String(v))}
+          items={Object.fromEntries(options.map((o) => [o.value, o.label]))}
+        >
+          {options.map((o) => (
+            <Select.Option key={o.value} value={o.value}>
+              {o.label}
+            </Select.Option>
+          ))}
+        </Select>
+      )}
+    </FormDialog>
+  );
+}
+
+function EditRuntimeDialog({
+  date,
+  flags,
+  onClose,
+  onSave,
+}: {
+  date: string;
+  flags: string[];
+  onClose: () => void;
+  onSave: (date: string, flags: string[]) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [compatDate, setCompatDate] = useState(date);
+  const [compatFlags, setCompatFlags] = useState(flags.join(", "));
+  return (
+    <FormDialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={t("workers.editRuntime")}
+      submitLabel={t("common.save")}
+      disabled={!/^\d{4}-\d{2}-\d{2}$/.test(compatDate.trim())}
+      onSubmit={async () => {
+        const parsedFlags = compatFlags
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        await onSave(compatDate.trim(), parsedFlags);
+      }}
+    >
+      <Input
+        label={t("workers.compatibilityDate")}
+        placeholder="2026-11-01"
+        value={compatDate}
+        onChange={(e) => setCompatDate(e.target.value)}
+        autoComplete="off"
+      />
+      <Input
+        label={t("workers.compatibilityFlags")}
+        placeholder="nodejs_compat"
+        value={compatFlags}
+        onChange={(e) => setCompatFlags(e.target.value)}
+        autoComplete="off"
+      />
+    </FormDialog>
   );
 }
 
@@ -193,7 +494,14 @@ function AddSecret({ script, open, onOpenChange }: { script: string; open: boole
         method: "PUT",
         json: { name: name.trim(), text: value, type: "secret_text" },
       }),
-    { done: t("workers.secretSaved", { name: name.trim() }), invalidate: [["settings", script], ["versions", script]], silentError: true },
+    {
+      done: t("workers.secretSaved", { name: name.trim() }),
+      invalidate: [
+        ["settings", script],
+        ["versions", script],
+      ],
+      silentError: true,
+    },
   );
   return (
     <FormDialog

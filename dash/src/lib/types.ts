@@ -1,7 +1,7 @@
 // Shapes of the API answers the dashboard reads. They follow Cloudflare's API,
 // plus Selvedge's /selvedge/ extensions.
 
-export type Account = { id: string; name: string };
+export type Account = { id: string; name: string; subdomain?: string | null };
 
 export type User = {
   id: string;
@@ -14,12 +14,18 @@ export type User = {
 
 export type Me = {
   user: User | null;
+  groups?: string[];
   token: { name: string } | null;
   admin: boolean;
   accounts: Account[];
 };
 
-export type AuthConfig = { oidc: { name: string } | null; token_login: boolean; workers_dev_zone: string | null };
+export type AuthConfig = {
+  oidc: { name: string } | null;
+  token_login: boolean;
+  auto_create_account?: boolean;
+  workers_dev_zone: string | null;
+};
 
 export type Script = {
   id: string;

@@ -52,6 +52,9 @@ pub struct Login<'a> {
     pub name: Option<&'a str>,
     pub admin: bool,
     pub groups: &'a [String],
+    /// When true, a non-admin user with no accounts after invitation and group
+    /// matching receives a personal account on their first such login.
+    pub auto_create_account: bool,
 }
 
 /// Who a dashboard session is for.
@@ -91,7 +94,9 @@ impl Db {
 
     /// Records a login: creates the user on the first one, refreshes what the
     /// provider says about them, and, if it vouches for the email, turns
-    /// invitations to that email into memberships.
+    /// invitations to that email into memberships. When `auto_create_account`
+    /// is enabled and a non-admin user still has no accounts (and has not been
+    /// provisioned before), creates a personal account for them.
     pub async fn login_user(&self, l: &Login<'_>) -> Result<User> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
@@ -103,12 +108,13 @@ impl Db {
                      ON CONFLICT (issuer, subject) DO UPDATE
                        SET email = EXCLUDED.email, name = EXCLUDED.name, admin = EXCLUDED.admin,
                            groups = EXCLUDED.groups, last_login_at = now()
-                     RETURNING {USER_COLUMNS}"
+                     RETURNING {USER_COLUMNS}, u.auto_provisioned"
                 ),
                 &[&HexId::random().as_str(), &l.issuer, &l.subject, &l.email, &l.name, &l.admin, &l.groups],
             )
             .await?;
         let u = user(&row, 0);
+        let auto_provisioned: bool = row.get(7);
         if let (Some(email), true) = (l.email, l.email_verified) {
             // An invitation to an account the user is in already just goes.
             tx.execute(
@@ -124,6 +130,40 @@ impl Db {
                 &[&u.id, &email],
             )
             .await?;
+        }
+        if !u.admin && l.auto_create_account && !auto_provisioned {
+            let has_account = tx
+                .query_opt(
+                    "SELECT 1 FROM account_members WHERE user_id = $1
+                     UNION SELECT 1 FROM accounts WHERE oidc_group = ANY($2)
+                     LIMIT 1",
+                    &[&u.id, &u.groups],
+                )
+                .await?
+                .is_some();
+            if !has_account {
+                let acct_id = HexId::random();
+                let subdomain = format!("a{}", &acct_id.as_str()[..12]);
+                let acct_name = personal_account_name(l.name, l.email);
+                tx.execute(
+                    "INSERT INTO accounts (id, name, subdomain) VALUES ($1, $2, $3)",
+                    &[&acct_id.as_str(), &acct_name, &subdomain],
+                )
+                .await?;
+                let member_id = HexId::random().to_string();
+                tx.execute(
+                    "INSERT INTO account_members (id, account_id, user_id) VALUES ($1, $2, $3)",
+                    &[&member_id, &acct_id.as_str(), &u.id],
+                )
+                .await?;
+                tx.execute("UPDATE users SET auto_provisioned = TRUE WHERE id = $1", &[&u.id]).await?;
+                tracing::info!(
+                    user = %u.id,
+                    account = %acct_id,
+                    name = %acct_name,
+                    "auto-provisioned personal account"
+                );
+            }
         }
         tx.commit().await?;
         Ok(u)
@@ -391,5 +431,31 @@ impl Db {
         let n = tx.execute("DELETE FROM accounts WHERE id = $1", &[&account.as_str()]).await?;
         tx.commit().await?;
         Ok(n == 1)
+    }
+}
+
+/// Derives a friendly personal account name from the OIDC profile.
+fn personal_account_name(name: Option<&str>, email: Option<&str>) -> String {
+    let raw = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            email.map(str::trim).and_then(|e| e.split('@').next()).map(str::trim).filter(|s| !s.is_empty())
+        })
+        .unwrap_or("Personal");
+    raw.chars().take(255).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::personal_account_name;
+
+    #[test]
+    fn personal_account_names() {
+        assert_eq!(personal_account_name(Some("  Ada Lovelace "), Some("ada@example.com")), "Ada Lovelace");
+        assert_eq!(personal_account_name(Some("   "), Some("alice@example.com")), "alice");
+        assert_eq!(personal_account_name(None, Some("bob@example.com")), "bob");
+        assert_eq!(personal_account_name(None, None), "Personal");
+        assert_eq!(personal_account_name(Some(&"a".repeat(300)), None).len(), 255);
     }
 }

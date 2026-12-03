@@ -30,6 +30,9 @@ pub struct OidcConfig {
     pub admin_groups: Vec<String>,
     /// Verified emails of platform admins.
     pub admin_emails: Vec<String>,
+    /// Treat emails from this provider as verified even when `email_verified`
+    /// is omitted or false (for internal providers that omit the claim).
+    pub trust_unverified_email: bool,
 }
 
 /// The provider's metadata (OpenID Connect Discovery 1.0 §3).
@@ -86,7 +89,7 @@ pub struct Identity {
 impl Identity {
     pub fn is_admin(&self, cfg: &OidcConfig) -> bool {
         self.groups.iter().any(|g| cfg.admin_groups.contains(g))
-            || (self.email_verified
+            || ((self.email_verified || cfg.trust_unverified_email)
                 && self
                     .email
                     .as_ref()
@@ -658,7 +661,7 @@ mod tests {
         assert_eq!(identity(c, "scope_groups").unwrap().groups, ["a", "b", "c"]);
         assert!(identity(c, "missing").unwrap().groups.is_empty());
 
-        let cfg = OidcConfig {
+        let mut cfg = OidcConfig {
             issuer: ISS.into(),
             client_id: CLIENT.into(),
             client_secret: None,
@@ -667,6 +670,7 @@ mod tests {
             groups_claim: "groups".into(),
             admin_groups: vec!["ops".into()],
             admin_emails: vec!["ROOT@example.com".into()],
+            trust_unverified_email: false,
         };
         assert!(id.is_admin(&cfg));
         let mut other = id.clone();
@@ -676,6 +680,8 @@ mod tests {
         assert!(other.is_admin(&cfg));
         other.email_verified = false;
         assert!(!other.is_admin(&cfg), "an unverified email does not make an admin");
+        cfg.trust_unverified_email = true;
+        assert!(other.is_admin(&cfg), "trust_unverified_email opts into matching unverified emails");
     }
 
     #[test]

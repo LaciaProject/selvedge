@@ -88,6 +88,9 @@ dash:
     port: 8785
   # Logging in with an API token, besides OpenID Connect.
   tokenLogin: true
+  # Automatically provision a personal account on first OIDC login when a
+  # non-admin user has no accounts yet. Only platform admins create extra ones.
+  autoCreateAccount: true
   session:
     idleSeconds: 28800 # 8 h
     maxSeconds: 86400 # 24 h
@@ -106,6 +109,9 @@ dash:
     # platform admins.
     adminGroups: []
     adminEmails: []
+    # Trust the provider's `email` claim even if `email_verified` is absent or
+    # false (useful for internal IdPs that omit `email_verified`).
+    trustUnverifiedEmail: false
 
 data:
   resources:

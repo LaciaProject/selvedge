@@ -52,7 +52,12 @@ jobs:
         run: |
           kind load docker-image selvedge:ci --name selvedge
           helm install slv deploy/helm/selvedge --namespace selvedge --create-namespace \
-            -f test/k8s/values.yaml --wait --timeout 10m
+            -f test/k8s/values.yaml \
+            --set workersIngress.enabled=true \
+            --set workersIngress.ingressClassName=nginx \
+            --set workersIngress.certManager.issuerName=selfsigned-test \
+            --set workersIngress.reconcileIntervalSeconds=5 \
+            --wait --timeout 10m
           kubectl -n selvedge get pods -o wide
       - name: High-availability tests
         run: test/k8s/e2e.sh

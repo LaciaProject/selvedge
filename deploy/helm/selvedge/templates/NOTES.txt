@@ -26,6 +26,10 @@ The web dashboard is off: set dash.url (e.g. https://dash.example.com) to serve 
 
 Workers are served by the {{ include "selvedge.name" . }}-gateway Service at
 <script>.<account subdomain>.{{ .Values.workersDevZone }} and at attached custom domains.
+{{- if .Values.workersIngress.enabled }}
+Per-account HTTPS Ingresses for *.<account subdomain>.{{ .Values.workersDevZone }} are enabled
+{{- with .Values.workersIngress.certManager.issuerName }} (issuer: {{ . }}){{ end }}.
+{{- end }}
 {{- if .Values.containers.enabled }}
 
 Containers are on. Deploy applications with their images through the registry:

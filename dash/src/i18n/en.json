@@ -193,6 +193,13 @@
     "quickStartHelp": "Point Wrangler at your platform API with an account token.",
     "recentDeployments": "Recently deployed Workers"
   },
+  "tls": {
+    "ready": "HTTPS ready",
+    "pending": "Provisioning HTTPS",
+    "failed": "HTTPS error",
+    "pendingHelp": "Issuing a wildcard TLS certificate for this account's Workers domain. This usually finishes within a minute.",
+    "failedHelp": "Automatic TLS certificate issuance reported an error. Check your cluster's cert-manager status."
+  },
   "workers": {
     "description": "Create Workers directly here or deploy them with wrangler.",
     "list": "Workers",

@@ -17,6 +17,7 @@ pub mod r2public;
 pub mod repo;
 pub mod secrets;
 pub mod tails;
+pub mod workers_tls;
 pub mod workflows;
 pub mod zones;
 

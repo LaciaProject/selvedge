@@ -46,6 +46,16 @@ pub struct ApiState {
     pub tails: std::sync::Arc<crate::tail::Hub>,
     /// The registry and limits, if containers are enabled (RFC 0002).
     pub containers: Option<containers::ContainersConfig>,
+    /// Per-account Kubernetes Ingress / TLS reconciler, if enabled (RFC 0004).
+    pub workers_ingress: Option<Arc<crate::ingress::WorkersIngressController>>,
+}
+
+impl ApiState {
+    pub fn notify_workers_ingress(&self) {
+        if let Some(c) = &self.workers_ingress {
+            c.trigger();
+        }
+    }
 }
 
 pub type State = Arc<ApiState>;

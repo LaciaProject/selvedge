@@ -14,6 +14,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { FormDialog } from "../components/dialogs";
+import { WorkersTlsBadge } from "../components/TlsStatus";
 import { EmptyState, Loading, Page, Section, Time } from "../components/ui";
 import { accountPath, api } from "../lib/api";
 import { useAccount, useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
@@ -132,6 +133,7 @@ export function Overview() {
                   {t("overview.subdomain")}
                 </Text>
                 <ClipboardText text={fullSubdomain} size="base" />
+                <WorkersTlsBadge />
               </div>
             )}
           </div>
@@ -199,7 +201,7 @@ function EditSubdomainDialog({ current, onClose }: { current: string; onClose: (
   const [value, setValue] = useState(current);
   const save = useChange(() => call("/workers/subdomain", { method: "PUT", json: { subdomain: value.trim().toLowerCase() } }), {
     done: t("settings.subdomainSaved"),
-    invalidate: [["subdomain"]],
+    invalidate: [["subdomain"], ["workers-tls"]],
     silentError: true,
   });
   return (

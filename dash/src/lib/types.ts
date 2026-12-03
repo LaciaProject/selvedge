@@ -152,3 +152,11 @@ export type NewToken = {
 };
 
 export type TailSession = { id: string; url: string; expires_at: string };
+
+export type WorkersTlsStatus = {
+  enabled: boolean;
+  status: "disabled" | "idle" | "pending" | "ready" | "failed";
+  host: string | null;
+  message: string | null;
+  updated_on: string | null;
+};

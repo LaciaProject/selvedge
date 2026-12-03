@@ -18,10 +18,13 @@ check() {
 json() { python3 -c "import sys, json; print(json.load(sys.stdin)$1)"; }
 node_of() { $K get "$1" -o jsonpath='{.spec.nodeName}'; }
 
-$K port-forward svc/slv-api 18787:8787 > /dev/null 2>&1 &
+api_forward() {
+  $K port-forward svc/slv-api 18787:8787 > /dev/null 2>&1 & API_PF=$!
+  for _ in $(seq 1 60); do curl -sf localhost:18787/healthz > /dev/null && break; sleep 1; done
+}
+api_forward
 GW_PORT=18080
 $K port-forward svc/slv-gateway $GW_PORT:80 > /dev/null 2>&1 & GW_PF=$!
-for _ in $(seq 1 60); do curl -sf localhost:18787/healthz > /dev/null && break; sleep 1; done
 
 ADMIN=$($K get secret slv-secrets -o jsonpath='{.data.admin-token}' | base64 -d)
 API=http://localhost:18787/client/v4
@@ -102,6 +105,7 @@ check "a token logs in to the dashboard" "200" \
 $K rollout restart deploy/slv-api
 $K rollout status deploy/slv-api --timeout=300s
 kill $DASH_PF; dash_forward
+kill $API_PF 2>/dev/null || true; api_forward
 check "the session outlasts a rolling restart of the API" "200" "$(dash -o /dev/null -w '%{http_code}' "$DASH/auth/me")"
 check "and reaches the account" "k8s" "$(dash "$DASH/client/v4/accounts/$ACCOUNT" | json '["result"]["name"]')"
 kill $DASH_PF

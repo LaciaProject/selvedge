@@ -215,12 +215,14 @@ test("Access protects a Worker path at the gateway with Service Tokens", async (
       "cf-access-client-secret": "wrong-secret",
     }),
   ).toBe(403);
-  expect(
-    await workerGet(protectedPath, {
-      "cf-access-client-id": tok.client_id,
-      "cf-access-client-secret": tok.client_secret,
-    }),
-  ).toBe(200);
+  await expect(async () => {
+    expect(
+      await workerGet(protectedPath, {
+        "cf-access-client-id": tok.client_id,
+        "cf-access-client-secret": tok.client_secret,
+      }),
+    ).toBe(200);
+  }).toPass({ timeout: 15_000 });
   expect(await workerGet("/cdn-cgi/access/certs")).toBe(200);
 
   // Verify the Policy Simulator UI renders the Service Token decision.

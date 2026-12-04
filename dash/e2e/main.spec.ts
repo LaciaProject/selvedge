@@ -384,7 +384,7 @@ test("scoped tokens and audit logs are enforced and visible", async ({ page }, i
 
     // Verify Settings -> Audit log tab renders the recorded entries.
     await page.goto(`${base()}/settings?tab=audit`);
-    await expect(page.getByRole("heading", { name: tr(info, "governance.auditTitle") })).toBeVisible();
+    await expect(page.getByText(tr(info, "governance.auditHelp"))).toBeVisible();
     await expect(page.getByText("/selvedge/tokens").first()).toBeVisible();
   } finally {
     for (const id of createdIds) {

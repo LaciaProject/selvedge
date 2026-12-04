@@ -19,9 +19,18 @@ body,
 body {
   margin: 0;
   background: var(--color-kumo-canvas);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 /* Kumo's popups portal to <body>; keep the app's own stacking separate. */
 #root {
   isolation: isolate;
+}
+
+/* Prevent Kumo's ScrollAreaViewport 24px mask fallback from fading top/bottom
+   sidebar items when the sidebar does not overflow vertically. */
+[data-sidebar="viewport"] {
+  mask-image: none;
+  -webkit-mask-image: none;
 }

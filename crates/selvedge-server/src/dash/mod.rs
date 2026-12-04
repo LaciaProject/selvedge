@@ -150,6 +150,7 @@ pub fn router(dash: State) -> Router {
         .route("/auth/config", get(config))
         .route("/auth/login", get(login))
         .route("/auth/callback", get(callback))
+        .route("/auth/access/authorize", get(access_authorize))
         .route("/auth/token", post(token_login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
@@ -298,7 +299,7 @@ fn safe_return(to: Option<&str>) -> String {
             if p.starts_with('/')
                 && !p.starts_with("//")
                 && !p.contains('\\')
-                && !p.starts_with("/auth/") =>
+                && (!p.starts_with("/auth/") || p.starts_with("/auth/access/authorize?")) =>
         {
             p.to_owned()
         }
@@ -426,6 +427,154 @@ async fn finish_login(
 fn server_error(e: anyhow::Error) -> &'static str {
     tracing::error!(error = %format!("{e:#}"), "dashboard login failed");
     "server_error"
+}
+
+#[derive(Deserialize)]
+struct AccessAuthorizeQuery {
+    app: String,
+    redirect: String,
+}
+
+fn pct(s: &str) -> String {
+    percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn access_denied_page(app_name: &str, email: Option<&str>, reason: &str) -> Response {
+    let who = email.map(html_escape).unwrap_or_else(|| "unknown".into());
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>Access Denied</title>\
+         <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0f1117;color:#e5e7eb;\
+         display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}}\
+         .card{{max-width:440px;width:100%;background:#181b23;border:1px solid #2b3040;\
+         border-radius:12px;padding:28px}}h1{{margin:0 0 8px;font-size:20px}}\
+         p{{margin:8px 0;color:#9ca3af;font-size:14px;line-height:1.5}}\
+         code{{background:#11131a;padding:2px 6px;border-radius:4px;color:#e5e7eb}}</style></head>\
+         <body><div class=\"card\"><h1>Access Denied</h1>\
+         <p>You are not authorized to access <strong>{}</strong>.</p>\
+         <p>Signed in as <code>{}</code></p>\
+         <p>{}</p></div></body></html>",
+        html_escape(app_name),
+        who,
+        html_escape(reason)
+    );
+    (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
+}
+
+/// Completes OIDC authentication for a Selvedge Access protected application
+/// (RFC 0005) and redirects back to `/cdn-cgi/access/callback` with a signed
+/// EdDSA JWT.
+async fn access_authorize(
+    AxState(d): AxState<State>,
+    headers: HeaderMap,
+    Query(q): Query<AccessAuthorizeQuery>,
+) -> Response {
+    let app = match d.api.db.get_access_app_by_id(&q.app).await {
+        Ok(Some(a)) if a.enabled => a,
+        Ok(_) => return (StatusCode::NOT_FOUND, "Access application not found").into_response(),
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let Ok(redirect_url) = url::Url::parse(&q.redirect) else {
+        return (StatusCode::BAD_REQUEST, "Invalid redirect URL").into_response();
+    };
+    if !crate::access::url_matches_app(&app, &redirect_url) {
+        return (StatusCode::BAD_REQUEST, "Redirect URL does not match application domain").into_response();
+    }
+    let user = match d.caller(&headers).await {
+        Ok(Some(caller)) => caller.user,
+        Ok(None) => None,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let Some(user) = user else {
+        let return_to = format!("/auth/access/authorize?app={}&redirect={}", pct(&q.app), pct(&q.redirect));
+        if d.oidc.is_some() {
+            return Redirect::to(&format!("/auth/login?return_to={}", pct(&return_to))).into_response();
+        }
+        return access_denied_page(
+            &app.name,
+            None,
+            "OpenID Connect single sign-on is not configured on this platform.",
+        );
+    };
+
+    let outcome = crate::access::evaluate_app(
+        &app,
+        &crate::access::EvalContext {
+            identity: Some(crate::access::UserIdentity {
+                email: user.email.as_deref(),
+                groups: &user.groups,
+            }),
+            ..Default::default()
+        },
+    );
+    match outcome {
+        crate::access::EvalOutcome::AllowUser { .. } | crate::access::EvalOutcome::Bypass { .. } => {
+            let key = match crate::access::ensure_active_key(&d.api.db, &d.api.secrets).await {
+                Ok(k) => k,
+                Err(e) => return ApiError::from(e).into_response(),
+            };
+            let now = crate::access::unix_now();
+            let claims = crate::access::AccessClaims {
+                aud: vec![app.aud.clone()],
+                sub: user.id.clone(),
+                email: user.email.clone(),
+                groups: user.groups.clone(),
+                common_name: None,
+                iss: d.origin.clone(),
+                iat: now,
+                exp: now + app.session_duration as i64,
+                token_type: "app".into(),
+            };
+            let jwt = match crate::access::sign_jwt(&key, &claims) {
+                Ok(t) => t,
+                Err(e) => return ApiError::from(e).into_response(),
+            };
+            let mut rel = redirect_url.path().to_owned();
+            if let Some(qs) = redirect_url.query() {
+                rel.push('?');
+                rel.push_str(qs);
+            }
+            let cb = format!(
+                "{}/cdn-cgi/access/callback?token={}&redirect={}",
+                redirect_url.origin().ascii_serialization(),
+                pct(&jwt),
+                pct(&rel)
+            );
+            tracing::info!(
+                app = %app.id,
+                domain = %app.domain,
+                user = %user.id,
+                email = user.email.as_deref(),
+                "access login granted"
+            );
+            ([(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"))], Redirect::to(&cb))
+                .into_response()
+        }
+        crate::access::EvalOutcome::Deny { reason, .. } => {
+            tracing::info!(
+                app = %app.id,
+                domain = %app.domain,
+                user = %user.id,
+                email = user.email.as_deref(),
+                %reason,
+                "access login denied"
+            );
+            access_denied_page(&app.name, user.email.as_deref(), &reason)
+        }
+        crate::access::EvalOutcome::Unauthenticated
+        | crate::access::EvalOutcome::AllowServiceToken { .. } => {
+            access_denied_page(&app.name, user.email.as_deref(), "Access policy denied this request.")
+        }
+    }
 }
 
 #[derive(Deserialize)]

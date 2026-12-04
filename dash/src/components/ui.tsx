@@ -1,11 +1,12 @@
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
+import { Input } from "@cloudflare/kumo/components/input";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Loader } from "@cloudflare/kumo/components/loader";
 import { Text } from "@cloudflare/kumo/components/text";
 import { cn } from "@cloudflare/kumo/utils";
-import { WarningCircleIcon } from "@phosphor-icons/react";
+import { MagnifyingGlassIcon, WarningCircleIcon, XIcon } from "@phosphor-icons/react";
 import type { UseQueryResult } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -22,7 +23,7 @@ export function Page(props: {
   children: ReactNode;
 }) {
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8">
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-4 py-5 sm:px-8 sm:py-6">
       {props.crumbs}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-1">
@@ -34,6 +35,47 @@ export function Page(props: {
         {props.actions && <div className="flex flex-wrap items-center gap-2">{props.actions}</div>}
       </div>
       {props.children}
+    </div>
+  );
+}
+
+/** Compact filter input with leading search icon and one-click clear button. */
+export function SearchField({
+  value,
+  onChange,
+  placeholder,
+  className,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className={cn("relative flex w-full max-w-sm items-center", className)}>
+      <MagnifyingGlassIcon
+        size={15}
+        aria-hidden="true"
+        className="pointer-events-none absolute left-3 z-10 text-kumo-subtle"
+      />
+      <Input
+        aria-label={placeholder}
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-full pl-9 pr-8"
+      />
+      {value && (
+        <button
+          type="button"
+          onClick={() => onChange("")}
+          aria-label={t("common.clear")}
+          className="absolute right-2 z-10 inline-flex size-6 items-center justify-center rounded text-kumo-subtle transition-colors hover:bg-kumo-tint hover:text-kumo-default"
+        >
+          <XIcon size={13} />
+        </button>
+      )}
     </div>
   );
 }

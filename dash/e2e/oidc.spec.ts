@@ -129,7 +129,7 @@ test("the login page speaks Chinese to Chinese browsers", async ({ browser }) =>
   const ctx = await browser.newContext({ locale: "zh-CN" });
   const page = await ctx.newPage();
   await page.goto("/login");
+  await expect(page.getByRole("heading", { name: "登录 Selvedge" })).toBeVisible();
   await expect(page.getByRole("button", { name: "使用 Dex 登录" })).toBeVisible();
-  await expect(page.getByText("Selvedge 是独立项目，与 Cloudflare 无关。")).toBeVisible();
   await ctx.close();
 });

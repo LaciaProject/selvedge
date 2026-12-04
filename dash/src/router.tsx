@@ -149,6 +149,12 @@ const accountRoutes = [
   }),
   createRoute({
     getParentRoute: () => account,
+    path: "/access",
+    validateSearch: tabSearch,
+    component: lazyRouteComponent(() => import("./pages/Access"), "Access"),
+  }),
+  createRoute({
+    getParentRoute: () => account,
     path: "/settings",
     validateSearch: tabSearch,
     component: lazyRouteComponent(() => import("./pages/settings/Settings"), "Settings"),

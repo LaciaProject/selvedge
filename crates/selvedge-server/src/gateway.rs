@@ -146,6 +146,10 @@ struct Shared {
     routes: RwLock<HashMap<String, Route>>,
     /// Zone route patterns, tried when no hostname matches.
     patterns: RwLock<Vec<selvedge_store::zones::PatternRoute>>,
+    /// Selvedge Access apps, service tokens and public JWKS (RFC 0005).
+    access: RwLock<crate::access::GatewayAccessTable>,
+    /// Short-lived signed JWT cache for validated Service Tokens: `(app_id, token_id) -> (jwt, exp)`.
+    service_jwts: RwLock<HashMap<(String, String), (String, i64)>>,
     /// Runner addresses that passed their last health check, sorted.
     healthy: RwLock<Vec<String>>,
     /// Stopping: health checks fail, requests are still served.
@@ -209,11 +213,11 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
     if let Some(addr) = cfg.internal_listen {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         tracing::info!(%addr, "gateway internal listener");
-        let (cfg, shared) = (cfg.clone(), shared.clone());
+        let (http, cfg, shared) = (http.clone(), cfg.clone(), shared.clone());
         tasks.push(tokio::spawn(async move {
             loop {
                 let Ok((stream, peer)) = listener.accept().await else { continue };
-                let (cfg, shared) = (cfg.clone(), shared.clone());
+                let (http, cfg, shared) = (http.clone(), cfg.clone(), shared.clone());
                 tokio::spawn(async move {
                     let stream = match tokio::time::timeout(
                         Duration::from_secs(10),
@@ -226,12 +230,12 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
                     };
                     let health_only = stream.health_only();
                     let handler = Arc::new(move |req: Request<Incoming>| {
-                        let (cfg, shared) = (cfg.clone(), shared.clone());
+                        let (http, cfg, shared) = (http.clone(), cfg.clone(), shared.clone());
                         async move {
                             if health_only && !crate::tls::health_path(req.uri().path()) {
                                 return proxy::full(StatusCode::FORBIDDEN, "forbidden");
                             }
-                            handle(&cfg, &shared, peer, req, true).await
+                            handle(&http, &cfg, &shared, peer, req, true).await
                         }
                     });
                     proxy::serve_connection(stream, handler);
@@ -245,10 +249,10 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
     let accept = |accepted: std::io::Result<(tokio::net::TcpStream, SocketAddr)>| match accepted {
         Ok((stream, peer)) => {
             let _ = stream.set_nodelay(true);
-            let (cfg, shared) = (cfg.clone(), shared.clone());
+            let (http, cfg, shared) = (http.clone(), cfg.clone(), shared.clone());
             let handler = Arc::new(move |req| {
-                let (cfg, shared) = (cfg.clone(), shared.clone());
-                async move { handle(&cfg, &shared, peer, req, false).await }
+                let (http, cfg, shared) = (http.clone(), cfg.clone(), shared.clone());
+                async move { handle(&http, &cfg, &shared, peer, req, false).await }
             });
             proxy::serve_connection_draining(stream, handler, drain.guard());
         }
@@ -305,11 +309,14 @@ async fn refresh_routes(
         routes: Vec<Route>,
         #[serde(default)]
         patterns: Vec<selvedge_store::zones::PatternRoute>,
+        #[serde(default)]
+        access: crate::access::GatewayAccessTable,
     }
     let table: Table = resp.json().await?;
     let map = table.routes.into_iter().map(|r| (r.hostname.clone(), r)).collect();
     *shared.routes.write().expect("poisoned") = map;
     *shared.patterns.write().expect("poisoned") = table.patterns;
+    *shared.access.write().expect("poisoned") = table.access;
     *etag = new_etag;
     shared.routes_loaded.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
@@ -383,6 +390,7 @@ fn hostname(req: &Request<Incoming>) -> Option<String> {
 }
 
 async fn handle(
+    http: &reqwest::Client,
     cfg: &GatewayConfig,
     shared: &Shared,
     peer: SocketAddr,
@@ -404,12 +412,13 @@ async fn handle(
         return proxy::full(StatusCode::SERVICE_UNAVAILABLE, why);
     }
     let start = std::time::Instant::now();
-    let resp = route(cfg, shared, peer, req, internal_listener).await;
+    let resp = route(http, cfg, shared, peer, req, internal_listener).await;
     crate::metrics::request("gateway", resp.status(), start.elapsed());
     resp
 }
 
 async fn route(
+    http: &reqwest::Client,
     cfg: &GatewayConfig,
     shared: &Shared,
     peer: SocketAddr,
@@ -429,10 +438,28 @@ async fn route(
         }
         _ => None,
     };
+
+    // Snapshot client-supplied Access credentials before stripping spoofable headers.
+    let raw_host_header = header("host");
+    let access_client_id = header("cf-access-client-id");
+    let access_client_secret = header("cf-access-client-secret");
+    let access_jwt_presented =
+        cookie_value(req.headers(), "CF_Authorization").or_else(|| header("cf-access-jwt-assertion"));
+    let req_host = hostname(&req);
+
+    // Handle built-in `/cdn-cgi/access/*` endpoints on any host protected by Access.
+    if direct.is_none()
+        && let Some(host) = req_host.as_deref()
+        && req.uri().path().starts_with("/cdn-cgi/access/")
+        && let Some(resp) = handle_access_builtin(cfg, shared, host, &req)
+    {
+        return resp;
+    }
+
     let route = match direct {
         Some(r) => r,
         None => {
-            let Some(host) = hostname(&req) else {
+            let Some(host) = req_host.clone() else {
                 return proxy::full(StatusCode::BAD_REQUEST, "missing Host header");
             };
             let exact = shared.routes.read().expect("poisoned").get(&host).cloned();
@@ -462,8 +489,24 @@ async fn route(
     };
 
     let version = req.version();
+    let method = req.method().clone();
+    let req_path_and_query =
+        req.uri().path_and_query().map(|pq| pq.as_str().to_owned()).unwrap_or_else(|| "/".into());
+    let req_path = req.uri().path().to_owned();
+    let accept_html = req
+        .headers()
+        .get(http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/html"));
+
     let headers = req.headers_mut();
     proxy::strip_internal(headers);
+    if !internal {
+        // Never allow external clients to spoof verified Access identity headers.
+        headers.remove("cf-access-jwt-assertion");
+        headers.remove("cf-access-authenticated-user-email");
+        headers.remove("cf-access-client-secret");
+    }
     let client_ip = if cfg.trust_forwarded {
         headers
             .get("x-forwarded-for")
@@ -482,6 +525,54 @@ async fn route(
     if !headers.contains_key("x-forwarded-proto") {
         headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
     }
+    let proto = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("http").to_owned();
+    let cf_val = request_cf(cfg, version, headers);
+
+    // Enforce Selvedge Access policies on external requests (RFC 0005).
+    if !internal && let Some(host) = req_host.as_deref() {
+        let country = cf_val.get("country").and_then(|v| v.as_str()).map(str::to_owned);
+        match enforce_access(
+            http,
+            cfg,
+            shared,
+            AccessReq {
+                host,
+                host_header: raw_host_header.as_deref().unwrap_or(host),
+                proto: &proto,
+                method: &method,
+                path: &req_path,
+                path_and_query: &req_path_and_query,
+                accept_html,
+                client_ip: &client_ip,
+                country: country.as_deref(),
+                client_id: access_client_id.as_deref(),
+                client_secret: access_client_secret.as_deref(),
+                jwt_presented: access_jwt_presented.as_deref(),
+            },
+        )
+        .await
+        {
+            AccessDecision::Allow(injected) => {
+                if let Some(jwt) = injected.jwt
+                    && let Ok(v) = HeaderValue::from_str(&jwt)
+                {
+                    headers.insert("cf-access-jwt-assertion", v);
+                }
+                if let Some(email) = injected.email
+                    && let Ok(v) = HeaderValue::from_str(&email)
+                {
+                    headers.insert("cf-access-authenticated-user-email", v);
+                }
+                if let Some(cid) = injected.client_id
+                    && let Ok(v) = HeaderValue::from_str(&cid)
+                {
+                    headers.insert("cf-access-client-id", v);
+                }
+            }
+            AccessDecision::Respond(resp) => return resp,
+        }
+    }
+
     let (Ok(account), Ok(script), Ok(token)) = (
         HeaderValue::from_str(route.account_id.as_str()),
         HeaderValue::from_str(&route.service),
@@ -494,7 +585,7 @@ async fn route(
     headers.insert(TOKEN_HEADER, token);
     // `request.cf`: what the gateway knows, and what the load balancer's
     // headers say (`--cf-header`).
-    let cf = request_cf(cfg, version, headers).to_string();
+    let cf = cf_val.to_string();
     if let Ok(v) = HeaderValue::from_str(&cf) {
         headers.insert(selvedge_workerd::render::CF_HEADER, v);
     }
@@ -527,6 +618,319 @@ async fn route(
         }
     }
     proxy::full(StatusCode::SERVICE_UNAVAILABLE, "no runners reachable")
+}
+
+// ---- Selvedge Access enforcement (RFC 0005) ----
+
+struct AccessReq<'a> {
+    host: &'a str,
+    host_header: &'a str,
+    proto: &'a str,
+    method: &'a http::Method,
+    path: &'a str,
+    path_and_query: &'a str,
+    accept_html: bool,
+    client_ip: &'a str,
+    country: Option<&'a str>,
+    client_id: Option<&'a str>,
+    client_secret: Option<&'a str>,
+    jwt_presented: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct InjectedAccessHeaders {
+    jwt: Option<String>,
+    email: Option<String>,
+    client_id: Option<String>,
+}
+
+enum AccessDecision {
+    Allow(InjectedAccessHeaders),
+    Respond(Response<Body>),
+}
+
+fn cookie_value(headers: &http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.to_owned())
+}
+
+fn json_response(status: StatusCode, body: serde_json::Value) -> Response<Body> {
+    let mut r = proxy::full(status, body.to_string());
+    r.headers_mut().insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    r.headers_mut().insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+fn redirect_response(location: &str, cookie: Option<String>) -> Response<Body> {
+    let mut r = proxy::full(StatusCode::FOUND, "");
+    if let Ok(loc) = HeaderValue::from_str(location) {
+        r.headers_mut().insert(http::header::LOCATION, loc);
+    }
+    if let Some(c) = cookie
+        && let Ok(v) = HeaderValue::from_str(&c)
+    {
+        r.headers_mut().append(http::header::SET_COOKIE, v);
+    }
+    r.headers_mut().insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(http::header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    r
+}
+
+fn handle_access_builtin(
+    cfg: &GatewayConfig,
+    shared: &Shared,
+    host: &str,
+    req: &Request<Incoming>,
+) -> Option<Response<Body>> {
+    let access = shared.access.read().expect("poisoned").clone();
+    let host_apps: Vec<_> = access
+        .apps
+        .iter()
+        .filter(|a| a.enabled && selvedge_store::access::split_domain(&a.domain).0 == host)
+        .collect();
+    if host_apps.is_empty() {
+        return None;
+    }
+    let secure = cfg.trust_forwarded
+        && req
+            .headers()
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+    let secure_attr = if secure { "; Secure" } else { "" };
+
+    match req.uri().path() {
+        "/cdn-cgi/access/certs" => {
+            let mut r = json_response(StatusCode::OK, serde_json::json!({ "keys": access.jwks }));
+            r.headers_mut()
+                .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
+            Some(r)
+        }
+        "/cdn-cgi/access/logout" => {
+            let clear = format!("CF_Authorization=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}");
+            Some(redirect_response("/", Some(clear)))
+        }
+        "/cdn-cgi/access/callback" => {
+            let query = req.uri().query().unwrap_or("");
+            let mut token = None;
+            let mut redirect = None;
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                if k == "token" {
+                    token = Some(v.into_owned());
+                } else if k == "redirect" {
+                    redirect = Some(v.into_owned());
+                }
+            }
+            let Some(token) = token else {
+                return Some(json_response(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "missing_token" }),
+                ));
+            };
+            let now = crate::access::unix_now();
+            let verified = host_apps.iter().find_map(|app| {
+                crate::access::verify_jwt(&token, &access.jwks, &app.aud, now)
+                    .ok()
+                    .filter(|c| now - c.iat <= 120)
+            });
+            let Some(claims) = verified else {
+                return Some(json_response(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({ "error": "invalid_callback_token" }),
+                ));
+            };
+            let target = match redirect.as_deref() {
+                Some(p)
+                    if p.starts_with('/')
+                        && !p.starts_with("//")
+                        && !p.contains('\\')
+                        && !p.contains('\r')
+                        && !p.contains('\n') =>
+                {
+                    p
+                }
+                _ => "/",
+            };
+            let max_age = (claims.exp - now).max(1);
+            let cookie = format!(
+                "CF_Authorization={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}"
+            );
+            Some(redirect_response(target, Some(cookie)))
+        }
+        _ => None,
+    }
+}
+
+async fn enforce_access(
+    http: &reqwest::Client,
+    cfg: &GatewayConfig,
+    shared: &Shared,
+    req: AccessReq<'_>,
+) -> AccessDecision {
+    let access = shared.access.read().expect("poisoned").clone();
+    if access.apps.is_empty() {
+        return AccessDecision::Allow(InjectedAccessHeaders::default());
+    }
+    let Some(app) = crate::access::match_app(&access.apps, req.host, req.path) else {
+        return AccessDecision::Allow(InjectedAccessHeaders::default());
+    };
+    let client_ip = req.client_ip.parse::<std::net::IpAddr>().ok();
+    let now = crate::access::unix_now();
+
+    // 1. Bypass policies require no identity.
+    if let crate::access::EvalOutcome::Bypass { .. } = crate::access::evaluate_app(
+        app,
+        &crate::access::EvalContext {
+            client_ip,
+            country: req.country,
+            identity: None,
+            service_token_id: None,
+        },
+    ) {
+        return AccessDecision::Allow(InjectedAccessHeaders::default());
+    }
+
+    // 2. Service Token headers (`CF-Access-Client-Id` + `CF-Access-Client-Secret`).
+    if let (Some(cid), Some(csec)) = (req.client_id, req.client_secret) {
+        let Some(tok) =
+            crate::access::verify_service_token(&access.service_tokens, &app.account_id, cid, csec, now)
+        else {
+            return AccessDecision::Respond(json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": "access_denied",
+                    "message": "Invalid or expired Access service token"
+                }),
+            ));
+        };
+        return match crate::access::evaluate_app(
+            app,
+            &crate::access::EvalContext {
+                client_ip,
+                country: req.country,
+                identity: None,
+                service_token_id: Some(&tok.id),
+            },
+        ) {
+            crate::access::EvalOutcome::AllowServiceToken { .. } => {
+                let jwt = fetch_service_jwt(http, cfg, shared, app, tok, now).await;
+                AccessDecision::Allow(InjectedAccessHeaders {
+                    jwt,
+                    email: None,
+                    client_id: Some(tok.client_id.clone()),
+                })
+            }
+            crate::access::EvalOutcome::Deny { reason, .. } => AccessDecision::Respond(json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "access_denied", "message": reason }),
+            )),
+            _ => AccessDecision::Respond(json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "access_denied", "message": "Service token not permitted" }),
+            )),
+        };
+    }
+
+    // 3. Human session JWT (`CF_Authorization` cookie or `Cf-Access-Jwt-Assertion` header).
+    if let Some(raw_jwt) = req.jwt_presented
+        && let Ok(claims) = crate::access::verify_jwt(raw_jwt, &access.jwks, &app.aud, now)
+    {
+        return match crate::access::evaluate_app(
+            app,
+            &crate::access::EvalContext {
+                client_ip,
+                country: req.country,
+                identity: Some(crate::access::UserIdentity {
+                    email: claims.email.as_deref(),
+                    groups: &claims.groups,
+                }),
+                service_token_id: None,
+            },
+        ) {
+            crate::access::EvalOutcome::AllowUser { .. } => AccessDecision::Allow(InjectedAccessHeaders {
+                jwt: Some(raw_jwt.to_owned()),
+                email: claims.email,
+                client_id: None,
+            }),
+            crate::access::EvalOutcome::Deny { reason, .. } => AccessDecision::Respond(json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "access_denied", "message": reason }),
+            )),
+            _ => AccessDecision::Respond(json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "access_denied", "message": "Access denied" }),
+            )),
+        };
+    }
+
+    // 4. Unauthenticated: redirect browser navigations to Dashboard OIDC login,
+    // or return 401 JSON for API / CLI callers.
+    if let Some(dash_url) = access.dash_url.as_deref().filter(|u| !u.is_empty())
+        && matches!(*req.method, http::Method::GET | http::Method::HEAD)
+        && req.accept_html
+    {
+        let full_url = format!("{}://{}{}", req.proto, req.host_header, req.path_and_query);
+        let enc_app = percent_encoding::utf8_percent_encode(&app.id, percent_encoding::NON_ALPHANUMERIC);
+        let enc_url = percent_encoding::utf8_percent_encode(&full_url, percent_encoding::NON_ALPHANUMERIC);
+        let loc = format!(
+            "{}/auth/access/authorize?app={enc_app}&redirect={enc_url}",
+            dash_url.trim_end_matches('/')
+        );
+        return AccessDecision::Respond(redirect_response(&loc, None));
+    }
+
+    AccessDecision::Respond(json_response(
+        StatusCode::UNAUTHORIZED,
+        serde_json::json!({
+            "error": "access_unauthorized",
+            "message": "Authentication required by Selvedge Access"
+        }),
+    ))
+}
+
+async fn fetch_service_jwt(
+    http: &reqwest::Client,
+    cfg: &GatewayConfig,
+    shared: &Shared,
+    app: &selvedge_store::access::AccessApp,
+    tok: &selvedge_store::access::GatewayServiceToken,
+    now: i64,
+) -> Option<String> {
+    let key = (app.id.clone(), tok.id.clone());
+    if let Some((jwt, exp)) = shared.service_jwts.read().expect("poisoned").get(&key)
+        && *exp > now + 30
+    {
+        return Some(jwt.clone());
+    }
+    #[derive(serde::Deserialize)]
+    struct Resp {
+        jwt: String,
+        expires_at: i64,
+    }
+    let resp = http
+        .post(format!("{}/internal/v1/access/service-jwt", cfg.api_url))
+        .bearer_auth(&cfg.internal_token)
+        .json(&serde_json::json!({
+            "app_id": app.id,
+            "account_id": app.account_id,
+            "token_id": tok.id,
+            "client_id": tok.client_id,
+        }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Resp = resp.json().await.ok()?;
+    shared.service_jwts.write().expect("poisoned").insert(key, (body.jwt.clone(), body.expires_at));
+    Some(body.jwt)
 }
 
 #[cfg(test)]

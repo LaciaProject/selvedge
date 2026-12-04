@@ -7,10 +7,24 @@ import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Link } from "@cloudflare/kumo/components/link";
 import { Table } from "@cloudflare/kumo/components/table";
 import { Text } from "@cloudflare/kumo/components/text";
-import { CodeIcon, GlobeIcon, KeyIcon, PencilSimpleIcon, PlusIcon } from "@phosphor-icons/react";
+import {
+  ArrowRightIcon,
+  CodeIcon,
+  CopyIcon,
+  CubeIcon,
+  DatabaseIcon,
+  FlowArrowIcon,
+  GlobeIcon,
+  KeyIcon,
+  PackageIcon,
+  PencilSimpleIcon,
+  PlusIcon,
+  QueueIcon,
+  ShapesIcon,
+} from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { type ComponentType, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { FormDialog } from "../components/dialogs";
@@ -19,6 +33,7 @@ import { EmptyState, Loading, Page, Section, Time } from "../components/ui";
 import { accountPath, api } from "../lib/api";
 import { useAccount, useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import { authConfigQuery, queryClient } from "../lib/session";
+import { notifyDone } from "../lib/toast";
 import type {
   Account,
   Bucket,
@@ -31,16 +46,40 @@ import type {
   Workflow,
 } from "../lib/types";
 
-function Count({ label, href, count }: { label: string; href: string; count: number | undefined }) {
+function Count({
+  label,
+  href,
+  count,
+  icon: Icon,
+}: {
+  label: string;
+  href: string;
+  count: number | undefined;
+  icon: ComponentType<{ size?: number; className?: string }>;
+}) {
   return (
-    <LayerCard>
-      <LayerCard.Primary className="flex flex-col gap-1">
-        <Link href={href} variant="plain" className="text-kumo-subtle">
-          {label}
-        </Link>
-        <span className="text-2xl font-semibold">{count ?? "—"}</span>
-      </LayerCard.Primary>
-    </LayerCard>
+    <Link href={href} variant="plain" className="group block no-underline">
+      <LayerCard className="transition-colors group-hover:border-kumo-brand/50">
+        <LayerCard.Primary className="flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-sm text-kumo-subtle transition-colors group-hover:text-kumo-default">
+              <span className="inline-flex size-7 items-center justify-center rounded-md bg-kumo-tint text-kumo-subtle transition-colors group-hover:text-kumo-brand">
+                <Icon size={16} />
+              </span>
+              <span className="truncate font-medium">{label}</span>
+            </span>
+            <ArrowRightIcon
+              size={14}
+              aria-hidden="true"
+              className="shrink-0 text-kumo-subtle opacity-0 transition-all group-hover:translate-x-0.5 group-hover:opacity-100"
+            />
+          </div>
+          <span className="text-2xl font-semibold tracking-tight tabular-nums text-kumo-default">
+            {count ?? "—"}
+          </span>
+        </LayerCard.Primary>
+      </LayerCard>
+    </Link>
   );
 }
 
@@ -71,6 +110,7 @@ export function Overview() {
     subdomain.data && config?.workers_dev_zone
       ? `${subdomain.data.subdomain}.${config.workers_dev_zone}`
       : subdomain.data?.subdomain;
+  const quickStartCode = `export CLOUDFLARE_API_BASE_URL=<API URL>/client/v4\nexport CLOUDFLARE_API_TOKEN=<API TOKEN>\nexport CLOUDFLARE_ACCOUNT_ID=${account}\nwrangler deploy`;
 
   return (
     <Page
@@ -99,14 +139,14 @@ export function Overview() {
       }
     >
       <Grid variant="1-2-4up" gap="base">
-        <Count label={t("nav.workers")} href={`${base}/workers`} count={scripts.data?.length} />
-        <Count label={t("nav.durableObjects")} href={`${base}/durable-objects`} count={dos.data?.length} />
-        <Count label={t("nav.containers")} href={`${base}/containers`} count={containers.data?.length} />
-        <Count label={t("nav.workflows")} href={`${base}/workflows`} count={workflows.data?.length} />
-        <Count label={t("nav.kv")} href={`${base}/kv`} count={kv.data?.length} />
-        <Count label={t("nav.d1")} href={`${base}/d1`} count={d1.data?.length} />
-        <Count label={t("nav.r2")} href={`${base}/r2`} count={r2.data?.buckets.length} />
-        <Count label={t("nav.queues")} href={`${base}/queues`} count={queues.data?.length} />
+        <Count label={t("nav.workers")} href={`${base}/workers`} count={scripts.data?.length} icon={CodeIcon} />
+        <Count label={t("nav.durableObjects")} href={`${base}/durable-objects`} count={dos.data?.length} icon={ShapesIcon} />
+        <Count label={t("nav.containers")} href={`${base}/containers`} count={containers.data?.length} icon={CubeIcon} />
+        <Count label={t("nav.workflows")} href={`${base}/workflows`} count={workflows.data?.length} icon={FlowArrowIcon} />
+        <Count label={t("nav.kv")} href={`${base}/kv`} count={kv.data?.length} icon={KeyIcon} />
+        <Count label={t("nav.d1")} href={`${base}/d1`} count={d1.data?.length} icon={DatabaseIcon} />
+        <Count label={t("nav.r2")} href={`${base}/r2`} count={r2.data?.buckets.length} icon={PackageIcon} />
+        <Count label={t("nav.queues")} href={`${base}/queues`} count={queues.data?.length} icon={QueueIcon} />
       </Grid>
 
       <Grid variant="2up" gap="base">
@@ -128,7 +168,7 @@ export function Overview() {
               <ClipboardText text={account} size="base" />
             </div>
             {fullSubdomain && (
-              <div className="flex flex-col gap-1">
+              <div className="flex flex-col gap-1.5">
                 <Text variant="secondary" size="sm">
                   {t("overview.subdomain")}
                 </Text>
@@ -143,19 +183,29 @@ export function Overview() {
           title={t("overview.quickStart")}
           description={t("overview.quickStartHelp")}
           actions={
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => navigate({ to: "/accounts/$account/settings", params: { account }, search: { tab: "tokens" } })}
-            >
-              {t("settings.createToken")}
-            </Button>
+            <>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={CopyIcon}
+                onClick={async () => {
+                  await navigator.clipboard?.writeText(quickStartCode);
+                  notifyDone(t("common.copied"));
+                }}
+              >
+                {t("common.copy")}
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => navigate({ to: "/accounts/$account/settings", params: { account }, search: { tab: "tokens" } })}
+              >
+                {t("settings.createToken")}
+              </Button>
+            </>
           }
         >
-          <Code
-            lang="bash"
-            code={`export CLOUDFLARE_API_BASE_URL=<API URL>/client/v4\nexport CLOUDFLARE_API_TOKEN=<API TOKEN>\nexport CLOUDFLARE_ACCOUNT_ID=${account}\nwrangler deploy`}
-          />
+          <Code lang="bash" code={quickStartCode} />
         </Section>
       </Grid>
 
@@ -163,7 +213,16 @@ export function Overview() {
         {scripts.isPending ? (
           <Loading />
         ) : recent.length === 0 ? (
-          <EmptyState icon={<CodeIcon size={32} />} title={t("workers.empty")} description={t("workers.emptyHelp")} />
+          <EmptyState
+            icon={<CodeIcon size={32} />}
+            title={t("workers.empty")}
+            description={t("workers.emptyHelp")}
+            action={
+              <Button icon={PlusIcon} onClick={() => navigate({ to: "/accounts/$account/workers", params: { account } })}>
+                {t("workers.create")}
+              </Button>
+            }
+          />
         ) : (
           <Table>
             <Table.Header>
@@ -178,7 +237,7 @@ export function Overview() {
                   <Table.Cell>
                     <Link href={`${base}/workers/${encodeURIComponent(s.id)}`}>{s.id}</Link>
                   </Table.Cell>
-                  <Table.Cell>
+                  <Table.Cell className="text-kumo-subtle">
                     <Time value={s.modified_on} />
                   </Table.Cell>
                 </Table.Row>

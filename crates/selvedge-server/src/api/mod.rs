@@ -1,6 +1,7 @@
 //! The control-plane API: Cloudflare's `/client/v4` subset and Selvedge's
 //! internal endpoints for agents and gateways.
 
+mod access;
 mod accounts;
 mod assets;
 pub mod containers;
@@ -48,6 +49,8 @@ pub struct ApiState {
     pub containers: Option<containers::ContainersConfig>,
     /// Per-account Kubernetes Ingress / TLS reconciler, if enabled (RFC 0004).
     pub workers_ingress: Option<Arc<crate::ingress::WorkersIngressController>>,
+    /// Dashboard public URL (`https://dash.example.com`), used for Access redirects (RFC 0005).
+    pub dash_url: Option<String>,
 }
 
 impl ApiState {
@@ -65,6 +68,7 @@ pub const MAX_UPLOAD: usize = 64 << 20;
 
 pub fn router(state: State) -> Router {
     Router::new()
+        .merge(access::routes())
         .merge(accounts::routes())
         .merge(members::routes())
         .merge(scripts::routes())

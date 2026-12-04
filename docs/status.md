@@ -1,6 +1,6 @@
 # 项目进度、功能与局限
 
-截至 2026-12-03。
+截至 2026-12-04。
 
 Selvedge 是一个开源、高可用、兼容 Cloudflare Workers 的平台：用 `wrangler` 部署的 Worker 不用改代码，就能在自己的 Kubernetes 集群上运行。规划中的主要产品都已实现，并通过了单节点、多 runner 集群和 3 可用区 Kubernetes 高可用测试。设计细节见 [RFC 0001](rfcs/0001-architecture.md)，逐项兼容性差异见 [compatibility.md](compatibility.md)。
 
@@ -14,7 +14,7 @@ Selvedge 是一个开源、高可用、兼容 Cloudflare Workers 的平台：用
 
 ## 当前进度
 
-最新发布是 v0.7.0：镜像 `ghcr.io/laciaproject/selvedge:0.7.0`，Helm chart `oci://ghcr.io/laciaproject/charts/selvedge`。它在 v0.6.0 的基础上新增了 **Selvedge Access 零信任应用访问控制**（[RFC 0005](rfcs/0005-access.md)，迁移 0024，支持在网关层按域名及路径前缀拦截 Worker 流量、有序 `allow`/`deny`/`bypass`/`non_identity` 策略与邮箱/域名/OIDC 组/IP CIDR/国家/Service Token 规则、Ed25519 JWT 签发验签与 `/cdn-cgi/access/{certs,callback,logout}`、标准 `Cf-Access-Jwt-Assertion` 请求头注入及控制台可视化策略管理与实时模拟器），并完成了控制台 UI/布局与交互优化（修复侧边栏收起时上方遮挡、账号切换器上移至 58px 顶栏、折叠态 Tooltip、移除独立声明文案、概览卡片图标化与快捷复制、统一可清除搜索框与登录页主题/语言切换）。v0.6.0 在 v0.5.0 的基础上新增了默认关闭（opt-in）的 Kubernetes 每账号 `workers.dev` 自动 HTTPS 集成（[RFC 0004](rfcs/0004-workers-ingress-tls.md)，通过 `workersIngress.*` 为已发布 `workers.dev` Worker 的账号自动声明式管理 `*.<subdomain>.<workersDevZone>` `Ingress` 与 `cert-manager` 通配符证书签发/续签，支持子域名改名更新与孤儿清理、PostgreSQL 建议锁多副本协调与最小命名空间 RBAC），并在控制台 Overview、Worker 页头与 Triggers 中展示各账号的 HTTPS 就绪状态（迁移 0023）。v0.5.0 在 v0.4.0 的基础上默认开启 OIDC 首次登录自动开通个人账号（`dash.autoCreateAccount`，新增 `dash.oidc.trustUnverifiedEmail` 兼容开关），并对 Web 控制台做了一次面向 Cloudflare 控制台体验的重构：分组侧边栏、Account Home 账号主页、个人资料页、统一 Domains & Routes 管理页、`Cmd+K` 全局快捷搜索、明暗主题切换，以及 Worker 在线模板创建、Quick Edit 源码编辑部署、Bindings/运行时可视化编辑、账号改名与 `workers.dev` 子域名修改。v0.4.0 在 v0.3.3 的基础上新增了 Web 管理控制台（RFC 0003，基于 Cloudflare 开源的 Kumo 组件，支持中英文、独立域名与端口、标准 OIDC 单点登录和 API token 登录，覆盖 Workers、KV、D1、R2、Queues、Workflows、Durable Objects、Containers 以及账号成员与平台管理）、面向 Prometheus 指标的 Grafana 监控面板（含 Helm ConfigMap 模板），并将 workerd 升到 1.20261129.1。v0.3.3 在 v0.3.2 的基础上让 runner 向 API 拉取配置的 GET 请求在连接失败、超时或复用的连接被关闭时重试，API 滚动重启时 runner 不再偶发拿不到 Worker 的配置。v0.3.2 修复了 v0.3.1 及更早版本的一个问题：镜像里没有 `kill` 程序，runner 停止 workerd 进程时 SIGTERM 发不出去，所以部署新版本、闲置回收和 runner 停止时，旧进程都要过 30 秒才被强杀，Durable Object 没有交接，那一刻发往这些对象的请求会失败。v0.3.2 还让 API 和数据服务停止时先继续接受连接 5 秒，组件之间的长连接在应答前被关闭时重发无请求体的请求，并把 workerd 升到 1.20261116.1。v0.3.1 在 v0.3.0 的基础上让网关停止时先排空、启动时等加载完路由并看到健康的 runner 才接流量，滚动升级网关不再丢请求（新增 chart 参数 `gateway.drainDelaySeconds`），并加了 DO 故障注入测试和从上一个发布版本升级的测试。v0.3.0 在 v0.2.0（Containers）的基础上加了容器安全加固、任意信号、内置镜像仓库的垃圾回收，以及 workerd 进程死掉后 Durable Object 不到 1 秒就转移。第一个发布版本是 v0.1.1（`v0.1.0` 标签的发布因镜像路径大小写问题失败，没有产出任何制品）。代码分 66 个 PR 依次合并进 `main`，每个 PR 合并前都通过了 CI。
+最新发布是 v0.8.0：镜像 `ghcr.io/laciaproject/selvedge:0.8.0`，Helm chart `oci://ghcr.io/laciaproject/charts/selvedge`。它在 v0.7.0 的基础上补齐了面向多租户云平台的三大核心治理与可观测支柱：**租户配额、网关限流与账号冻结**（[RFC 0006](rfcs/0006-quotas-ratelimit.md)，迁移 0025，支持平台默认 + 按账号覆写两级配额、控制面 429 硬配额拦截、网关零 DB 热路径令牌桶 429 限流与冻结账号 403 熔断、控制台配额水位卡片/冻结横幅/平台管理操作）、**持久化审计日志、账号内 RBAC 与分级/有时效 API Token**（[RFC 0007](rfcs/0007-governance-rbac-audit.md)，迁移 0026，自动持久化记录所有控制面变更并保留 90 天、成员支持 `owner`/`developer`/`viewer` 角色、API Token 支持 `full`/`deploy`/`read` 最小权限范围、有效期与最近使用追踪、控制台审计日志与角色/范围管理），以及**租户与 Worker 级流量与延迟分析**（[RFC 0008](rfcs/0008-tenant-analytics.md)，迁移 0027，Gateway 内存小时桶聚合 5 秒批量上报、30 天自动保留清理，控制台 Overview 与 Worker 详情页原生展示请求量、成功率、4xx/5xx/429/Access 拦截数与响应延迟柱状图）。v0.7.0 在 v0.6.0 的基础上新增了 **Selvedge Access 零信任应用访问控制**（[RFC 0005](rfcs/0005-access.md)，迁移 0024，支持在网关层按域名及路径前缀拦截 Worker 流量、有序 `allow`/`deny`/`bypass`/`non_identity` 策略与邮箱/域名/OIDC 组/IP CIDR/国家/Service Token 规则、Ed25519 JWT 签发验签与 `/cdn-cgi/access/{certs,callback,logout}`、标准 `Cf-Access-Jwt-Assertion` 请求头注入及控制台可视化策略管理与实时模拟器），并完成了控制台 UI/布局与交互优化（修复侧边栏收起时上方遮挡、账号切换器上移至 58px 顶栏、折叠态 Tooltip、移除独立声明文案、概览卡片图标化与快捷复制、统一可清除搜索框与登录页主题/语言切换）。v0.6.0 在 v0.5.0 的基础上新增了默认关闭（opt-in）的 Kubernetes 每账号 `workers.dev` 自动 HTTPS 集成（[RFC 0004](rfcs/0004-workers-ingress-tls.md)，通过 `workersIngress.*` 为已发布 `workers.dev` Worker 的账号自动声明式管理 `*.<subdomain>.<workersDevZone>` `Ingress` 与 `cert-manager` 通配符证书签发/续签，支持子域名改名更新与孤儿清理、PostgreSQL 建议锁多副本协调与最小命名空间 RBAC），并在控制台 Overview、Worker 页头与 Triggers 中展示各账号的 HTTPS 就绪状态（迁移 0023）。v0.5.0 在 v0.4.0 的基础上默认开启 OIDC 首次登录自动开通个人账号（`dash.autoCreateAccount`，新增 `dash.oidc.trustUnverifiedEmail` 兼容开关），并对 Web 控制台做了一次面向 Cloudflare 控制台体验的重构：分组侧边栏、Account Home 账号主页、个人资料页、统一 Domains & Routes 管理页、`Cmd+K` 全局快捷搜索、明暗主题切换，以及 Worker 在线模板创建、Quick Edit 源码编辑部署、Bindings/运行时可视化编辑、账号改名与 `workers.dev` 子域名修改。v0.4.0 在 v0.3.3 的基础上新增了 Web 管理控制台（RFC 0003，基于 Cloudflare 开源的 Kumo 组件，支持中英文、独立域名与端口、标准 OIDC 单点登录和 API token 登录，覆盖 Workers、KV、D1、R2、Queues、Workflows、Durable Objects、Containers 以及账号成员与平台管理）、面向 Prometheus 指标的 Grafana 监控面板（含 Helm ConfigMap 模板），并将 workerd 升到 1.20261129.1。v0.3.3 在 v0.3.2 的基础上让 runner 向 API 拉取配置的 GET 请求在连接失败、超时或复用的连接被关闭时重试，API 滚动重启时 runner 不再偶发拿不到 Worker 的配置。v0.3.2 修复了 v0.3.1 及更早版本的一个问题：镜像里没有 `kill` 程序，runner 停止 workerd 进程时 SIGTERM 发不出去，所以部署新版本、闲置回收和 runner 停止时，旧进程都要过 30 秒才被强杀，Durable Object 没有交接，那一刻发往这些对象的请求会失败。v0.3.2 还让 API 和数据服务停止时先继续接受连接 5 秒，组件之间的长连接在应答前被关闭时重发无请求体的请求，并把 workerd 升到 1.20261116.1。v0.3.1 在 v0.3.0 的基础上让网关停止时先排空、启动时等加载完路由并看到健康的 runner 才接流量，滚动升级网关不再丢请求（新增 chart 参数 `gateway.drainDelaySeconds`），并加了 DO 故障注入测试和从上一个发布版本升级的测试。v0.3.0 在 v0.2.0（Containers）的基础上加了容器安全加固、任意信号、内置镜像仓库的垃圾回收，以及 workerd 进程死掉后 Durable Object 不到 1 秒就转移。第一个发布版本是 v0.1.1（`v0.1.0` 标签的发布因镜像路径大小写问题失败，没有产出任何制品）。代码分 66 个 PR 依次合并进 `main`，每个 PR 合并前都通过了 CI。
 
 | PR | 内容 |
 | --- | --- |
@@ -82,6 +82,10 @@ Selvedge 是一个开源、高可用、兼容 Cloudflare Workers 的平台：用
 | [#87](https://github.com/LaciaProject/selvedge/pull/87) | v0.6.0 |
 | [#88](https://github.com/LaciaProject/selvedge/pull/88) | RFC 0005：Selvedge Access 零信任应用访问控制（网关策略拦截、Ed25519 JWT、OIDC 跨域名授权、Service Tokens、控制台管理与策略模拟器）及控制台 UI/布局全面优化 |
 | [#89](https://github.com/LaciaProject/selvedge/pull/89) | v0.7.0 |
+| [#90](https://github.com/LaciaProject/selvedge/pull/90) | RFC 0006：租户配额、网关令牌桶限流与账号冻结治理（控制面 429 硬配额、网关 403/429 熔断与限流、Helm 默认配额与控制台管理） |
+| [#91](https://github.com/LaciaProject/selvedge/pull/91) | RFC 0007：持久化审计日志、账号内 RBAC（`owner`/`developer`/`viewer`）与分级/有时效 API Token（`full`/`deploy`/`read`） |
+| [#92](https://github.com/LaciaProject/selvedge/pull/92) | RFC 0008：租户与 Worker 级流量、错误率与延迟分析（Gateway 内存聚合上报与控制台可视化图表） |
+| [#93](https://github.com/LaciaProject/selvedge/pull/93) | v0.8.0 |
 
 CI 包含以下几项，测试都由真实的 `wrangler` 和 AWS SDK 发起请求：
 
@@ -114,7 +118,7 @@ Cloudflare Workers 的核心产品都已可用。把 `CLOUDFLARE_API_BASE_URL` �
 | Workflows | `step.do`、`sleep`、`sleepUntil`、`waitForEvent`，实例管理，`wrangler workflows` 全部子命令 | 未修改的 Cloudflare Workflows 引擎，每个实例一个 Durable Object |
 | `wrangler tail` | pretty 和 json 两种格式及全部过滤器，包括 console 日志与异常 | tail worker 加 PostgreSQL `LISTEN/NOTIFY` |
 | Containers | DO 通过 `ctx.container` 控制容器：`start`、`getTcpPort().fetch()`、`monitor`、`destroy`、出站拦截、`enableInternet`、`exec()`；`wrangler deploy` 构建、推送镜像并创建应用；`max_instances` 和实例规格 | 运营方开启后可用。每个实例是一个跑在 Kata 虚拟机里的 Pod，由唯一持有集群凭证的控制组件创建；镜像仓库用 API 签发的 token 认证。见 [containers.md](containers.md) |
-| Web 控制台 | 类似 Cloudflare 控制台的管理界面，中英文、明暗主题与 `Cmd+K` 快捷搜索：Account Home、个人资料、统一域名与路由管理；Worker 在线模板创建、Quick Edit 源码编辑、版本、部署、分流、可视化绑定与运行时设置、密钥、Cron 和实时日志；KV、D1（SQL 控制台、导入导出）、R2（对象浏览、公开访问、生命周期）、Queues、Workflows、Durable Objects、Containers；账号改名/子域名、成员和 token；平台管理员管理账号、用户和 zone | Cloudflare 开源的 Kumo 组件；API 进程上的独立端口和独立域名，标准 OIDC 单点登录（支持首次登录自动开通个人账号），见 [dashboard.md](dashboard.md) |
+| Web 控制台 | 类似 Cloudflare 控制台的管理界面，中英文、明暗主题与 `Cmd+K` 快捷搜索：Account Home、个人资料、统一域名与路由管理；Worker 在线模板创建、Quick Edit 源码编辑、版本、部署、分流、可视化绑定与运行时设置、密钥、Cron、实时日志与小时级流量延迟分析；KV、D1（SQL 控制台、导入导出）、R2（对象浏览、公开访问、生命周期）、Queues、Workflows、Durable Objects、Containers、Access 零信任策略与模拟器；账号配额与用量水位、改名/子域名、成员 RBAC 角色、分级/有时效 API Token 与持久化审计日志；平台管理员管理账号、配额、冻结、用户、zone 与全平台审计日志 | Cloudflare 开源的 Kumo 组件；API 进程上的独立端口和独立域名，标准 OIDC 单点登录（支持首次登录自动开通个人账号），见 [dashboard.md](dashboard.md) |
 | 服务绑定、环境变量、密钥 | 支持命名入口点；密钥用 AES-256-GCM 加密存储 | 只能在同一账号内使用 |
 
 ## 高可用与安全
@@ -170,7 +174,7 @@ Cloudflare Workers 的核心产品都已可用。把 `CLOUDFLARE_API_BASE_URL` �
 | Queues | 不支持 `v8` 内容类型；`queue.metrics()` 只有积压数 |
 | Workflows | 不跟踪版本；`schedules`、`concurrency` 和保留期配置会被忽略 |
 | `wrangler tail` | 尽力投递，超过约 7.9 KB 的事件会被截断 |
-| Web 控制台 | 没有按 Worker 的流量图表（指标不带账号 id）；角色只有平台管理员和成员两种；支持纯文本模块在线创建与 Quick Edit，不提供浏览器内 TypeScript 编译打包或 Git 自动部署。删除账号时，Durable Object（含 D1）的存储留在 runner 的集群 bucket 里，需要运维删除 |
+| Web 控制台 | 流量分析为小时级聚合（5 秒批量入库，保留 30 天），不提供秒级原始请求明细；支持纯文本模块在线创建与 Quick Edit，不提供浏览器内 TypeScript 编译打包或 Git 自动部署。删除账号时，Durable Object（含 D1）的存储留在 runner 的集群 bucket 里，需要运维删除 |
 | 运行时与 API | 不支持 service-worker 语法和 Global API key |
 | Containers | 冷启动是秒级（Pod 调度、首次拉取镜像、虚拟机启动），比 Cloudflare 慢；沙箱要求节点支持 KVM。不支持快照；SIGKILL 以外的信号要求镜像里有 `/bin/sh`；Kubernetes 上 `exec()` 不能指定用户；rollout 立即生效；删除应用后镜像层要等仓库的定期 GC（捆绑仓库默认每天一次） |
 

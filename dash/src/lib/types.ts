@@ -1,7 +1,65 @@
 // Shapes of the API answers the dashboard reads. They follow Cloudflare's API,
 // plus Selvedge's /selvedge/ extensions.
 
-export type Account = { id: string; name: string; subdomain?: string | null };
+export type Account = {
+  id: string;
+  name: string;
+  subdomain?: string | null;
+  suspended?: boolean;
+  suspended_reason?: string | null;
+  suspended_at?: string | null;
+};
+
+export type AccountUsage = {
+  scripts: number;
+  kv_namespaces: number;
+  d1_databases: number;
+  r2_buckets: number;
+  queues: number;
+  access_apps: number;
+  workflows: number;
+  containers: number;
+};
+
+export type QuotaOverrides = {
+  max_scripts: number | null;
+  max_kv_namespaces: number | null;
+  max_d1_databases: number | null;
+  max_r2_buckets: number | null;
+  max_queues: number | null;
+  max_access_apps: number | null;
+  requests_per_minute: number | null;
+};
+
+export type EffectiveQuotas = {
+  max_scripts: number | null;
+  max_kv_namespaces: number | null;
+  max_d1_databases: number | null;
+  max_r2_buckets: number | null;
+  max_queues: number | null;
+  max_access_apps: number | null;
+  requests_per_minute: number | null;
+};
+
+export type DefaultQuotas = {
+  max_scripts: number;
+  max_kv_namespaces: number;
+  max_d1_databases: number;
+  max_r2_buckets: number;
+  max_queues: number;
+  max_access_apps: number;
+  requests_per_minute: number;
+};
+
+export type AccountQuotas = {
+  usage: AccountUsage;
+  effective: EffectiveQuotas;
+  overrides: QuotaOverrides;
+  defaults: DefaultQuotas;
+  suspended: boolean;
+  suspended_reason: string | null;
+  suspended_at: string | null;
+};
 
 export type User = {
   id: string;

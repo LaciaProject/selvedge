@@ -43,6 +43,17 @@ workersIngress:
   annotations: {}
   labels: {}
 
+# Platform-wide default per-account quotas (RFC 0006). `0` means unlimited;
+# individual accounts can be overridden in the dashboard or via API.
+quotas:
+  maxScripts: 0
+  maxKvNamespaces: 0
+  maxD1Databases: 0
+  maxR2Buckets: 0
+  maxQueues: 0
+  maxAccessApps: 0
+  requestsPerMinute: 0
+
 # Platform secrets. Leave empty to generate them on install; they are kept in
 # a Secret that `helm uninstall` does not delete. Or name an existing Secret
 # with keys master-key, internal-token, admin-token and cluster-secret.

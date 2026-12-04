@@ -51,6 +51,8 @@ pub struct ApiState {
     pub workers_ingress: Option<Arc<crate::ingress::WorkersIngressController>>,
     /// Dashboard public URL (`https://dash.example.com`), used for Access redirects (RFC 0005).
     pub dash_url: Option<String>,
+    /// Platform-wide default per-account quotas (RFC 0006).
+    pub default_quotas: selvedge_store::quotas::DefaultQuotas,
 }
 
 impl ApiState {
@@ -88,6 +90,7 @@ pub fn router(state: State) -> Router {
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_UPLOAD))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), guard_suspended))
         .layer(axum::middleware::from_fn(|r, n| crate::metrics::layer("api", r, n)))
         .with_state(state)
 }
@@ -149,6 +152,96 @@ pub async fn account_access(state: &State, caller: &Caller, account: &str) -> Ap
         return Err(ApiError::not_found("Account not found"));
     }
     Ok(id)
+}
+
+#[derive(Clone, Copy)]
+pub enum QuotaResource {
+    Scripts,
+    KvNamespaces,
+    D1Databases,
+    R2Buckets,
+    Queues,
+    AccessApps,
+}
+
+/// Checks whether creating another resource of `kind` would exceed the
+/// account's effective quota (RFC 0006).
+pub async fn enforce_quota(state: &State, account: &AccountId, kind: QuotaResource) -> ApiResult<()> {
+    let overrides = state.db.account_quota_overrides(account).await?;
+    let effective = selvedge_store::quotas::EffectiveQuotas::resolve(&overrides, &state.default_quotas);
+    let (label, limit) = match kind {
+        QuotaResource::Scripts => ("max_scripts", effective.max_scripts),
+        QuotaResource::KvNamespaces => ("max_kv_namespaces", effective.max_kv_namespaces),
+        QuotaResource::D1Databases => ("max_d1_databases", effective.max_d1_databases),
+        QuotaResource::R2Buckets => ("max_r2_buckets", effective.max_r2_buckets),
+        QuotaResource::Queues => ("max_queues", effective.max_queues),
+        QuotaResource::AccessApps => ("max_access_apps", effective.max_access_apps),
+    };
+    let Some(limit) = limit else { return Ok(()) };
+    let usage = state.db.account_usage(account).await?;
+    let current = match kind {
+        QuotaResource::Scripts => usage.scripts,
+        QuotaResource::KvNamespaces => usage.kv_namespaces,
+        QuotaResource::D1Databases => usage.d1_databases,
+        QuotaResource::R2Buckets => usage.r2_buckets,
+        QuotaResource::Queues => usage.queues,
+        QuotaResource::AccessApps => usage.access_apps,
+    };
+    if current >= limit {
+        return Err(ApiError::new(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            10042,
+            format!("Account quota exceeded: {label} ({current}/{limit})"),
+        ));
+    }
+    Ok(())
+}
+
+/// Blocks mutating control-plane API calls on suspended accounts for non-admin
+/// callers (RFC 0006). Read-only GET/HEAD stays available so members can see
+/// the suspension notice in the dashboard.
+async fn guard_suspended(
+    axum::extract::State(state): axum::extract::State<State>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if matches!(*req.method(), http::Method::GET | http::Method::HEAD | http::Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    let Some(rest) = path.strip_prefix("/client/v4/accounts/") else {
+        return next.run(req).await;
+    };
+    let acct_seg = rest.split('/').next().unwrap_or("");
+    let Ok(account_id) = acct_seg.parse::<AccountId>() else {
+        return next.run(req).await;
+    };
+    let principal = if let Some(d) = req.extensions().get::<DashCaller>() {
+        Some(d.principal.clone())
+    } else if let Some(tok) = req
+        .headers()
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        state.db.verify_token(tok.trim()).await.ok().flatten()
+    } else {
+        None
+    };
+    if let Some(p) = principal
+        && !matches!(p, Principal::Admin)
+        && p.may_access(&account_id)
+        && let Ok(Some(acct)) = state.db.account(&account_id).await
+        && acct.suspended
+    {
+        let msg = match acct.suspended_reason.as_deref().filter(|s| !s.is_empty()) {
+            Some(reason) => format!("Account is suspended: {reason}"),
+            None => "Account is suspended".to_owned(),
+        };
+        return ApiError::new(http::StatusCode::FORBIDDEN, 10043, msg).into_response();
+    }
+    next.run(req).await
 }
 
 /// An internal caller (agent or gateway), from the shared internal token.

@@ -88,6 +88,7 @@ async fn create_app(
 ) -> ApiResult<Response> {
     let account = account_access(&state, &caller, &account).await?;
     let name = check_app_body(&body)?;
+    super::enforce_quota(&state, &account, super::QuotaResource::AccessApps).await?;
     // Ensure a signing key exists once the platform uses Access.
     let _ = crate::access::ensure_active_key(&state.db, &state.secrets).await?;
     let app = state

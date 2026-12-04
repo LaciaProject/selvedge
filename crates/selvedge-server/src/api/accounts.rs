@@ -3,7 +3,7 @@
 use axum::Router;
 use axum::extract::{Path, State as AxState};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use selvedge_store::Principal;
 use serde::Deserialize;
 use serde_json::json;
@@ -21,6 +21,8 @@ pub fn routes() -> Router<State> {
         .route("/client/v4/accounts/{account}/tokens/verify", get(verify))
         .route("/client/v4/accounts/{account}/selvedge/tokens", post(create_token))
         .route("/client/v4/accounts/{account}/selvedge/workers-tls", get(workers_tls))
+        .route("/client/v4/accounts/{account}/selvedge/quotas", get(get_quotas).put(put_quotas))
+        .route("/client/v4/accounts/{account}/selvedge/suspend", put(put_suspend))
 }
 
 async fn user(caller: Caller, ext: axum::http::Extensions) -> Response {
@@ -44,7 +46,14 @@ async fn list(AxState(state): AxState<State>, caller: Caller) -> ApiResult<Respo
     Ok(ok(json!(
         accounts
             .iter()
-            .map(|a| json!({ "id": a.id, "name": a.name, "type": "standard" }))
+            .map(|a| json!({
+                "id": a.id,
+                "name": a.name,
+                "type": "standard",
+                "suspended": a.suspended,
+                "suspended_reason": a.suspended_reason,
+                "suspended_at": a.suspended_at,
+            }))
             .collect::<Vec<_>>()
     )))
 }
@@ -71,7 +80,14 @@ async fn account(
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
     let a = state.db.account(&id).await?.ok_or_else(|| ApiError::not_found("Account not found"))?;
-    Ok(ok(json!({ "id": a.id, "name": a.name, "type": "standard" })))
+    Ok(ok(json!({
+        "id": a.id,
+        "name": a.name,
+        "type": "standard",
+        "suspended": a.suspended,
+        "suspended_reason": a.suspended_reason,
+        "suspended_at": a.suspended_at,
+    })))
 }
 
 async fn update(
@@ -87,7 +103,14 @@ async fn update(
     }
     let a =
         state.db.rename_account(&id, name).await?.ok_or_else(|| ApiError::not_found("Account not found"))?;
-    Ok(ok(json!({ "id": a.id, "name": a.name, "type": "standard" })))
+    Ok(ok(json!({
+        "id": a.id,
+        "name": a.name,
+        "type": "standard",
+        "suspended": a.suspended,
+        "suspended_reason": a.suspended_reason,
+        "suspended_at": a.suspended_at,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -195,4 +218,96 @@ async fn create_token(
         "value": token,
         "s3": { "access_key_id": token_id, "secret_access_key": selvedge_core::sha256_hex(token.as_bytes()) },
     })))
+}
+
+async fn get_quotas(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let a = state.db.account(&id).await?.ok_or_else(|| ApiError::not_found("Account not found"))?;
+    let usage = state.db.account_usage(&id).await?;
+    let overrides = state.db.account_quota_overrides(&id).await?;
+    let effective = selvedge_store::quotas::EffectiveQuotas::resolve(&overrides, &state.default_quotas);
+    Ok(ok(json!({
+        "usage": usage,
+        "effective": effective,
+        "overrides": overrides,
+        "defaults": state.default_quotas,
+        "suspended": a.suspended,
+        "suspended_reason": a.suspended_reason,
+        "suspended_at": a.suspended_at,
+    })))
+}
+
+async fn put_quotas(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    ext: axum::http::Extensions,
+    Path(account): Path<String>,
+    super::JsonBody(body): super::JsonBody<selvedge_store::quotas::QuotaOverrides>,
+) -> ApiResult<Response> {
+    super::require_admin(&caller)?;
+    let id = account_access(&state, &caller, &account).await?;
+    let vals = [
+        body.max_scripts,
+        body.max_kv_namespaces,
+        body.max_d1_databases,
+        body.max_r2_buckets,
+        body.max_queues,
+        body.max_access_apps,
+        body.requests_per_minute,
+    ];
+    if vals.iter().any(|v| v.is_some_and(|n| n < 0)) {
+        return Err(ApiError::bad_request("quota values must be >= 0 or null"));
+    }
+    let overrides = state.db.set_account_quotas(&id, &body).await?;
+    let a = state.db.account(&id).await?.ok_or_else(|| ApiError::not_found("Account not found"))?;
+    let usage = state.db.account_usage(&id).await?;
+    let effective = selvedge_store::quotas::EffectiveQuotas::resolve(&overrides, &state.default_quotas);
+    tracing::info!(account = %id, by = super::dash_user(&ext).map(|u| u.id.as_str()), "account quotas updated");
+    Ok(ok(json!({
+        "usage": usage,
+        "effective": effective,
+        "overrides": overrides,
+        "defaults": state.default_quotas,
+        "suspended": a.suspended,
+        "suspended_reason": a.suspended_reason,
+        "suspended_at": a.suspended_at,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SuspendBody {
+    suspended: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn put_suspend(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    ext: axum::http::Extensions,
+    Path(account): Path<String>,
+    super::JsonBody(body): super::JsonBody<SuspendBody>,
+) -> ApiResult<Response> {
+    super::require_admin(&caller)?;
+    let id = account_access(&state, &caller, &account).await?;
+    let reason = body.reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if reason.is_some_and(|r| r.len() > 500) {
+        return Err(ApiError::bad_request("suspension reason must be at most 500 characters"));
+    }
+    let res = state
+        .db
+        .set_account_suspended(&id, body.suspended, reason)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Account not found"))?;
+    tracing::info!(
+        account = %id,
+        suspended = res.suspended,
+        by = super::dash_user(&ext).map(|u| u.id.as_str()),
+        "account suspension updated"
+    );
+    Ok(ok(json!(res)))
 }

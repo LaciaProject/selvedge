@@ -109,6 +109,7 @@ async fn create(
             "The specified bucket name is not valid: use 3-63 lowercase letters, digits and hyphens.",
         ));
     }
+    super::enforce_quota(&state, &id, super::QuotaResource::R2Buckets).await?;
     if state.db.create_r2_bucket(&id, &body.name).await?.is_none() {
         return Err(ApiError::new(
             http::StatusCode::CONFLICT,

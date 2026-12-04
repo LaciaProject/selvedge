@@ -153,6 +153,7 @@ async fn create(
     if !valid_name(&body.queue_name) {
         return Err(ApiError::bad_request("queue names are 1-63 lowercase letters, digits, '-' and '_'"));
     }
+    super::enforce_quota(&state, &id, super::QuotaResource::Queues).await?;
     let q = state.db.create_queue(&id, &body.queue_name).await?.ok_or_else(|| {
         ApiError::new(http::StatusCode::CONFLICT, 11009, "A queue with this name already exists")
     })?;

@@ -141,6 +141,37 @@ fn request_cf(cfg: &GatewayConfig, version: http::Version, headers: &http::Heade
     serde_json::Value::Object(cf)
 }
 
+struct TokenBucket {
+    limit_rpm: u32,
+    capacity: f64,
+    tokens: f64,
+    last: std::time::Instant,
+}
+
+impl TokenBucket {
+    fn new(limit_rpm: u32, now: std::time::Instant) -> Self {
+        let capacity = limit_rpm.clamp(1, 60) as f64;
+        Self { limit_rpm, capacity, tokens: capacity, last: now }
+    }
+
+    fn take(&mut self, limit_rpm: u32, now: std::time::Instant) -> Result<u32, u64> {
+        if self.limit_rpm != limit_rpm {
+            *self = Self::new(limit_rpm, now);
+        }
+        let rate = (self.limit_rpm as f64) / 60.0;
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * rate).min(self.capacity);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(self.tokens.floor() as u32)
+        } else {
+            let wait = ((1.0 - self.tokens) / rate).ceil().max(1.0) as u64;
+            Err(wait)
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     routes: RwLock<HashMap<String, Route>>,
@@ -150,6 +181,10 @@ struct Shared {
     access: RwLock<crate::access::GatewayAccessTable>,
     /// Short-lived signed JWT cache for validated Service Tokens: `(app_id, token_id) -> (jwt, exp)`.
     service_jwts: RwLock<HashMap<(String, String), (String, i64)>>,
+    /// Account suspension & rate-limit governance state synced from API (RFC 0006).
+    governance: RwLock<selvedge_store::quotas::GatewayGovernance>,
+    /// Per-account token buckets for gateway rate limiting.
+    buckets: RwLock<HashMap<String, TokenBucket>>,
     /// Runner addresses that passed their last health check, sorted.
     healthy: RwLock<Vec<String>>,
     /// Stopping: health checks fail, requests are still served.
@@ -311,12 +346,16 @@ async fn refresh_routes(
         patterns: Vec<selvedge_store::zones::PatternRoute>,
         #[serde(default)]
         access: crate::access::GatewayAccessTable,
+        #[serde(default)]
+        governance: selvedge_store::quotas::GatewayGovernance,
     }
     let table: Table = resp.json().await?;
     let map = table.routes.into_iter().map(|r| (r.hostname.clone(), r)).collect();
     *shared.routes.write().expect("poisoned") = map;
     *shared.patterns.write().expect("poisoned") = table.patterns;
     *shared.access.write().expect("poisoned") = table.access;
+    shared.buckets.write().expect("poisoned").retain(|k, _| table.governance.rate_limits.contains_key(k));
+    *shared.governance.write().expect("poisoned") = table.governance;
     *etag = new_etag;
     shared.routes_loaded.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
@@ -488,6 +527,52 @@ async fn route(
         }
     };
 
+    // Enforce account suspension and per-account rate limits on external traffic (RFC 0006).
+    let mut rate_limit_headers: Option<(u32, u32)> = None;
+    if !internal {
+        let account_key = route.account_id.as_str();
+        let (suspended, rpm) = {
+            let gov = shared.governance.read().expect("poisoned");
+            (gov.suspended.get(account_key).cloned(), gov.rate_limits.get(account_key).copied())
+        };
+        if let Some(reason) = suspended {
+            crate::metrics::GATEWAY_SUSPENDED_BLOCKED.inc(&[]);
+            let msg = match reason.as_deref().filter(|s| !s.is_empty()) {
+                Some(r) => format!("Account suspended: {r}"),
+                None => "Account suspended".to_owned(),
+            };
+            let mut resp = proxy::full(StatusCode::FORBIDDEN, msg);
+            resp.headers_mut().insert("x-selvedge-suspended", HeaderValue::from_static("1"));
+            return resp;
+        }
+        if let Some(limit) = rpm.filter(|&n| n > 0) {
+            let decision = {
+                let mut buckets = shared.buckets.write().expect("poisoned");
+                let now = std::time::Instant::now();
+                buckets
+                    .entry(account_key.to_owned())
+                    .or_insert_with(|| TokenBucket::new(limit, now))
+                    .take(limit, now)
+            };
+            match decision {
+                Ok(remaining) => rate_limit_headers = Some((limit, remaining)),
+                Err(retry_after) => {
+                    crate::metrics::GATEWAY_RATE_LIMITED.inc(&[]);
+                    let mut resp = proxy::full(StatusCode::TOO_MANY_REQUESTS, "Account rate limit exceeded");
+                    let h = resp.headers_mut();
+                    if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+                        h.insert(http::header::RETRY_AFTER, v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
+                        h.insert("x-ratelimit-limit", v);
+                    }
+                    h.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+                    return resp;
+                }
+            }
+        }
+    }
+
     let version = req.version();
     let method = req.method().clone();
     let req_path_and_query =
@@ -603,7 +688,18 @@ async fn route(
     let mut req = req.map(http_body_util::BodyExt::boxed);
     for addr in &ranked {
         match proxy::POOL.request(addr, crate::tls::Role::Runner, req).await {
-            Ok(r) => return r,
+            Ok(mut r) => {
+                if let Some((limit, remaining)) = rate_limit_headers {
+                    let h = r.headers_mut();
+                    if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
+                        h.insert("x-ratelimit-limit", v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str(&remaining.to_string()) {
+                        h.insert("x-ratelimit-remaining", v);
+                    }
+                }
+                return r;
+            }
             Err(proxy::Failed::Sent(e)) => {
                 crate::metrics::GATEWAY_RUNNER_ERRORS.inc(&["failed"]);
                 tracing::warn!(runner = %addr, error = %e, "runner request failed");
@@ -1032,5 +1128,22 @@ mod tests {
         let removed = a[4].clone();
         let fewer: Vec<_> = runners.iter().filter(|r| **r != removed).cloned().collect();
         assert_eq!(rank("acct", &fewer)[..2], a[..2]);
+    }
+
+    #[test]
+    fn token_bucket_burst_refill_and_reconfigure() {
+        let t0 = std::time::Instant::now();
+        let mut bucket = TokenBucket::new(2, t0);
+        // Burst capacity for 2 rpm is 2 tokens.
+        assert_eq!(bucket.take(2, t0), Ok(1));
+        assert_eq!(bucket.take(2, t0), Ok(0));
+        // Next immediate request is rejected with 30s retry-after.
+        assert_eq!(bucket.take(2, t0), Err(30));
+        // After 15s only 0.5 tokens refilled, still rejected with 15s wait.
+        assert_eq!(bucket.take(2, t0 + Duration::from_secs(15)), Err(15));
+        // After 30s total, 1 token refilled and passes.
+        assert_eq!(bucket.take(2, t0 + Duration::from_secs(30)), Ok(0));
+        // Raising the limit resets cleanly with the new capacity.
+        assert_eq!(bucket.take(120, t0 + Duration::from_secs(30)), Ok(59));
     }
 }

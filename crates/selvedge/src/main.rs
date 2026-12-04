@@ -104,7 +104,28 @@ struct ApiArgs {
     #[command(flatten)]
     workers_ingress: WorkersIngressArgs,
     #[command(flatten)]
+    quotas: DefaultQuotaArgs,
+    #[command(flatten)]
     drain: DrainArgs,
+}
+
+/// Platform-wide default per-account quotas (`0` means unlimited, RFC 0006).
+#[derive(Args, Clone)]
+struct DefaultQuotaArgs {
+    #[arg(long, env = "SELVEDGE_DEFAULT_MAX_SCRIPTS", default_value_t = 0)]
+    default_max_scripts: u32,
+    #[arg(long, env = "SELVEDGE_DEFAULT_MAX_KV_NAMESPACES", default_value_t = 0)]
+    default_max_kv_namespaces: u32,
+    #[arg(long, env = "SELVEDGE_DEFAULT_MAX_D1_DATABASES", default_value_t = 0)]
+    default_max_d1_databases: u32,
+    #[arg(long, env = "SELVEDGE_DEFAULT_MAX_R2_BUCKETS", default_value_t = 0)]
+    default_max_r2_buckets: u32,
+    #[arg(long, env = "SELVEDGE_DEFAULT_MAX_QUEUES", default_value_t = 0)]
+    default_max_queues: u32,
+    #[arg(long, env = "SELVEDGE_DEFAULT_MAX_ACCESS_APPS", default_value_t = 0)]
+    default_max_access_apps: u32,
+    #[arg(long, env = "SELVEDGE_DEFAULT_REQUESTS_PER_MINUTE", default_value_t = 0)]
+    default_requests_per_minute: u32,
 }
 
 /// Automatic Kubernetes Ingress and TLS for per-account `workers.dev` wildcard
@@ -665,6 +686,15 @@ async fn api_state(args: &ApiArgs) -> Result<Arc<ApiState>> {
         gateway_url: args.gateway_url.as_ref().map(|u| u.trim_end_matches('/').to_owned()),
         containers: containers_config(&args.registry, &args.internal.internal_token)?,
         workers_ingress,
+        default_quotas: selvedge_store::quotas::DefaultQuotas {
+            max_scripts: args.quotas.default_max_scripts,
+            max_kv_namespaces: args.quotas.default_max_kv_namespaces,
+            max_d1_databases: args.quotas.default_max_d1_databases,
+            max_r2_buckets: args.quotas.default_max_r2_buckets,
+            max_queues: args.quotas.default_max_queues,
+            max_access_apps: args.quotas.default_max_access_apps,
+            requests_per_minute: args.quotas.default_requests_per_minute,
+        },
         dash_url: args.dash.dash_url.as_ref().map(|u| u.trim_end_matches('/').to_owned()),
         http: selvedge_server::tls::reqwest(
             reqwest::Client::builder(),

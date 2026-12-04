@@ -4,7 +4,7 @@ import { Input } from "@cloudflare/kumo/components/input";
 import { Link } from "@cloudflare/kumo/components/link";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
-import { PlusIcon, TrashIcon } from "@phosphor-icons/react";
+import { PauseCircleIcon, PlayCircleIcon, PlusIcon, SlidersHorizontalIcon, TrashIcon } from "@phosphor-icons/react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearch } from "@tanstack/react-router";
 import { useState } from "react";
@@ -12,10 +12,10 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDelete, FormDialog } from "../../components/dialogs";
 import { UrlTabs } from "../../components/TabbedPage";
-import { Async, EmptyState, Mono, Page, Section, Time } from "../../components/ui";
+import { Async, EmptyState, Loading, Mono, Page, Section, Time } from "../../components/ui";
 import { api } from "../../lib/api";
 import { useChange } from "../../lib/hooks";
-import type { Account, User, Zone } from "../../lib/types";
+import type { Account, AccountQuotas, QuotaOverrides, User, Zone } from "../../lib/types";
 
 const accountsQuery = { queryKey: ["admin", "accounts"], queryFn: () => api<Account[]>("/client/v4/accounts") };
 
@@ -43,6 +43,8 @@ function Accounts() {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [removing, setRemoving] = useState<Account>();
+  const [quotaAccount, setQuotaAccount] = useState<Account>();
+  const [suspendAccount, setSuspendAccount] = useState<Account>();
   const refresh = async () => {
     await qc.invalidateQueries({ queryKey: ["admin", "accounts"] });
     await qc.invalidateQueries({ queryKey: ["me"] });
@@ -68,6 +70,7 @@ function Accounts() {
             <Table.Header>
               <Table.Row>
                 <Table.Head>{t("common.name")}</Table.Head>
+                <Table.Head>{t("quotas.status")}</Table.Head>
                 <Table.Head>{t("common.id")}</Table.Head>
                 <Table.Head />
               </Table.Row>
@@ -79,12 +82,30 @@ function Accounts() {
                     <Link href={`/accounts/${a.id}`}>{a.name}</Link>
                   </Table.Cell>
                   <Table.Cell>
+                    <Badge variant={a.suspended ? "error" : "success"} appearance="dot">
+                      {a.suspended ? t("quotas.suspended") : t("quotas.active")}
+                    </Badge>
+                  </Table.Cell>
+                  <Table.Cell>
                     <Mono className="text-kumo-subtle">{a.id}</Mono>
                   </Table.Cell>
                   <Table.Cell className="w-px text-right whitespace-nowrap">
-                    <Button variant="ghost" size="sm" shape="square" aria-label={t("admin.deleteAccount", { name: a.name })} onClick={() => setRemoving(a)}>
-                      <TrashIcon size={16} />
-                    </Button>
+                    <div className="inline-flex items-center gap-1">
+                      <Button variant="ghost" size="sm" icon={SlidersHorizontalIcon} onClick={() => setQuotaAccount(a)}>
+                        {t("quotas.edit")}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={a.suspended ? PlayCircleIcon : PauseCircleIcon}
+                        onClick={() => setSuspendAccount(a)}
+                      >
+                        {a.suspended ? t("quotas.unsuspend") : t("quotas.suspend")}
+                      </Button>
+                      <Button variant="ghost" size="sm" shape="square" aria-label={t("admin.deleteAccount", { name: a.name })} onClick={() => setRemoving(a)}>
+                        <TrashIcon size={16} />
+                      </Button>
+                    </div>
                   </Table.Cell>
                 </Table.Row>
               ))}
@@ -119,7 +140,177 @@ function Accounts() {
           await refresh();
         }}
       />
+      {quotaAccount && (
+        <EditQuotasDialog
+          account={quotaAccount}
+          onClose={() => setQuotaAccount(undefined)}
+          onSaved={async () => {
+            await qc.invalidateQueries({ queryKey: [quotaAccount.id, "quotas"] });
+            await refresh();
+          }}
+        />
+      )}
+      {suspendAccount && (
+        <SuspendAccountDialog
+          account={suspendAccount}
+          onClose={() => setSuspendAccount(undefined)}
+          onSaved={async () => {
+            await qc.invalidateQueries({ queryKey: [suspendAccount.id, "quotas"] });
+            await refresh();
+          }}
+        />
+      )}
     </Section>
+  );
+}
+
+type QuotaKey = keyof QuotaOverrides;
+
+const QUOTA_FIELDS: { key: QuotaKey; labelKey: string }[] = [
+  { key: "max_scripts", labelKey: "quotas.fields.scripts" },
+  { key: "max_kv_namespaces", labelKey: "quotas.fields.kv" },
+  { key: "max_d1_databases", labelKey: "quotas.fields.d1" },
+  { key: "max_r2_buckets", labelKey: "quotas.fields.r2" },
+  { key: "max_queues", labelKey: "quotas.fields.queues" },
+  { key: "max_access_apps", labelKey: "quotas.fields.access" },
+  { key: "requests_per_minute", labelKey: "quotas.fields.rpm" },
+];
+
+function EditQuotasDialog({
+  account,
+  onClose,
+  onSaved,
+}: {
+  account: Account;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const quotas = useQuery({
+    queryKey: ["admin", "account-quotas", account.id],
+    queryFn: () => api<AccountQuotas>(`/client/v4/accounts/${account.id}/selvedge/quotas`),
+  });
+  const [draft, setDraft] = useState<Partial<Record<QuotaKey, string>>>({});
+  const save = useChange(
+    (payload: QuotaOverrides) =>
+      api<AccountQuotas>(`/client/v4/accounts/${account.id}/selvedge/quotas`, { method: "PUT", json: payload }),
+    { done: t("quotas.saved"), silentError: true },
+  );
+
+  const valueFor = (k: QuotaKey): string => {
+    if (draft[k] !== undefined) return draft[k]!;
+    const v = quotas.data?.overrides[k];
+    return v === null || v === undefined ? "" : String(v);
+  };
+
+  const invalid = QUOTA_FIELDS.some(({ key }) => {
+    const raw = valueFor(key).trim();
+    if (raw === "") return false;
+    return !/^\d+$/.test(raw);
+  });
+
+  const buildPayload = (): QuotaOverrides => {
+    const parse = (k: QuotaKey): number | null => {
+      const raw = valueFor(k).trim();
+      return raw === "" ? null : Number.parseInt(raw, 10);
+    };
+    return {
+      max_scripts: parse("max_scripts"),
+      max_kv_namespaces: parse("max_kv_namespaces"),
+      max_d1_databases: parse("max_d1_databases"),
+      max_r2_buckets: parse("max_r2_buckets"),
+      max_queues: parse("max_queues"),
+      max_access_apps: parse("max_access_apps"),
+      requests_per_minute: parse("requests_per_minute"),
+    };
+  };
+
+  return (
+    <FormDialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={t("quotas.editTitle", { name: account.name })}
+      description={t("quotas.editHelp")}
+      submitLabel={t("common.save")}
+      disabled={quotas.isPending || invalid}
+      onSubmit={async () => {
+        await save.mutateAsync(buildPayload());
+        await onSaved();
+      }}
+    >
+      {quotas.isPending ? (
+        <Loading />
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {QUOTA_FIELDS.map(({ key, labelKey }) => {
+            const def = quotas.data?.defaults[key] ?? 0;
+            const hint = t("quotas.defaultHint", { value: def === 0 ? t("quotas.unlimited") : String(def) });
+            return (
+              <Input
+                key={key}
+                label={t(labelKey)}
+                description={hint}
+                placeholder={def === 0 ? t("quotas.unlimited") : String(def)}
+                inputMode="numeric"
+                value={valueFor(key)}
+                onChange={(e) => setDraft((prev) => ({ ...prev, [key]: e.target.value }))}
+                autoComplete="off"
+              />
+            );
+          })}
+        </div>
+      )}
+    </FormDialog>
+  );
+}
+
+function SuspendAccountDialog({
+  account,
+  onClose,
+  onSaved,
+}: {
+  account: Account;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const nextSuspended = !account.suspended;
+  const [reason, setReason] = useState(account.suspended_reason ?? "");
+  const submit = useChange(
+    () =>
+      api(`/client/v4/accounts/${account.id}/selvedge/suspend`, {
+        method: "PUT",
+        json: { suspended: nextSuspended, reason: nextSuspended ? reason.trim() || null : null },
+      }),
+    {
+      done: nextSuspended
+        ? t("quotas.suspendedDone", { name: account.name })
+        : t("quotas.unsuspendedDone", { name: account.name }),
+      silentError: true,
+    },
+  );
+  return (
+    <FormDialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={nextSuspended ? t("quotas.suspendTitle", { name: account.name }) : t("quotas.unsuspendTitle", { name: account.name })}
+      description={nextSuspended ? t("quotas.suspendHelp") : t("quotas.unsuspendHelp")}
+      submitLabel={nextSuspended ? t("quotas.suspend") : t("quotas.unsuspend")}
+      onSubmit={async () => {
+        await submit.mutateAsync();
+        await onSaved();
+      }}
+    >
+      {nextSuspended && (
+        <Input
+          label={t("quotas.reasonLabel")}
+          placeholder={t("quotas.reasonPlaceholder")}
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          autoComplete="off"
+        />
+      )}
+    </FormDialog>
   );
 }
 

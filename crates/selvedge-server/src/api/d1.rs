@@ -88,6 +88,7 @@ async fn create(
     if !valid_name(&body.name) {
         return Err(ApiError::bad_request("database names are 1-64 lowercase letters, digits, '-' and '_'"));
     }
+    super::enforce_quota(&state, &id, super::QuotaResource::D1Databases).await?;
     let d = state.db.create_d1(&id, &body.name).await?.ok_or_else(|| {
         ApiError::new(http::StatusCode::CONFLICT, 7502, "A database with that name already exists")
     })?;

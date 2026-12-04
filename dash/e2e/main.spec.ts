@@ -236,3 +236,94 @@ test("Access protects a Worker path at the gateway with Service Tokens", async (
   await apiCall(`/accounts/${env.account}/access/apps/${app.id}`, { method: "DELETE", token: env.token });
   await apiCall(`/accounts/${env.account}/access/service_tokens/${tok.id}`, { method: "DELETE", token: env.token });
 });
+
+test("quotas, gateway rate limits and account suspension are enforced", async ({ page }, info) => {
+  const emptyOverrides = {
+    max_scripts: null,
+    max_kv_namespaces: null,
+    max_d1_databases: null,
+    max_r2_buckets: null,
+    max_queues: null,
+    max_access_apps: null,
+    requests_per_minute: null,
+  };
+  try {
+    // Overview displays the Quotas & usage section.
+    await expect(page.getByText(tr(info, "quotas.title"))).toBeVisible();
+
+    // Non-admin tokens cannot mutate quotas.
+    const forbidQuota = await apiCall(`/accounts/${env.account}/selvedge/quotas`, {
+      method: "PUT",
+      token: env.token,
+      body: { ...emptyOverrides, max_kv_namespaces: 1 },
+    });
+    expect(forbidQuota.status).toBe(403);
+
+    // 1. Control-plane quota enforcement (429 when KV cap is reached).
+    const qRes = await apiCall(`/accounts/${env.account}/selvedge/quotas`, { token: env.token });
+    expect(qRes.status).toBe(200);
+    const kvUsed = ((await qRes.json()).result as { usage: { kv_namespaces: number } }).usage.kv_namespaces;
+    const setCap = await apiCall(`/accounts/${env.account}/selvedge/quotas`, {
+      method: "PUT",
+      token: env.adminToken,
+      body: { ...emptyOverrides, max_kv_namespaces: Math.max(1, kvUsed) },
+    });
+    expect(setCap.status).toBe(200);
+    const overKv = await apiCall(`/accounts/${env.account}/storage/kv/namespaces`, {
+      method: "POST",
+      token: env.token,
+      body: { title: `over-quota-${suffix(info.project.name)}` },
+    });
+    expect(overKv.status).toBe(429);
+
+    // 2. Gateway token-bucket rate limit (429 after burst of 2 req/min).
+    const setRpm = await apiCall(`/accounts/${env.account}/selvedge/quotas`, {
+      method: "PUT",
+      token: env.adminToken,
+      body: { ...emptyOverrides, requests_per_minute: 2 },
+    });
+    expect(setRpm.status).toBe(200);
+    await expect(async () => {
+      const statuses = [await workerGet("/rl-1"), await workerGet("/rl-2"), await workerGet("/rl-3")];
+      expect(statuses).toContain(429);
+    }).toPass({ timeout: 15_000 });
+
+    // 3. Account suspension: blocks non-admin writes (403), blocks gateway (403), shows banner.
+    const susp = await apiCall(`/accounts/${env.account}/selvedge/suspend`, {
+      method: "PUT",
+      token: env.adminToken,
+      body: { suspended: true, reason: "E2E audit hold" },
+    });
+    expect(susp.status).toBe(200);
+
+    const blockedWrite = await apiCall(`/accounts/${env.account}/storage/kv/namespaces`, {
+      method: "POST",
+      token: env.token,
+      body: { title: `suspended-write-${suffix(info.project.name)}` },
+    });
+    expect(blockedWrite.status).toBe(403);
+    expect((await apiCall(`/accounts/${env.account}/selvedge/quotas`, { token: env.token })).status).toBe(200);
+
+    await expect(async () => {
+      expect(await workerGet("/")).toBe(403);
+    }).toPass({ timeout: 15_000 });
+
+    await page.goto(base());
+    await expect(page.getByText(tr(info, "quotas.suspendedTitle"))).toBeVisible();
+    await expect(page.getByText("E2E audit hold")).toBeVisible();
+  } finally {
+    await apiCall(`/accounts/${env.account}/selvedge/quotas`, {
+      method: "PUT",
+      token: env.adminToken,
+      body: emptyOverrides,
+    });
+    await apiCall(`/accounts/${env.account}/selvedge/suspend`, {
+      method: "PUT",
+      token: env.adminToken,
+      body: { suspended: false },
+    });
+    await expect(async () => {
+      expect(await workerGet("/")).toBe(200);
+    }).toPass({ timeout: 15_000 });
+  }
+});

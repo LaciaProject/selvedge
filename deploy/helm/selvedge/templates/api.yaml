@@ -80,6 +80,22 @@ spec:
             {{- include "selvedge.tlsEnv" . | nindent 12 }}
             - name: SELVEDGE_WORKERS_DEV_ZONE
               value: {{ .Values.workersDevZone | quote }}
+            {{- with .Values.quotas }}
+            - name: SELVEDGE_DEFAULT_MAX_SCRIPTS
+              value: {{ .maxScripts | default 0 | quote }}
+            - name: SELVEDGE_DEFAULT_MAX_KV_NAMESPACES
+              value: {{ .maxKvNamespaces | default 0 | quote }}
+            - name: SELVEDGE_DEFAULT_MAX_D1_DATABASES
+              value: {{ .maxD1Databases | default 0 | quote }}
+            - name: SELVEDGE_DEFAULT_MAX_R2_BUCKETS
+              value: {{ .maxR2Buckets | default 0 | quote }}
+            - name: SELVEDGE_DEFAULT_MAX_QUEUES
+              value: {{ .maxQueues | default 0 | quote }}
+            - name: SELVEDGE_DEFAULT_MAX_ACCESS_APPS
+              value: {{ .maxAccessApps | default 0 | quote }}
+            - name: SELVEDGE_DEFAULT_REQUESTS_PER_MINUTE
+              value: {{ .requestsPerMinute | default 0 | quote }}
+            {{- end }}
             {{- if .Values.workersIngress.enabled }}
             {{- $wi := .Values.workersIngress }}
             - name: SELVEDGE_WORKERS_INGRESS_ENABLED

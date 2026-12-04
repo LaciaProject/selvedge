@@ -177,6 +177,16 @@ pub static GATEWAY_RUNNER_ERRORS: Family = Family::counter(
 );
 pub static GATEWAY_HEALTHY_RUNNERS: Family =
     Family::gauge("selvedge_gateway_healthy_runners", "Runners passing the gateway's health checks.", &[]);
+pub static GATEWAY_RATE_LIMITED: Family = Family::counter(
+    "selvedge_gateway_rate_limited_total",
+    "Requests rejected by per-account gateway rate limits (429).",
+    &[],
+);
+pub static GATEWAY_SUSPENDED_BLOCKED: Family = Family::counter(
+    "selvedge_gateway_suspended_blocked_total",
+    "Requests rejected because the target account is suspended (403).",
+    &[],
+);
 pub static CONNECTIONS_OPENED: Family = Family::counter(
     "selvedge_connections_opened_total",
     "Connections opened to other components, by the server's role. Kept connections are reused.",
@@ -249,6 +259,8 @@ static ALL: &[&Family] = &[
     &HTTP_DURATION,
     &GATEWAY_RUNNER_ERRORS,
     &GATEWAY_HEALTHY_RUNNERS,
+    &GATEWAY_RATE_LIMITED,
+    &GATEWAY_SUSPENDED_BLOCKED,
     &CONNECTIONS_OPENED,
     &AGENT_PROCESSES,
     &AGENT_PROCESS_STARTS,

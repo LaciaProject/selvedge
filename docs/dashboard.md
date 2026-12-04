@@ -132,6 +132,8 @@ can call them too.
 | `GET/PUT /accounts/{id}/selvedge/oidc-group` | The account's provider group (`PUT`: admins) |
 | `GET /accounts/{id}/selvedge/tokens`, `DELETE …/tokens/{token}` | List and revoke account tokens (not with an account token) |
 | `GET /accounts/{id}/selvedge/workers-tls` | Per-account automatic `workers.dev` wildcard TLS status (`disabled`, `idle`, `pending`, `ready`, `failed`) |
+| `GET/PUT /accounts/{id}/selvedge/quotas` | Account resource usage, effective quotas and per-account overrides (`PUT`: admins, RFC 0006) |
+| `PUT /accounts/{id}/selvedge/suspend` | Suspend or restore an account (`{"suspended": true, "reason": "..."}`, admins, RFC 0006) |
 | `GET/POST /accounts/{id}/access/apps`, `GET/PUT/DELETE …/apps/{app}` | Manage Selvedge Access protected applications (RFC 0005) |
 | `GET/POST /accounts/{id}/access/apps/{app}/policies`, `PUT/DELETE …/policies/{policy}`, `POST …/test` | Manage ordered Access policies and run the live policy simulator |
 | `GET/POST /accounts/{id}/access/service_tokens`, `DELETE …/{token}` | Manage Access Service Tokens (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) |
@@ -163,6 +165,10 @@ workersIngress:
 ## Application Access Control (Selvedge Access)
 
 Under **Manage Account → Access**, accounts can protect any Worker (`workers.dev` or custom domain, with optional path prefix) at the gateway without modifying Worker code. Policies support `Allow`, `Deny`, `Bypass` and `Service Auth` (`non_identity`) decisions across OIDC emails, email domains, OIDC groups, IP/CIDR ranges, country codes and Service Tokens, and inject standard `Cf-Access-Jwt-Assertion` (EdDSA) and `Cf-Access-Authenticated-User-Email` headers. Public keys are served at `/cdn-cgi/access/certs` on protected domains. See [RFC 0005](rfcs/0005-access.md).
+
+## Tenant Quotas, Gateway Rate Limiting and Suspension
+
+Platform operators can configure cluster-wide default quotas under Helm `quotas.*` (`SELVEDGE_DEFAULT_MAX_*` and `SELVEDGE_DEFAULT_REQUESTS_PER_MINUTE`; `0` means unlimited), and platform admins can override quotas or suspend/restore individual accounts in **Admin → Accounts** or via `/selvedge/quotas` and `/selvedge/suspend`. Exceeding a resource cap returns HTTP `429`; suspended accounts return `403` at the gateway and reject non-admin mutating API calls while keeping data intact and read-only visibility in the dashboard. See [RFC 0006](rfcs/0006-quotas-ratelimit.md).
 
 ## Grafana
 

@@ -1,3 +1,5 @@
+import { Badge } from "@cloudflare/kumo/components/badge";
+import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { ClipboardText } from "@cloudflare/kumo/components/clipboard-text";
 import { Code } from "@cloudflare/kumo/components/code";
@@ -21,6 +23,7 @@ import {
   PlusIcon,
   QueueIcon,
   ShapesIcon,
+  WarningCircleIcon,
 } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -36,6 +39,7 @@ import { authConfigQuery, queryClient } from "../lib/session";
 import { notifyDone } from "../lib/toast";
 import type {
   Account,
+  AccountQuotas,
   Bucket,
   ContainerApp,
   D1Database,
@@ -103,6 +107,7 @@ export function Overview() {
     retry: false,
   });
   const subdomain = useAccountQuery<{ subdomain: string }>(["subdomain"], "/workers/subdomain");
+  const quotas = useAccountQuery<AccountQuotas>(["quotas"], "/selvedge/quotas");
   const [editingSubdomain, setEditingSubdomain] = useState(false);
 
   const recent = [...(scripts.data ?? [])].sort((a, b) => b.modified_on.localeCompare(a.modified_on)).slice(0, 5);
@@ -138,6 +143,19 @@ export function Overview() {
         </>
       }
     >
+      {quotas.data?.suspended && (
+        <Banner
+          variant="error"
+          icon={<WarningCircleIcon weight="fill" />}
+          title={t("quotas.suspendedTitle")}
+          description={
+            quotas.data.suspended_reason
+              ? `${t("quotas.suspendedBanner")} ${t("quotas.suspendedReason", { reason: quotas.data.suspended_reason })}`
+              : t("quotas.suspendedBanner")
+          }
+        />
+      )}
+
       <Grid variant="1-2-4up" gap="base">
         <Count label={t("nav.workers")} href={`${base}/workers`} count={scripts.data?.length} icon={CodeIcon} />
         <Count label={t("nav.durableObjects")} href={`${base}/durable-objects`} count={dos.data?.length} icon={ShapesIcon} />
@@ -209,6 +227,8 @@ export function Overview() {
         </Section>
       </Grid>
 
+      {quotas.data && <QuotasSummary data={quotas.data} />}
+
       <Section title={t("overview.recentDeployments")} flush>
         {scripts.isPending ? (
           <Loading />
@@ -251,6 +271,56 @@ export function Overview() {
         <EditSubdomainDialog current={subdomain.data.subdomain} onClose={() => setEditingSubdomain(false)} />
       )}
     </Page>
+  );
+}
+
+function QuotasSummary({ data }: { data: AccountQuotas }) {
+  const { t } = useTranslation();
+  const rows: { key: string; label: string; used: number; limit: number | null }[] = [
+    { key: "scripts", label: t("quotas.fields.scripts"), used: data.usage.scripts, limit: data.effective.max_scripts },
+    { key: "kv", label: t("quotas.fields.kv"), used: data.usage.kv_namespaces, limit: data.effective.max_kv_namespaces },
+    { key: "d1", label: t("quotas.fields.d1"), used: data.usage.d1_databases, limit: data.effective.max_d1_databases },
+    { key: "r2", label: t("quotas.fields.r2"), used: data.usage.r2_buckets, limit: data.effective.max_r2_buckets },
+    { key: "queues", label: t("quotas.fields.queues"), used: data.usage.queues, limit: data.effective.max_queues },
+    { key: "access", label: t("quotas.fields.access"), used: data.usage.access_apps, limit: data.effective.max_access_apps },
+  ];
+  return (
+    <Section
+      title={t("quotas.title")}
+      description={t("quotas.description")}
+      actions={
+        <Badge variant={data.effective.requests_per_minute ? "info" : "neutral"}>
+          {data.effective.requests_per_minute
+            ? `${t("quotas.gatewayRateLimit")}: ${t("quotas.rpm", { count: data.effective.requests_per_minute })}`
+            : `${t("quotas.gatewayRateLimit")}: ${t("quotas.unlimited")}`}
+        </Badge>
+      }
+    >
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {rows.map((r) => {
+          const ratio = r.limit ? Math.min(100, Math.round((r.used / r.limit) * 100)) : 0;
+          const barClass =
+            r.limit && r.used >= r.limit
+              ? "bg-kumo-danger"
+              : r.limit && ratio >= 80
+                ? "bg-kumo-warning"
+                : "bg-kumo-brand";
+          return (
+            <div key={r.key} className="flex flex-col gap-1.5 rounded-lg border border-kumo-hairline bg-kumo-elevated p-3">
+              <div className="flex items-center justify-between gap-2 text-sm">
+                <span className="font-medium text-kumo-default">{r.label}</span>
+                <span className="tabular-nums text-kumo-subtle">
+                  {r.limit ? t("quotas.usedOf", { used: r.used, limit: r.limit }) : t("quotas.usedOf", { used: r.used, limit: t("quotas.unlimited") })}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-kumo-tint">
+                <div className={`h-full rounded-full transition-all ${barClass}`} style={{ width: `${r.limit ? ratio : 0}%` }} />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </Section>
   );
 }
 

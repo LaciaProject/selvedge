@@ -777,5 +777,43 @@
     "zoneCreated": "已分配 zone {{name}}。",
     "removeZone": "移除 {{name}}",
     "removeZoneConsequence": "其中的路由和自定义域名会失效。"
+  },
+  "quotas": {
+    "title": "配额与用量",
+    "description": "当前账号生效的资源上限与网关请求速率限制。",
+    "unlimited": "无限制",
+    "rpm": "{{count}} 次/分钟",
+    "gatewayRateLimit": "网关请求限流",
+    "usedOf": "{{used}} / {{limit}}",
+    "status": "状态",
+    "active": "正常",
+    "suspended": "已冻结",
+    "suspendedTitle": "该账号已被冻结",
+    "suspendedBanner": "该账号的 Worker 流量已在网关拦截，且非管理员写操作已禁用，需等待平台管理员恢复。",
+    "suspendedReason": "原因：{{reason}}",
+    "edit": "配额",
+    "editTitle": "设置 {{name}} 的配额",
+    "editHelp": "留空表示继承平台默认值，填 0 表示无限制，填正整数表示显式上限。",
+    "defaultHint": "平台默认：{{value}}",
+    "saved": "配额已更新。",
+    "suspend": "冻结",
+    "unsuspend": "恢复",
+    "suspendTitle": "冻结 {{name}}",
+    "suspendHelp": "冻结后网关会立即拦截该账号的 Worker 流量（返回 403），并阻止非管理员写入，账号数据将保留。",
+    "unsuspendTitle": "恢复 {{name}}",
+    "unsuspendHelp": "恢复后数秒内该账号的 Worker 流量与写权限将重新生效。",
+    "reasonLabel": "原因（可选）",
+    "reasonPlaceholder": "例如：异常流量排查或资源超限",
+    "suspendedDone": "已冻结账号 {{name}}。",
+    "unsuspendedDone": "已恢复账号 {{name}}。",
+    "fields": {
+      "scripts": "Worker 数量",
+      "kv": "KV 命名空间",
+      "d1": "D1 数据库",
+      "r2": "R2 存储桶",
+      "queues": "消息队列",
+      "access": "Access 应用",
+      "rpm": "网关速率限制（次/分钟）"
+    }
   }
 }

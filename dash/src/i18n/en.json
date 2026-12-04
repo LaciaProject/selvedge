@@ -777,5 +777,43 @@
     "zoneCreated": "Zone {{name}} assigned.",
     "removeZone": "Remove {{name}}",
     "removeZoneConsequence": "Routes and custom domains in it stop working."
+  },
+  "quotas": {
+    "title": "Quotas and usage",
+    "description": "Resource limits and gateway traffic cap applied to this account.",
+    "unlimited": "Unlimited",
+    "rpm": "{{count}} req/min",
+    "gatewayRateLimit": "Gateway rate limit",
+    "usedOf": "{{used}} / {{limit}}",
+    "status": "Status",
+    "active": "Active",
+    "suspended": "Suspended",
+    "suspendedTitle": "This account is suspended",
+    "suspendedBanner": "Worker traffic is blocked at the gateway and write operations are disabled until a platform administrator restores the account.",
+    "suspendedReason": "Reason: {{reason}}",
+    "edit": "Quotas",
+    "editTitle": "Quotas for {{name}}",
+    "editHelp": "Leave a field blank to inherit the platform default, enter 0 for unlimited, or set a positive cap.",
+    "defaultHint": "Default: {{value}}",
+    "saved": "Quotas updated.",
+    "suspend": "Suspend",
+    "unsuspend": "Restore",
+    "suspendTitle": "Suspend {{name}}",
+    "suspendHelp": "Suspending blocks Worker traffic at the gateway (403) and prevents non-admin write operations while keeping data intact.",
+    "unsuspendTitle": "Restore {{name}}",
+    "unsuspendHelp": "Traffic and write access for this account will resume within a few seconds.",
+    "reasonLabel": "Reason (optional)",
+    "reasonPlaceholder": "e.g. Abuse investigation or quota hold",
+    "suspendedDone": "Account {{name}} suspended.",
+    "unsuspendedDone": "Account {{name}} restored.",
+    "fields": {
+      "scripts": "Workers",
+      "kv": "KV namespaces",
+      "d1": "D1 databases",
+      "r2": "R2 buckets",
+      "queues": "Queues",
+      "access": "Access apps",
+      "rpm": "Gateway rate limit (req/min)"
+    }
   }
 }

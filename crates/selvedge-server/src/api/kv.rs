@@ -85,6 +85,7 @@ async fn create_namespace(
     if body.title.is_empty() || body.title.len() > 512 {
         return Err(ApiError::bad_request("title must be 1-512 characters"));
     }
+    super::enforce_quota(&state, &id, super::QuotaResource::KvNamespaces).await?;
     let ns = state.db.create_kv_namespace(&id, &body.title).await?.ok_or_else(|| {
         ApiError::new(
             http::StatusCode::BAD_REQUEST,

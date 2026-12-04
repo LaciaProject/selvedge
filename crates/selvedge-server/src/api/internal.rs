@@ -49,8 +49,14 @@ async fn routes_table(
         apps: access_apps,
         service_tokens: access_tokens,
     };
-    let body = serde_json::to_vec(&json!({ "routes": routes, "patterns": patterns, "access": access }))
-        .map_err(anyhow::Error::from)?;
+    let governance = state.db.gateway_governance(&state.default_quotas).await?;
+    let body = serde_json::to_vec(&json!({
+        "routes": routes,
+        "patterns": patterns,
+        "access": access,
+        "governance": governance,
+    }))
+    .map_err(anyhow::Error::from)?;
     let etag = format!("\"{}\"", &selvedge_core::sha256_hex(&body)[..32]);
     if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
         return Ok((StatusCode::NOT_MODIFIED, [("etag", etag)]).into_response());

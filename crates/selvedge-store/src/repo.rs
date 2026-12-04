@@ -32,6 +32,11 @@ pub struct Account {
     pub id: AccountId,
     pub name: String,
     pub subdomain: Option<String>,
+    pub suspended: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspended_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspended_at: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -169,16 +174,33 @@ impl Db {
                 &[&id.as_str(), &name, &subdomain],
             )
             .await?;
-        Ok(Account { id, name: name.to_owned(), subdomain: Some(subdomain) })
+        Ok(Account {
+            id,
+            name: name.to_owned(),
+            subdomain: Some(subdomain),
+            suspended: false,
+            suspended_reason: None,
+            suspended_at: None,
+        })
     }
 
     pub async fn account(&self, id: &AccountId) -> Result<Option<Account>> {
         let row = self
             .client()
             .await?
-            .query_opt("SELECT name, subdomain FROM accounts WHERE id = $1", &[&id.as_str()])
+            .query_opt(
+                "SELECT name, subdomain, suspended, suspended_reason, suspended_at FROM accounts WHERE id = $1",
+                &[&id.as_str()],
+            )
             .await?;
-        Ok(row.map(|r| Account { id: id.clone(), name: r.get(0), subdomain: r.get(1) }))
+        Ok(row.map(|r| Account {
+            id: id.clone(),
+            name: r.get(0),
+            subdomain: r.get(1),
+            suspended: r.get(2),
+            suspended_reason: r.get(3),
+            suspended_at: r.get::<_, Option<std::time::SystemTime>>(4).map(rfc3339),
+        }))
     }
 
     pub async fn rename_account(&self, id: &AccountId, name: &str) -> Result<Option<Account>> {
@@ -186,34 +208,64 @@ impl Db {
             .client()
             .await?
             .query_opt(
-                "UPDATE accounts SET name = $2 WHERE id = $1 RETURNING name, subdomain",
+                "UPDATE accounts SET name = $2 WHERE id = $1
+                 RETURNING name, subdomain, suspended, suspended_reason, suspended_at",
                 &[&id.as_str(), &name],
             )
             .await?;
-        Ok(row.map(|r| Account { id: id.clone(), name: r.get(0), subdomain: r.get(1) }))
+        Ok(row.map(|r| Account {
+            id: id.clone(),
+            name: r.get(0),
+            subdomain: r.get(1),
+            suspended: r.get(2),
+            suspended_reason: r.get(3),
+            suspended_at: r.get::<_, Option<std::time::SystemTime>>(4).map(rfc3339),
+        }))
     }
 
     pub async fn accounts(&self, principal: &Principal) -> Result<Vec<Account>> {
         let client = self.client().await?;
         let rows = match principal {
             Principal::Admin => {
-                client.query("SELECT id, name, subdomain FROM accounts ORDER BY created_at", &[]).await?
+                client
+                    .query(
+                        "SELECT id, name, subdomain, suspended, suspended_reason, suspended_at
+                         FROM accounts ORDER BY created_at",
+                        &[],
+                    )
+                    .await?
             }
             Principal::Account(a) => {
-                client.query("SELECT id, name, subdomain FROM accounts WHERE id = $1", &[&a.as_str()]).await?
+                client
+                    .query(
+                        "SELECT id, name, subdomain, suspended, suspended_reason, suspended_at
+                         FROM accounts WHERE id = $1",
+                        &[&a.as_str()],
+                    )
+                    .await?
             }
             Principal::User { accounts, .. } => {
                 let ids: Vec<&str> = accounts.iter().map(HexId::as_str).collect();
                 client
                     .query(
-                        "SELECT id, name, subdomain FROM accounts WHERE id = ANY($1) ORDER BY created_at",
+                        "SELECT id, name, subdomain, suspended, suspended_reason, suspended_at
+                         FROM accounts WHERE id = ANY($1) ORDER BY created_at",
                         &[&ids],
                     )
                     .await?
             }
         };
         rows.iter()
-            .map(|r| Ok(Account { id: r.get::<_, String>(0).parse()?, name: r.get(1), subdomain: r.get(2) }))
+            .map(|r| {
+                Ok(Account {
+                    id: r.get::<_, String>(0).parse()?,
+                    name: r.get(1),
+                    subdomain: r.get(2),
+                    suspended: r.get(3),
+                    suspended_reason: r.get(4),
+                    suspended_at: r.get::<_, Option<std::time::SystemTime>>(5).map(rfc3339),
+                })
+            })
             .collect()
     }
 

@@ -230,6 +230,9 @@ pub(super) async fn create_version(
     form: Multipart,
     make_current: bool,
 ) -> ApiResult<(selvedge_core::VersionId, ScriptInfo, ScriptMetadata)> {
+    if !state.db.script_exists(id, script).await? {
+        super::enforce_quota(state, id, super::QuotaResource::Scripts).await?;
+    }
     let id = id.clone();
     let (mut meta, parts) = read_upload(form).await?;
     if meta.body_part.is_some() && meta.main_module.is_none() {

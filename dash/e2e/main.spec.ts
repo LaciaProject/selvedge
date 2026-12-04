@@ -14,7 +14,7 @@ const suffix = (name: string) => name.replace(/[^a-z]/gi, "").toLowerCase();
 
 test("the overview counts what the account has", async ({ page }, info) => {
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("dash");
-  await expect(page.getByRole("link", { name: "dash-app" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "dash-app" }).first()).toBeVisible();
   await expect(page.getByText(tr(info, "overview.recentDeployments"))).toBeVisible();
 });
 

@@ -30,6 +30,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { type ComponentType, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { AnalyticsSection } from "../components/AnalyticsSection";
 import { FormDialog } from "../components/dialogs";
 import { WorkersTlsBadge } from "../components/TlsStatus";
 import { EmptyState, Loading, Page, Section, Time } from "../components/ui";
@@ -226,6 +227,8 @@ export function Overview() {
           <Code lang="bash" code={quickStartCode} />
         </Section>
       </Grid>
+
+      <AnalyticsSection />
 
       {quotas.data && <QuotasSummary data={quotas.data} />}
 

@@ -14,7 +14,7 @@ const suffix = (name: string) => name.replace(/[^a-z]/gi, "").toLowerCase();
 
 test("the overview counts what the account has", async ({ page }, info) => {
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("dash");
-  await expect(page.getByRole("link", { name: "dash-app" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "dash-app" }).first()).toBeVisible();
   await expect(page.getByText(tr(info, "overview.recentDeployments"))).toBeVisible();
 });
 
@@ -391,4 +391,21 @@ test("scoped tokens and audit logs are enforced and visible", async ({ page }, i
       await apiCall(`/accounts/${env.account}/selvedge/tokens/${id}`, { method: "DELETE", token: env.adminToken });
     }
   }
+});
+
+test("gateway traffic analytics are collected and shown on Worker detail", async ({ page }, info) => {
+  expect(await workerGet(`/analytics-${suffix(info.project.name)}`)).toBe(200);
+  // Gateway flushes in-memory hourly rollups every 5 seconds.
+  await expect(async () => {
+    const res = await apiCall(`/accounts/${env.account}/selvedge/analytics?hours=6&script=dash-app`, {
+      token: env.token,
+    });
+    expect(res.status).toBe(200);
+    const data = (await res.json()).result as { totals: { requests: number; status_2xx: number } };
+    expect(data.totals.requests).toBeGreaterThanOrEqual(1);
+    expect(data.totals.status_2xx).toBeGreaterThanOrEqual(1);
+  }).toPass({ timeout: 20_000 });
+
+  await page.goto(`${base()}/workers/dash-app?tab=analytics`);
+  await expect(page.getByText(tr(info, "analytics.requestsPerHour"))).toBeVisible();
 });

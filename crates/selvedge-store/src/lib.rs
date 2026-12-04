@@ -4,6 +4,7 @@
 //! blobs in an S3-compatible bucket. Migrations are append-only.
 
 pub mod access;
+pub mod analytics;
 pub mod assets;
 pub mod blobs;
 pub mod containers;

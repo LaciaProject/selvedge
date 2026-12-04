@@ -1,7 +1,7 @@
 //! Accounts, tokens and the user endpoints clients call on login.
 
 use axum::Router;
-use axum::extract::{Path, State as AxState};
+use axum::extract::{Path, Query, State as AxState};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use selvedge_store::Principal;
@@ -23,6 +23,7 @@ pub fn routes() -> Router<State> {
         .route("/client/v4/accounts/{account}/selvedge/workers-tls", get(workers_tls))
         .route("/client/v4/accounts/{account}/selvedge/quotas", get(get_quotas).put(put_quotas))
         .route("/client/v4/accounts/{account}/selvedge/suspend", put(put_suspend))
+        .route("/client/v4/accounts/{account}/selvedge/analytics", get(get_analytics))
 }
 
 async fn user(caller: Caller, ext: axum::http::Extensions) -> Response {
@@ -336,4 +337,24 @@ async fn put_suspend(
         "account suspension updated"
     );
     Ok(ok(json!(res)))
+}
+
+#[derive(Deserialize)]
+struct AnalyticsQuery {
+    hours: Option<u32>,
+    script: Option<String>,
+}
+
+async fn get_analytics(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+    Query(q): Query<AnalyticsQuery>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let report = state
+        .db
+        .account_analytics(&id, q.script.as_deref().filter(|s| !s.is_empty()), q.hours.unwrap_or(24))
+        .await?;
+    Ok(ok(json!(report)))
 }

@@ -1162,6 +1162,11 @@ async fn purge_expired(db: Db) {
             Ok(n) => tracing::debug!(n, "purged old audit logs"),
             Err(e) => tracing::warn!(error = %e, "purging old audit logs failed"),
         }
+        match db.purge_old_analytics(30).await {
+            Ok(0) => {}
+            Ok(n) => tracing::debug!(n, "purged old analytics buckets"),
+            Err(e) => tracing::warn!(error = %e, "purging old analytics buckets failed"),
+        }
     }
 }
 

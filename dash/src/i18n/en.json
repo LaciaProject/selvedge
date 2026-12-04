@@ -367,6 +367,7 @@
       "code": "Code",
       "settings": "Settings",
       "triggers": "Triggers",
+      "analytics": "Analytics",
       "logs": "Logs"
     },
     "currentDeployment": "Current deployment",
@@ -879,5 +880,31 @@
       "users": "Users",
       "platform": "Platform"
     }
+  },
+  "analytics": {
+    "title": "Traffic and latency",
+    "description": "Hourly gateway request volume, error rates and latency across this account's Workers.",
+    "workerDescription": "Hourly gateway request volume, error rates and latency for this Worker.",
+    "range": "Time range",
+    "ranges": {
+      "6": "Last 6 hours",
+      "24": "Last 24 hours",
+      "168": "Last 7 days"
+    },
+    "requests": "Requests",
+    "successRate": "Success rate",
+    "errors": "Errors (4xx / 5xx)",
+    "errorSplit": "4xx: {{c4}} · 5xx: {{c5}}",
+    "avgLatency": "Avg latency",
+    "maxLatency": "Peak {{count}} ms",
+    "ms": "{{count}} ms",
+    "rateLimited": "Rate limited: {{count}}",
+    "accessDenied": "Access blocked: {{count}}",
+    "requestsPerHour": "Requests per hour",
+    "legendOk": "2xx / 3xx",
+    "legend4xx": "4xx",
+    "legend5xx": "5xx",
+    "empty": "No traffic yet",
+    "emptyHelp": "Requests served through the gateway appear here within a few seconds."
   }
 }

@@ -132,6 +132,7 @@ can call them too.
 | `GET/PUT /accounts/{id}/selvedge/oidc-group` | The account's provider group (`PUT`: admins) |
 | `GET/POST /accounts/{id}/selvedge/tokens`, `DELETE …/tokens/{token}` | List, create (with `scope`: `full`/`deploy`/`read` and optional `expires_in_days`) and revoke account tokens |
 | `GET /accounts/{id}/selvedge/audit-logs`, `GET /selvedge/audit-logs` | Persisted control-plane audit logs for an account or the whole platform (admins, RFC 0007) |
+| `GET /accounts/{id}/selvedge/analytics` | Per-account and per-Worker hourly request volume, status breakdown and latency (`hours`, `script`, RFC 0008) |
 | `GET /accounts/{id}/selvedge/workers-tls` | Per-account automatic `workers.dev` wildcard TLS status (`disabled`, `idle`, `pending`, `ready`, `failed`) |
 | `GET/PUT /accounts/{id}/selvedge/quotas` | Account resource usage, effective quotas and per-account overrides (`PUT`: admins, RFC 0006) |
 | `PUT /accounts/{id}/selvedge/suspend` | Suspend or restore an account (`{"suspended": true, "reason": "..."}`, admins, RFC 0006) |
@@ -174,6 +175,10 @@ Platform operators can configure cluster-wide default quotas under Helm `quotas.
 ## Audit Logs, Account RBAC and Scoped API Tokens
 
 Every mutating `/client/v4` call made through the dashboard or an API token is persisted to PostgreSQL (retained for 90 days) and browseable under **Settings → Audit log** and **Admin → Audit log**. Account members carry an explicit role (`owner`, `developer`, or `viewer`), and API tokens support least-privilege scopes (`full`, `deploy`, `read`), optional expiration, and last-used tracking. See [RFC 0007](rfcs/0007-governance-rbac-audit.md).
+
+## Traffic and Latency Analytics
+
+Gateway replicas aggregate external Worker traffic in memory per `(account, script, hour)` and flush rollups every 5 seconds to PostgreSQL (retained for 30 days). Account Overview and each Worker's **Analytics** tab show request volume, success rate, 4xx/5xx/429/Access counts, latency metrics and hourly charts with zero hot-path database overhead. See [RFC 0008](rfcs/0008-tenant-analytics.md).
 
 ## Grafana
 

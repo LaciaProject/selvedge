@@ -309,3 +309,30 @@ export type AccessEvalOutcome =
   | { outcome: "allow_service_token"; policy_id: string; policy_name: string }
   | { outcome: "deny"; policy_id: string | null; policy_name: string | null; reason: string }
   | { outcome: "unauthenticated" };
+
+export type AnalyticsTotals = {
+  requests: number;
+  status_2xx: number;
+  status_3xx: number;
+  status_4xx: number;
+  status_5xx: number;
+  rate_limited: number;
+  access_denied: number;
+  avg_duration_ms: number;
+  max_duration_ms: number;
+};
+
+export type AnalyticsBucket = AnalyticsTotals & {
+  bucket: string;
+};
+
+export type AnalyticsScriptSummary = AnalyticsTotals & {
+  script: string;
+};
+
+export type AnalyticsReport = {
+  hours: number;
+  totals: AnalyticsTotals;
+  series: AnalyticsBucket[];
+  by_script: AnalyticsScriptSummary[];
+};

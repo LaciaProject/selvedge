@@ -4,29 +4,46 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { ClipboardText } from "@cloudflare/kumo/components/clipboard-text";
 import { Code } from "@cloudflare/kumo/components/code";
 import { Input } from "@cloudflare/kumo/components/input";
+import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
-import { KeyIcon, PlusIcon, TrashIcon, UserPlusIcon, WarningIcon } from "@phosphor-icons/react";
+import { KeyIcon, PencilSimpleIcon, PlusIcon, TrashIcon, UserPlusIcon, WarningIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { AuditLogSection } from "../../components/AuditLogSection";
 import { ConfirmDelete, FormDialog } from "../../components/dialogs";
 import { UrlTabs } from "../../components/TabbedPage";
 import { WorkersTlsBadge } from "../../components/TlsStatus";
 import { Async, EmptyState, Page, Section, Time } from "../../components/ui";
-import { useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
+import { useAccount, useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import { meQuery, queryClient } from "../../lib/session";
-import type { Account, Member, NewToken, Token, User } from "../../lib/types";
+import type { Account, AccountRole, Member, NewToken, Token, TokenScope, User } from "../../lib/types";
 
 export function Settings() {
   const { t } = useTranslation();
+  const accountId = useAccount();
   const search = useSearch({ strict: false }) as { tab?: string };
   const me = useQuery(meQuery).data;
   const info = useAccountQuery<Account>(["account"], "");
+  const currentRole = me?.accounts.find((a) => a.id === accountId)?.role ?? null;
+  const canManageMembers = Boolean(me?.admin || (me?.user && currentRole === "owner"));
+  const canCreateFullToken = Boolean(me?.admin || currentRole === "owner");
   const tabs = [
-    { value: "members", label: t("settings.tabs.members"), render: () => <Members admin={!!me?.admin} /> },
-    { value: "tokens", label: t("settings.tabs.tokens"), render: () => <Tokens /> },
+    {
+      value: "members",
+      label: t("settings.tabs.members"),
+      render: () => <Members admin={!!me?.admin} canManage={canManageMembers} />,
+    },
+    { value: "tokens", label: t("settings.tabs.tokens"), render: () => <Tokens canCreateFull={canCreateFullToken} /> },
+    {
+      value: "audit",
+      label: t("settings.tabs.audit"),
+      render: () => (
+        <AuditLogSection queryKey={[accountId, "audit-logs"]} path={`/client/v4/accounts/${accountId}/selvedge/audit-logs`} />
+      ),
+    },
     { value: "general", label: t("settings.tabs.general"), render: () => <General account={info.data} /> },
   ];
   if (me?.admin) tabs.push({ value: "danger", label: t("settings.tabs.danger"), render: () => <Danger name={info.data?.name} /> });
@@ -152,13 +169,26 @@ function who(u: User | null | undefined, fallback = "—") {
   return u ? (u.name ?? u.email ?? u.id) : fallback;
 }
 
-function Members({ admin }: { admin: boolean }) {
+function roleVariant(role: AccountRole): "info" | "neutral" | "warning" {
+  if (role === "owner") return "info";
+  if (role === "viewer") return "warning";
+  return "neutral";
+}
+
+function scopeVariant(scope: TokenScope): "info" | "neutral" | "warning" {
+  if (scope === "full") return "info";
+  if (scope === "read") return "warning";
+  return "neutral";
+}
+
+function Members({ admin, canManage }: { admin: boolean; canManage: boolean }) {
   const { t } = useTranslation();
   const { call } = useAccountApi();
   const members = useAccountQuery<Member[]>(["members"], "/selvedge/members");
   const group = useAccountQuery<{ group: string | null }>(["oidc-group"], "/selvedge/oidc-group");
   const [inviting, setInviting] = useState(false);
   const [editingGroup, setEditingGroup] = useState(false);
+  const [editingRole, setEditingRole] = useState<Member>();
   const [removing, setRemoving] = useState<Member>();
   const remove = useChange((id: string) => call(`/selvedge/members/${id}`, { method: "DELETE" }), {
     invalidate: [["members"]],
@@ -170,7 +200,7 @@ function Members({ admin }: { admin: boolean }) {
         title={t("settings.members")}
         description={t("settings.membersHelp")}
         actions={
-          admin && (
+          canManage && (
             <Button size="sm" icon={UserPlusIcon} onClick={() => setInviting(true)}>
               {t("settings.invite")}
             </Button>
@@ -185,8 +215,9 @@ function Members({ admin }: { admin: boolean }) {
                 <Table.Row>
                   <Table.Head>{t("settings.person")}</Table.Head>
                   <Table.Head>{t("settings.email")}</Table.Head>
+                  <Table.Head>{t("governance.role")}</Table.Head>
                   <Table.Head>{t("settings.lastLogin")}</Table.Head>
-                  {admin && <Table.Head />}
+                  {canManage && <Table.Head />}
                 </Table.Row>
               </Table.Header>
               <Table.Body>
@@ -196,18 +227,32 @@ function Members({ admin }: { admin: boolean }) {
                       {m.user ? who(m.user) : <Badge variant="warning">{t("settings.invited")}</Badge>}
                     </Table.Cell>
                     <Table.Cell>{m.user?.email ?? m.email}</Table.Cell>
+                    <Table.Cell>
+                      <Badge variant={roleVariant(m.role)}>{t(`governance.roles.${m.role}`)}</Badge>
+                    </Table.Cell>
                     <Table.Cell>{m.user ? <Time value={m.user.last_login_on} /> : "—"}</Table.Cell>
-                    {admin && (
+                    {canManage && (
                       <Table.Cell className="w-px text-right whitespace-nowrap">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          shape="square"
-                          aria-label={t("settings.removeMember", { name: m.user?.email ?? m.email })}
-                          onClick={() => setRemoving(m)}
-                        >
-                          <TrashIcon size={16} />
-                        </Button>
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            shape="square"
+                            aria-label={t("governance.changeRole")}
+                            onClick={() => setEditingRole(m)}
+                          >
+                            <PencilSimpleIcon size={16} />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            shape="square"
+                            aria-label={t("settings.removeMember", { name: m.user?.email ?? m.email })}
+                            onClick={() => setRemoving(m)}
+                          >
+                            <TrashIcon size={16} />
+                          </Button>
+                        </div>
                       </Table.Cell>
                     )}
                   </Table.Row>
@@ -233,6 +278,7 @@ function Members({ admin }: { admin: boolean }) {
         </Async>
       </Section>
       <Invite open={inviting} onOpenChange={setInviting} />
+      {editingRole && <EditRoleDialog member={editingRole} onClose={() => setEditingRole(undefined)} />}
       {editingGroup && <EditGroup current={group.data?.group ?? ""} onClose={() => setEditingGroup(false)} />}
       <ConfirmDelete
         open={removing !== undefined}
@@ -253,17 +299,26 @@ function Invite({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boole
   const { t } = useTranslation();
   const { call } = useAccountApi();
   const [email, setEmail] = useState("");
-  const add = useChange(() => call("/selvedge/members", { method: "POST", json: { email: email.trim() } }), {
+  const [role, setRole] = useState<AccountRole>("owner");
+  const add = useChange(() => call("/selvedge/members", { method: "POST", json: { email: email.trim(), role } }), {
     done: t("settings.invitedDone", { email: email.trim() }),
     invalidate: [["members"]],
     silentError: true,
   });
+  const roleItems: Record<AccountRole, string> = {
+    owner: t("governance.roles.owner"),
+    developer: t("governance.roles.developer"),
+    viewer: t("governance.roles.viewer"),
+  };
   return (
     <FormDialog
       open={open}
       onOpenChange={(o) => {
         onOpenChange(o);
-        if (!o) setEmail("");
+        if (!o) {
+          setEmail("");
+          setRole("owner");
+        }
       }}
       title={t("settings.invite")}
       description={t("settings.inviteHelp")}
@@ -274,6 +329,62 @@ function Invite({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boole
       }}
     >
       <Input label={t("settings.email")} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="off" />
+      <Select
+        label={t("governance.role")}
+        hideLabel={false}
+        description={t("governance.roleHelp")}
+        value={role}
+        onValueChange={(v) => setRole(v as AccountRole)}
+        items={roleItems}
+      >
+        {(["owner", "developer", "viewer"] as const).map((r) => (
+          <Select.Option key={r} value={r}>
+            {t(`governance.roles.${r}`)}
+          </Select.Option>
+        ))}
+      </Select>
+    </FormDialog>
+  );
+}
+
+function EditRoleDialog({ member, onClose }: { member: Member; onClose: () => void }) {
+  const { t } = useTranslation();
+  const { call } = useAccountApi();
+  const [role, setRole] = useState<AccountRole>(member.role);
+  const save = useChange(() => call(`/selvedge/members/${member.id}`, { method: "PUT", json: { role } }), {
+    done: t("governance.roleSaved"),
+    invalidate: [["members"]],
+    silentError: true,
+  });
+  const roleItems: Record<AccountRole, string> = {
+    owner: t("governance.roles.owner"),
+    developer: t("governance.roles.developer"),
+    viewer: t("governance.roles.viewer"),
+  };
+  return (
+    <FormDialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={t("governance.changeRoleTitle", { name: member.user?.email ?? member.email ?? member.id })}
+      description={t("governance.roleHelp")}
+      submitLabel={t("common.save")}
+      onSubmit={async () => {
+        await save.mutateAsync();
+      }}
+    >
+      <Select
+        label={t("governance.role")}
+        hideLabel={false}
+        value={role}
+        onValueChange={(v) => setRole(v as AccountRole)}
+        items={roleItems}
+      >
+        {(["owner", "developer", "viewer"] as const).map((r) => (
+          <Select.Option key={r} value={r}>
+            {t(`governance.roles.${r}`)}
+          </Select.Option>
+        ))}
+      </Select>
     </FormDialog>
   );
 }
@@ -303,7 +414,7 @@ function EditGroup({ current, onClose }: { current: string; onClose: () => void 
   );
 }
 
-function Tokens() {
+function Tokens({ canCreateFull }: { canCreateFull: boolean }) {
   const { t } = useTranslation();
   const me = useQuery(meQuery).data;
   // An account token does not make more of itself (RFC 0003 §6).
@@ -314,10 +425,10 @@ function Tokens() {
       </Section>
     );
   }
-  return <TokenList />;
+  return <TokenList canCreateFull={canCreateFull} />;
 }
 
-function TokenList() {
+function TokenList({ canCreateFull }: { canCreateFull: boolean }) {
   const { t } = useTranslation();
   const { account, call } = useAccountApi();
   const tokens = useAccountQuery<Token[]>(["tokens"], "/selvedge/tokens");
@@ -376,7 +487,10 @@ function TokenList() {
               <Table.Header>
                 <Table.Row>
                   <Table.Head>{t("common.name")}</Table.Head>
+                  <Table.Head>{t("governance.scope")}</Table.Head>
                   <Table.Head>{t("settings.createdBy")}</Table.Head>
+                  <Table.Head>{t("governance.expires")}</Table.Head>
+                  <Table.Head>{t("governance.lastUsed")}</Table.Head>
                   <Table.Head>{t("common.created")}</Table.Head>
                   <Table.Head />
                 </Table.Row>
@@ -386,10 +500,19 @@ function TokenList() {
                   <Table.Row key={tk.id}>
                     <Table.Cell>{tk.name}</Table.Cell>
                     <Table.Cell>
+                      <Badge variant={scopeVariant(tk.scope)}>{t(`governance.scopes.${tk.scope}`)}</Badge>
+                    </Table.Cell>
+                    <Table.Cell>
                       <span className="flex flex-wrap items-center gap-2">
                         {who(tk.created_by, t("settings.byToken"))}
                         {tk.creator_is_member === false && <Badge variant="warning">{t("settings.creatorLeft")}</Badge>}
                       </span>
+                    </Table.Cell>
+                    <Table.Cell className="text-kumo-subtle">
+                      {tk.expires_at ? <Time value={tk.expires_at} /> : t("governance.never")}
+                    </Table.Cell>
+                    <Table.Cell className="text-kumo-subtle">
+                      {tk.last_used_at ? <Time value={tk.last_used_at} /> : "—"}
                     </Table.Cell>
                     <Table.Cell>
                       <Time value={tk.created_on} />
@@ -406,7 +529,7 @@ function TokenList() {
           )}
         </Async>
       </Section>
-      <CreateToken open={creating} onOpenChange={setCreating} onCreated={setCreated} />
+      <CreateToken open={creating} onOpenChange={setCreating} onCreated={setCreated} canCreateFull={canCreateFull} />
       <ConfirmDelete
         open={revoking !== undefined}
         onOpenChange={(o) => !o && setRevoking(undefined)}
@@ -422,20 +545,47 @@ function TokenList() {
   );
 }
 
-function CreateToken(props: { open: boolean; onOpenChange: (o: boolean) => void; onCreated: (t: NewToken) => void }) {
+function CreateToken(props: {
+  open: boolean;
+  onOpenChange: (o: boolean) => void;
+  onCreated: (t: NewToken) => void;
+  canCreateFull: boolean;
+}) {
   const { t } = useTranslation();
   const { call } = useAccountApi();
+  const defaultScope: TokenScope = props.canCreateFull ? "full" : "deploy";
   const [name, setName] = useState("");
-  const create = useChange(() => call<NewToken>("/selvedge/tokens", { method: "POST", json: { name: name.trim() } }), {
-    invalidate: [["tokens"]],
-    silentError: true,
-  });
+  const [scope, setScope] = useState<TokenScope>(defaultScope);
+  const [expiry, setExpiry] = useState<string>("never");
+  const create = useChange(
+    () =>
+      call<NewToken>("/selvedge/tokens", {
+        method: "POST",
+        json: {
+          name: name.trim(),
+          scope,
+          ...(expiry !== "never" ? { expires_in_days: Number.parseInt(expiry, 10) } : {}),
+        },
+      }),
+    {
+      invalidate: [["tokens"]],
+      silentError: true,
+    },
+  );
+  const availableScopes: TokenScope[] = props.canCreateFull ? ["full", "deploy", "read"] : ["deploy", "read"];
+  const scopeItems = Object.fromEntries(availableScopes.map((s) => [s, t(`governance.scopes.${s}`)]));
+  const expiryKeys = ["never", "7", "30", "90", "365"] as const;
+  const expiryItems = Object.fromEntries(expiryKeys.map((k) => [k, t(`governance.expiryOptions.${k}`)]));
   return (
     <FormDialog
       open={props.open}
       onOpenChange={(o) => {
         props.onOpenChange(o);
-        if (!o) setName("");
+        if (!o) {
+          setName("");
+          setScope(defaultScope);
+          setExpiry("never");
+        }
       }}
       title={t("settings.createToken")}
       description={t("settings.createTokenHelp")}
@@ -446,6 +596,33 @@ function CreateToken(props: { open: boolean; onOpenChange: (o: boolean) => void;
       }}
     >
       <Input label={t("common.name")} placeholder={t("settings.tokenNameHint")} value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" />
+      <Select
+        label={t("governance.scope")}
+        hideLabel={false}
+        description={t("governance.scopeHelp")}
+        value={scope}
+        onValueChange={(v) => setScope(v as TokenScope)}
+        items={scopeItems}
+      >
+        {availableScopes.map((s) => (
+          <Select.Option key={s} value={s}>
+            {t(`governance.scopes.${s}`)}
+          </Select.Option>
+        ))}
+      </Select>
+      <Select
+        label={t("governance.expires")}
+        hideLabel={false}
+        value={expiry}
+        onValueChange={(v) => setExpiry(String(v))}
+        items={expiryItems}
+      >
+        {expiryKeys.map((k) => (
+          <Select.Option key={k} value={k}>
+            {t(`governance.expiryOptions.${k}`)}
+          </Select.Option>
+        ))}
+      </Select>
     </FormDialog>
   );
 }

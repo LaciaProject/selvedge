@@ -90,7 +90,7 @@ pub fn router(state: State) -> Router {
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_UPLOAD))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), guard_suspended))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), guard_and_audit))
         .layer(axum::middleware::from_fn(|r, n| crate::metrics::layer("api", r, n)))
         .with_state(state)
 }
@@ -124,6 +124,9 @@ pub struct DashCaller {
     pub principal: Principal,
     /// The user, for a user's session (not a token's).
     pub user: Option<selvedge_store::dash::User>,
+    /// Token id and name when the dashboard session was started from an API token.
+    pub token_id: Option<String>,
+    pub token_name: Option<String>,
 }
 
 impl FromRequestParts<State> for Caller {
@@ -131,6 +134,9 @@ impl FromRequestParts<State> for Caller {
     async fn from_request_parts(parts: &mut Parts, state: &State) -> ApiResult<Self> {
         if let Some(d) = parts.extensions.get::<DashCaller>() {
             return Ok(Caller(d.principal.clone()));
+        }
+        if let Some(t) = parts.extensions.get::<selvedge_store::VerifiedToken>() {
+            return Ok(Caller(t.principal.clone()));
         }
         let token = parts
             .headers
@@ -197,51 +203,137 @@ pub async fn enforce_quota(state: &State, account: &AccountId, kind: QuotaResour
     Ok(())
 }
 
-/// Blocks mutating control-plane API calls on suspended accounts for non-admin
-/// callers (RFC 0006). Read-only GET/HEAD stays available so members can see
-/// the suspension notice in the dashboard.
-async fn guard_suspended(
+/// Enforces account suspension (RFC 0006), RBAC / token-scope write guards,
+/// and persistent audit logging for mutating `/client/v4` requests (RFC 0007).
+async fn guard_and_audit(
     axum::extract::State(state): axum::extract::State<State>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if matches!(*req.method(), http::Method::GET | http::Method::HEAD | http::Method::OPTIONS) {
+
+    let method = req.method().clone();
+    if matches!(method, http::Method::GET | http::Method::HEAD | http::Method::OPTIONS) {
         return next.run(req).await;
     }
-    let path = req.uri().path();
-    let Some(rest) = path.strip_prefix("/client/v4/accounts/") else {
+    let path = req.uri().path().to_owned();
+    if !path.starts_with("/client/v4/") && path != "/client/v4" {
         return next.run(req).await;
-    };
-    let acct_seg = rest.split('/').next().unwrap_or("");
-    let Ok(account_id) = acct_seg.parse::<AccountId>() else {
-        return next.run(req).await;
-    };
-    let principal = if let Some(d) = req.extensions().get::<DashCaller>() {
-        Some(d.principal.clone())
+    }
+
+    let account_id: Option<AccountId> = path
+        .strip_prefix("/client/v4/accounts/")
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|seg| seg.parse::<AccountId>().ok());
+
+    let client_ip: Option<String> = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .or_else(|| req.headers().get("x-real-ip").and_then(|v| v.to_str().ok()))
+        .map(|s| s.trim().chars().take(64).collect::<String>())
+        .filter(|s| !s.is_empty());
+
+    struct ActorMeta {
+        actor_type: &'static str,
+        actor_id: String,
+        actor_label: Option<String>,
+        principal: Principal,
+    }
+
+    let actor = if let Some(d) = req.extensions().get::<DashCaller>() {
+        if let Some(u) = &d.user {
+            Some(ActorMeta {
+                actor_type: "user",
+                actor_id: u.id.clone(),
+                actor_label: u.email.clone().or_else(|| u.name.clone()),
+                principal: d.principal.clone(),
+            })
+        } else {
+            Some(ActorMeta {
+                actor_type: if d.principal == Principal::Admin { "admin_token" } else { "token" },
+                actor_id: d.token_id.clone().unwrap_or_else(|| "session".to_owned()),
+                actor_label: d.token_name.clone(),
+                principal: d.principal.clone(),
+            })
+        }
     } else if let Some(tok) = req
         .headers()
         .get(http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
     {
-        state.db.verify_token(tok.trim()).await.ok().flatten()
+        match state.db.verify_token_info(tok.trim()).await.ok().flatten() {
+            Some(vt) => {
+                let meta = ActorMeta {
+                    actor_type: if vt.principal == Principal::Admin { "admin_token" } else { "token" },
+                    actor_id: vt.id.clone(),
+                    actor_label: Some(vt.name.clone()),
+                    principal: vt.principal.clone(),
+                };
+                req.extensions_mut().insert(vt);
+                Some(meta)
+            }
+            None => None,
+        }
     } else {
         None
     };
-    if let Some(p) = principal
-        && !matches!(p, Principal::Admin)
-        && p.may_access(&account_id)
-        && let Ok(Some(acct)) = state.db.account(&account_id).await
-        && acct.suspended
+
+    let mut blocked: Option<axum::response::Response> = None;
+    if let (Some(a), Some(aid)) = (&actor, &account_id)
+        && a.principal.may_access(aid)
     {
-        let msg = match acct.suspended_reason.as_deref().filter(|s| !s.is_empty()) {
-            Some(reason) => format!("Account is suspended: {reason}"),
-            None => "Account is suspended".to_owned(),
-        };
-        return ApiError::new(http::StatusCode::FORBIDDEN, 10043, msg).into_response();
+        if !matches!(a.principal, Principal::Admin)
+            && let Ok(Some(acct)) = state.db.account(aid).await
+            && acct.suspended
+        {
+            let msg = match acct.suspended_reason.as_deref().filter(|s| !s.is_empty()) {
+                Some(reason) => format!("Account is suspended: {reason}"),
+                None => "Account is suspended".to_owned(),
+            };
+            blocked = Some(ApiError::new(http::StatusCode::FORBIDDEN, 10043, msg).into_response());
+        } else if !a.principal.may_write(aid) {
+            blocked = Some(
+                ApiError::new(
+                    http::StatusCode::FORBIDDEN,
+                    10044,
+                    "Insufficient role or token scope for write operation",
+                )
+                .into_response(),
+            );
+        }
     }
-    next.run(req).await
+
+    let resp = match blocked {
+        Some(r) => r,
+        None => next.run(req).await,
+    };
+
+    if let Some(a) = actor {
+        let resource = selvedge_store::governance::audit_resource_from_path(&path);
+        let acct_str = account_id.as_ref().map(|id| id.as_str());
+        if let Err(e) = state
+            .db
+            .record_audit_log(selvedge_store::NewAuditEntry {
+                account_id: acct_str,
+                actor_type: a.actor_type,
+                actor_id: &a.actor_id,
+                actor_label: a.actor_label.as_deref(),
+                method: method.as_str(),
+                path: &path,
+                resource,
+                status: resp.status().as_u16(),
+                client_ip: client_ip.as_deref(),
+            })
+            .await
+        {
+            tracing::warn!(error = %e, %method, %path, "recording audit log failed");
+        }
+    }
+
+    resp
 }
 
 /// An internal caller (agent or gateway), from the shared internal token.

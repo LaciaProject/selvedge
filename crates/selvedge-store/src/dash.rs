@@ -1,11 +1,13 @@
 //! The web dashboard's people, members and sessions (RFC 0003).
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use selvedge_core::{AccountId, HexId};
 
 use crate::Db;
+use crate::governance::{AccountRole, TokenScope};
 use crate::repo::{Principal, rfc3339};
 
 /// Someone who logged in through the OpenID Connect provider, known by the
@@ -26,6 +28,7 @@ pub struct User {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Member {
     pub id: String,
+    pub role: AccountRole,
     pub user: Option<User>,
     /// The invitation's email while `user` is `None`.
     pub email: Option<String>,
@@ -37,6 +40,9 @@ pub struct Member {
 pub struct TokenInfo {
     pub id: String,
     pub name: String,
+    pub scope: TokenScope,
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
     pub created_on: String,
     pub created_by: Option<User>,
     /// Whether whoever created it may still use the account, if a user did.
@@ -61,7 +67,7 @@ pub struct Login<'a> {
 #[derive(Debug, Clone)]
 pub enum SessionOwner {
     User(User),
-    Token { name: String, principal: Principal },
+    Token { id: String, name: String, principal: Principal },
 }
 
 /// Who a new session is for.
@@ -183,19 +189,29 @@ impl Db {
         Ok(self.client().await?.execute("DELETE FROM users WHERE id = $1", &[&id]).await? == 1)
     }
 
-    /// The accounts a user may use: their memberships, and the accounts whose
-    /// provider group they are in.
-    pub async fn user_accounts(&self, user: &User) -> Result<Vec<AccountId>> {
-        let rows = self
-            .client()
-            .await?
-            .query(
-                "SELECT account_id FROM account_members WHERE user_id = $1
-                 UNION SELECT id FROM accounts WHERE oidc_group = ANY($2)",
-                &[&user.id, &user.groups],
-            )
+    /// The accounts a user may use and their highest role in each: their direct
+    /// memberships, plus accounts whose provider group they belong to.
+    pub async fn user_accounts(&self, user: &User) -> Result<BTreeMap<AccountId, AccountRole>> {
+        let client = self.client().await?;
+        let mut roles = BTreeMap::<AccountId, AccountRole>::new();
+        let rows = client
+            .query("SELECT account_id, role FROM account_members WHERE user_id = $1", &[&user.id])
             .await?;
-        rows.iter().map(|r| Ok(r.get::<_, String>(0).parse()?)).collect()
+        for r in rows {
+            let id: AccountId = r.get::<_, String>(0).parse()?;
+            let role = AccountRole::parse(&r.get::<_, String>(1)).unwrap_or_default();
+            roles.entry(id).and_modify(|cur| *cur = cur.max(role)).or_insert(role);
+        }
+        let group_rows =
+            client.query("SELECT id FROM accounts WHERE oidc_group = ANY($1)", &[&user.groups]).await?;
+        for r in group_rows {
+            let id: AccountId = r.get::<_, String>(0).parse()?;
+            roles
+                .entry(id)
+                .and_modify(|cur| *cur = cur.max(AccountRole::Owner))
+                .or_insert(AccountRole::Owner);
+        }
+        Ok(roles)
     }
 
     // ---- members ----
@@ -206,7 +222,7 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "SELECT m.id, m.email, m.created_at, {USER_COLUMNS}
+                    "SELECT m.id, m.role, m.email, m.created_at, {USER_COLUMNS}
                      FROM account_members m LEFT JOIN users u ON u.id = m.user_id
                      WHERE m.account_id = $1 ORDER BY m.created_at"
                 ),
@@ -217,25 +233,31 @@ impl Db {
             .iter()
             .map(|r| Member {
                 id: r.get(0),
-                email: r.get(1),
-                created_on: rfc3339(r.get(2)),
-                user: opt_user(r, 3),
+                role: AccountRole::parse(&r.get::<_, String>(1)).unwrap_or_default(),
+                email: r.get(2),
+                created_on: rfc3339(r.get(3)),
+                user: opt_user(r, 4),
             })
             .collect())
     }
 
     /// Adds a user who has logged in before. `None` if there is no such user
     /// or they are a member already.
-    pub async fn add_member(&self, account: &AccountId, user: &str) -> Result<Option<String>> {
+    pub async fn add_member(
+        &self,
+        account: &AccountId,
+        user: &str,
+        role: AccountRole,
+    ) -> Result<Option<String>> {
         let id = HexId::random().to_string();
         let n = self
             .client()
             .await?
             .execute(
-                "INSERT INTO account_members (id, account_id, user_id)
-                 SELECT $1, $2, id FROM users WHERE id = $3
+                "INSERT INTO account_members (id, account_id, user_id, role)
+                 SELECT $1, $2, id, $4 FROM users WHERE id = $3
                  ON CONFLICT DO NOTHING",
-                &[&id, &account.as_str(), &user],
+                &[&id, &account.as_str(), &user, &role.as_str()],
             )
             .await?;
         Ok((n == 1).then_some(id))
@@ -243,21 +265,43 @@ impl Db {
 
     /// Invites an email: whoever logs in with it, verified by the provider,
     /// becomes a member. `None` if invited already, or if a member has it.
-    pub async fn invite_member(&self, account: &AccountId, email: &str) -> Result<Option<String>> {
+    pub async fn invite_member(
+        &self,
+        account: &AccountId,
+        email: &str,
+        role: AccountRole,
+    ) -> Result<Option<String>> {
         let id = HexId::random().to_string();
         let n = self
             .client()
             .await?
             .execute(
-                "INSERT INTO account_members (id, account_id, email)
-                 SELECT $1, $2, $3
+                "INSERT INTO account_members (id, account_id, email, role)
+                 SELECT $1, $2, $3, $4
                  WHERE NOT EXISTS (SELECT 1 FROM account_members m JOIN users u ON u.id = m.user_id
                                    WHERE m.account_id = $2 AND lower(u.email) = lower($3))
                  ON CONFLICT DO NOTHING",
-                &[&id, &account.as_str(), &email],
+                &[&id, &account.as_str(), &email, &role.as_str()],
             )
             .await?;
         Ok((n == 1).then_some(id))
+    }
+
+    pub async fn update_member_role(
+        &self,
+        account: &AccountId,
+        member: &str,
+        role: AccountRole,
+    ) -> Result<bool> {
+        Ok(self
+            .client()
+            .await?
+            .execute(
+                "UPDATE account_members SET role = $3 WHERE account_id = $1 AND id = $2",
+                &[&account.as_str(), &member, &role.as_str()],
+            )
+            .await?
+            == 1)
     }
 
     pub async fn remove_member(&self, account: &AccountId, member: &str) -> Result<bool> {
@@ -297,7 +341,7 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "SELECT t.id, t.name, t.created_at, {USER_COLUMNS},
+                    "SELECT t.id, t.name, t.scope, t.expires_at, t.last_used_at, t.created_at, {USER_COLUMNS},
                        u.admin OR a.oidc_group = ANY(u.groups)
                          OR EXISTS (SELECT 1 FROM account_members m
                                     WHERE m.account_id = t.account_id AND m.user_id = u.id)
@@ -312,14 +356,17 @@ impl Db {
         Ok(rows
             .iter()
             .map(|r| {
-                let created_by = opt_user(r, 3);
+                let created_by = opt_user(r, 6);
                 TokenInfo {
                     id: r.get(0),
                     name: r.get(1),
-                    created_on: rfc3339(r.get(2)),
+                    scope: TokenScope::parse(&r.get::<_, String>(2)).unwrap_or_default(),
+                    expires_at: r.get::<_, Option<SystemTime>>(3).map(rfc3339),
+                    last_used_at: r.get::<_, Option<SystemTime>>(4).map(rfc3339),
+                    created_on: rfc3339(r.get(5)),
                     creator_is_member: created_by
                         .as_ref()
-                        .map(|_| r.get::<_, Option<bool>>(10) == Some(true)),
+                        .map(|_| r.get::<_, Option<bool>>(13) == Some(true)),
                     created_by,
                 }
             })
@@ -366,12 +413,13 @@ impl Db {
         let Some(row) = client
             .query_opt(
                 &format!(
-                    "SELECT s.last_seen_at < now() - interval '1 minute', t.name, t.account_id, {USER_COLUMNS}
+                    "SELECT s.last_seen_at < now() - interval '1 minute', t.id, t.name, t.account_id, t.scope, {USER_COLUMNS}
                      FROM dash_sessions s
                        LEFT JOIN users u ON u.id = s.user_id
                        LEFT JOIN api_tokens t ON t.token_sha256 = s.token_sha256
                      WHERE s.id_sha256 = $1 AND s.expires_at > now()
-                       AND s.last_seen_at > now() - make_interval(secs => $2)"
+                       AND s.last_seen_at > now() - make_interval(secs => $2)
+                       AND (s.token_sha256 IS NULL OR (t.token_sha256 IS NOT NULL AND (t.expires_at IS NULL OR t.expires_at > now())))"
                 ),
                 &[&id, &(idle.as_secs() as f64)],
             )
@@ -385,15 +433,23 @@ impl Db {
                 .execute("UPDATE dash_sessions SET last_seen_at = now() WHERE id_sha256 = $1", &[&id])
                 .await?;
         }
-        Ok(Some(match opt_user(&row, 3) {
+        Ok(Some(match opt_user(&row, 5) {
             Some(user) => SessionOwner::User(user),
-            None => SessionOwner::Token {
-                name: row.get(1),
-                principal: match row.get::<_, Option<String>>(2) {
-                    None => Principal::Admin,
-                    Some(a) => Principal::Account(a.parse()?),
-                },
-            },
+            None => {
+                let scope = row
+                    .get::<_, Option<String>>(4)
+                    .as_deref()
+                    .and_then(TokenScope::parse)
+                    .unwrap_or_default();
+                SessionOwner::Token {
+                    id: row.get(1),
+                    name: row.get(2),
+                    principal: match row.get::<_, Option<String>>(3) {
+                        None => Principal::Admin,
+                        Some(a) => Principal::Account { id: a.parse()?, scope },
+                    },
+                }
+            }
         }))
     }
 

@@ -31,6 +31,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (23, include_str!("../migrations/0023_workers_tls.sql")),
     (24, include_str!("../migrations/0024_access.sql")),
     (25, include_str!("../migrations/0025_quotas.sql")),
+    (26, include_str!("../migrations/0026_governance_rbac_audit.sql")),
 ];
 
 /// An arbitrary constant identifying Selvedge's migration lock.

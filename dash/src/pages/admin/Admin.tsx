@@ -10,6 +10,7 @@ import { useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { AuditLogSection } from "../../components/AuditLogSection";
 import { ConfirmDelete, FormDialog } from "../../components/dialogs";
 import { UrlTabs } from "../../components/TabbedPage";
 import { Async, EmptyState, Loading, Mono, Page, Section, Time } from "../../components/ui";
@@ -30,6 +31,11 @@ export function Admin() {
           { value: "accounts", label: t("admin.tabs.accounts"), render: () => <Accounts /> },
           { value: "users", label: t("admin.tabs.users"), render: () => <Users /> },
           { value: "zones", label: t("admin.tabs.zones"), render: () => <Zones /> },
+          {
+            value: "audit",
+            label: t("admin.tabs.audit"),
+            render: () => <AuditLogSection queryKey={["admin", "audit-logs"]} path="/client/v4/selvedge/audit-logs" showAccount />,
+          },
         ]}
       />
     </Page>

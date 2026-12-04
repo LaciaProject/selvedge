@@ -11,6 +11,7 @@ pub mod cron;
 pub mod d1transfer;
 pub mod dash;
 pub mod db;
+pub mod governance;
 pub mod queues;
 pub mod quotas;
 pub mod r2;
@@ -26,7 +27,9 @@ pub mod zones;
 pub use blobs::Blobs;
 pub use containers::{ContainerApp, ContainerAppFields};
 pub use db::Db;
+pub use governance::{AccountRole, AuditEntry, AuditFilter, NewAuditEntry, TokenScope};
 pub use repo::{
-    Account, D1Info, KvEntry, KvKey, KvNamespace, NewVersion, Principal, Route, ScriptInfo, VersionInfo,
+    Account, D1Info, KvEntry, KvKey, KvNamespace, NewVersion, Principal, Route, ScriptInfo, VerifiedToken,
+    VersionInfo,
 };
 pub use secrets::SecretBox;

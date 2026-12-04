@@ -31,7 +31,7 @@ async fn user(caller: Caller, ext: axum::http::Extensions) -> Response {
     }
     let id = match &caller.0 {
         Principal::Admin => "admin".to_owned(),
-        Principal::Account(a) => a.to_string(),
+        Principal::Account { id, .. } => id.to_string(),
         Principal::User { id, .. } => id.clone(),
     };
     ok(json!({ "id": id, "email": format!("{id}@selvedge.invalid") }))
@@ -97,6 +97,9 @@ async fn update(
     super::JsonBody(body): super::JsonBody<CreateAccount>,
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
+    if !caller.0.may_manage_account(&id) {
+        return Err(ApiError::forbidden());
+    }
     let name = body.name.trim();
     if name.is_empty() || name.len() > 255 {
         return Err(ApiError::bad_request("account name must be 1-255 characters"));
@@ -137,6 +140,10 @@ async fn create(
 #[derive(Deserialize)]
 struct CreateToken {
     name: String,
+    #[serde(default)]
+    scope: Option<selvedge_store::TokenScope>,
+    #[serde(default)]
+    expires_in_days: Option<u32>,
 }
 
 /// Deletes an account and everything in it. Platform admins only.
@@ -192,8 +199,8 @@ async fn workers_tls(
 }
 
 /// Creates an API token scoped to one account. A Selvedge extension. Platform
-/// admins and the account's dashboard users may; an account token may not
-/// make more of itself.
+/// admins and account owners/developers may; account tokens and viewers may not.
+/// Developers cannot mint `full` scope tokens to avoid privilege escalation.
 async fn create_token(
     AxState(state): AxState<State>,
     caller: Caller,
@@ -201,20 +208,39 @@ async fn create_token(
     Path(account): Path<String>,
     super::JsonBody(body): super::JsonBody<CreateToken>,
 ) -> ApiResult<Response> {
-    if matches!(caller.0, Principal::Account(_)) {
+    if matches!(caller.0, Principal::Account { .. }) {
         return Err(ApiError::forbidden());
     }
     let id = account_access(&state, &caller, &account).await?;
+    if !caller.0.may_write(&id) {
+        return Err(ApiError::forbidden());
+    }
+    let scope = body.scope.unwrap_or_default();
+    if scope == selvedge_store::TokenScope::Full && !caller.0.may_manage_account(&id) {
+        return Err(ApiError::new(
+            http::StatusCode::FORBIDDEN,
+            10044,
+            "Only account owners and platform admins may create full-scope tokens",
+        ));
+    }
+    if let Some(days) = body.expires_in_days
+        && !(1..=3650).contains(&days)
+    {
+        return Err(ApiError::bad_request("expires_in_days must be between 1 and 3650"));
+    }
     let name = body.name.trim();
     if name.is_empty() || name.len() > 255 {
         return Err(ApiError::bad_request("token name must be 1-255 characters"));
     }
     let creator = super::dash_user(&ext).map(|u| u.id.as_str());
-    let (token_id, token) = state.db.create_token(Some(&id), name, creator).await?;
+    let (token_id, token, expires_at) =
+        state.db.create_token_scoped(Some(&id), name, creator, scope, body.expires_in_days).await?;
     // R2's S3 API: access key id = the token's id, secret = SHA-256 of its value.
     Ok(ok(json!({
         "id": token_id,
         "name": name,
+        "scope": scope,
+        "expires_at": expires_at,
         "value": token,
         "s3": { "access_key_id": token_id, "secret_access_key": selvedge_core::sha256_hex(token.as_bytes()) },
     })))

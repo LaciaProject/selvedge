@@ -327,3 +327,68 @@ test("quotas, gateway rate limits and account suspension are enforced", async ({
     }).toPass({ timeout: 15_000 });
   }
 });
+
+test("scoped tokens and audit logs are enforced and visible", async ({ page }, info) => {
+  const tag = suffix(info.project.name);
+  const createdIds: string[] = [];
+  try {
+    // Mint a read-only token (7-day expiry) and verify read 200 / write 403.
+    const readRes = await apiCall(`/accounts/${env.account}/selvedge/tokens`, {
+      method: "POST",
+      token: env.adminToken,
+      body: { name: `ro-${tag}`, scope: "read", expires_in_days: 7 },
+    });
+    expect(readRes.status).toBe(200);
+    const readTok = (await readRes.json()).result as { id: string; value: string; scope: string; expires_at: string | null };
+    createdIds.push(readTok.id);
+    expect(readTok.scope).toBe("read");
+    expect(readTok.expires_at).not.toBeNull();
+
+    expect((await apiCall(`/accounts/${env.account}/workers/scripts`, { token: readTok.value })).status).toBe(200);
+    expect(
+      (
+        await apiCall(`/accounts/${env.account}/storage/kv/namespaces`, {
+          method: "POST",
+          token: readTok.value,
+          body: { title: `ro-denied-${tag}` },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Mint a deploy-scoped token and verify account rename is blocked (403).
+    const deployRes = await apiCall(`/accounts/${env.account}/selvedge/tokens`, {
+      method: "POST",
+      token: env.adminToken,
+      body: { name: `deploy-${tag}`, scope: "deploy" },
+    });
+    expect(deployRes.status).toBe(200);
+    const deployTok = (await deployRes.json()).result as { id: string; value: string; scope: string };
+    createdIds.push(deployTok.id);
+    expect(deployTok.scope).toBe("deploy");
+    expect(
+      (
+        await apiCall(`/accounts/${env.account}`, {
+          method: "PATCH",
+          token: deployTok.value,
+          body: { name: "should-fail" },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Verify audit logs persisted both token creations and blocked 403 calls.
+    const auditRes = await apiCall(`/accounts/${env.account}/selvedge/audit-logs?limit=20`, { token: env.token });
+    expect(auditRes.status).toBe(200);
+    const auditRows = (await auditRes.json()).result as { method: string; resource: string; status: number }[];
+    expect(auditRows.some((r) => r.resource === "tokens" && r.method === "POST" && r.status === 200)).toBe(true);
+    expect(auditRows.some((r) => r.resource === "kv" && r.status === 403)).toBe(true);
+
+    // Verify Settings -> Audit log tab renders the recorded entries.
+    await page.goto(`${base()}/settings?tab=audit`);
+    await expect(page.getByText(tr(info, "governance.auditHelp"))).toBeVisible();
+    await expect(page.getByText("/selvedge/tokens").first()).toBeVisible();
+  } finally {
+    for (const id of createdIds) {
+      await apiCall(`/accounts/${env.account}/selvedge/tokens/${id}`, { method: "DELETE", token: env.adminToken });
+    }
+  }
+});

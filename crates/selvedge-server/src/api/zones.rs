@@ -145,7 +145,7 @@ async fn list(
         .transpose()
         .map_err(|_| ApiError::bad_request("invalid account.id"))?;
     let zones = match (&caller.0, wanted) {
-        (Principal::Account(a), _) => state.db.zones(Some(a), q.name.as_deref()).await?,
+        (Principal::Account { id: a, .. }, _) => state.db.zones(Some(a), q.name.as_deref()).await?,
         (Principal::Admin, a) => state.db.zones(a.as_ref(), q.name.as_deref()).await?,
         (p @ Principal::User { .. }, Some(a)) if p.may_access(&a) => {
             state.db.zones(Some(&a), q.name.as_deref()).await?

@@ -11,20 +11,56 @@ use crate::{Db, SecretBox};
 pub enum Principal {
     /// A platform admin: an admin token, or an admin user of the dashboard.
     Admin,
-    /// An account token.
-    Account(AccountId),
-    /// A dashboard user, with the accounts they may use (RFC 0003).
-    User { id: String, accounts: Vec<AccountId> },
+    /// An account API token, scoped to one account.
+    Account { id: AccountId, scope: crate::governance::TokenScope },
+    /// A dashboard user, with the accounts they may use and their role in each (RFC 0003, RFC 0007).
+    User {
+        id: String,
+        accounts: Vec<AccountId>,
+        roles: std::collections::BTreeMap<AccountId, crate::governance::AccountRole>,
+    },
 }
 
 impl Principal {
     pub fn may_access(&self, account: &AccountId) -> bool {
         match self {
             Self::Admin => true,
-            Self::Account(a) => a == account,
+            Self::Account { id, .. } => id == account,
             Self::User { accounts, .. } => accounts.contains(account),
         }
     }
+
+    pub fn role_for(&self, account: &AccountId) -> Option<crate::governance::AccountRole> {
+        match self {
+            Self::Admin => Some(crate::governance::AccountRole::Owner),
+            Self::Account { id, scope } if id == account => Some(scope.effective_role()),
+            Self::Account { .. } => None,
+            Self::User { roles, .. } => roles.get(account).copied(),
+        }
+    }
+
+    pub fn may_write(&self, account: &AccountId) -> bool {
+        self.role_for(account).is_some_and(crate::governance::AccountRole::may_write)
+    }
+
+    pub fn may_manage_account(&self, account: &AccountId) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::Account { id, scope } if id == account => *scope == crate::governance::TokenScope::Full,
+            Self::Account { .. } => false,
+            Self::User { roles, .. } => {
+                roles.get(account).copied().is_some_and(crate::governance::AccountRole::may_manage_account)
+            }
+        }
+    }
+}
+
+/// Verified API token identity returned by [`Db::verify_token_info`].
+#[derive(Debug, Clone)]
+pub struct VerifiedToken {
+    pub id: String,
+    pub name: String,
+    pub principal: Principal,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -235,7 +271,7 @@ impl Db {
                     )
                     .await?
             }
-            Principal::Account(a) => {
+            Principal::Account { id: a, .. } => {
                 client
                     .query(
                         "SELECT id, name, subdomain, suspended, suspended_reason, suspended_at
@@ -282,36 +318,66 @@ impl Db {
         }
     }
 
-    /// Creates a token, by a dashboard user if `created_by`. Returns its id
-    /// and its value, which is not stored.
+    /// Creates a full-scope, non-expiring token. Returns its id and plaintext value.
     pub async fn create_token(
         &self,
         account: Option<&AccountId>,
         name: &str,
         created_by: Option<&str>,
     ) -> Result<(String, String)> {
-        let bytes: [u8; 24] = rand::random();
-        let token = format!("slv_{}", hex::encode(bytes));
-        let id = HexId::random().to_string();
-        self.client()
-            .await?
-            .execute(
-                "INSERT INTO api_tokens (token_sha256, account_id, name, id, created_by) VALUES ($1, $2, $3, $4, $5)",
-                &[&token_hash(&token), &account.map(HexId::as_str), &name, &id, &created_by],
-            )
+        let (id, token, _) = self
+            .create_token_scoped(account, name, created_by, crate::governance::TokenScope::Full, None)
             .await?;
         Ok((id, token))
     }
 
+    /// Creates a token with an explicit permission scope and optional expiry in days.
+    pub async fn create_token_scoped(
+        &self,
+        account: Option<&AccountId>,
+        name: &str,
+        created_by: Option<&str>,
+        scope: crate::governance::TokenScope,
+        expires_in_days: Option<u32>,
+    ) -> Result<(String, String, Option<String>)> {
+        let bytes: [u8; 24] = rand::random();
+        let token = format!("slv_{}", hex::encode(bytes));
+        let id = HexId::random().to_string();
+        let days = expires_in_days.map(|d| i32::try_from(d).unwrap_or(3650));
+        let row = self
+            .client()
+            .await?
+            .query_one(
+                "INSERT INTO api_tokens (token_sha256, account_id, name, id, created_by, scope, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6,
+                         CASE WHEN $7::int IS NULL THEN NULL ELSE now() + make_interval(days => $7) END)
+                 RETURNING expires_at",
+                &[
+                    &token_hash(&token),
+                    &account.map(HexId::as_str),
+                    &name,
+                    &id,
+                    &created_by,
+                    &scope.as_str(),
+                    &days,
+                ],
+            )
+            .await?;
+        let expires_at = row.get::<_, Option<std::time::SystemTime>>(0).map(rfc3339);
+        Ok((id, token, expires_at))
+    }
+
     /// For R2's S3 API: an account token's secret (the SHA-256 of its value)
     /// and account, by the token's id. Admin tokens have no account and no S3
-    /// access.
+    /// access. Expired tokens are refused.
     pub async fn s3_credentials(&self, access_key_id: &str) -> Result<Option<(String, AccountId)>> {
         let row = self
             .client()
             .await?
             .query_opt(
-                "SELECT token_sha256, account_id FROM api_tokens WHERE id = $1 AND account_id IS NOT NULL",
+                "SELECT token_sha256, account_id FROM api_tokens
+                 WHERE id = $1 AND account_id IS NOT NULL
+                   AND (expires_at IS NULL OR expires_at > now())",
                 &[&access_key_id],
             )
             .await?;
@@ -331,19 +397,40 @@ impl Db {
         Ok(())
     }
 
-    pub async fn verify_token(&self, token: &str) -> Result<Option<Principal>> {
-        let row = self
-            .client()
-            .await?
-            .query_opt("SELECT account_id FROM api_tokens WHERE token_sha256 = $1", &[&token_hash(token)])
+    pub async fn verify_token_info(&self, token: &str) -> Result<Option<VerifiedToken>> {
+        let hash = token_hash(token);
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT id, name, account_id, scope,
+                        last_used_at IS NULL OR last_used_at < now() - interval '5 minutes'
+                 FROM api_tokens
+                 WHERE token_sha256 = $1
+                   AND (expires_at IS NULL OR expires_at > now())",
+                &[&hash],
+            )
             .await?;
-        Ok(match row {
-            None => None,
-            Some(r) => match r.get::<_, Option<String>>(0) {
-                None => Some(Principal::Admin),
-                Some(a) => Some(Principal::Account(a.parse()?)),
-            },
-        })
+        let Some(r) = row else { return Ok(None) };
+        let id: String = r.get(0);
+        let name: String = r.get(1);
+        let account: Option<String> = r.get(2);
+        let scope_str: String = r.get(3);
+        let touch: bool = r.get(4);
+        if touch {
+            let _ = client
+                .execute("UPDATE api_tokens SET last_used_at = now() WHERE token_sha256 = $1", &[&hash])
+                .await;
+        }
+        let scope = crate::governance::TokenScope::parse(&scope_str).unwrap_or_default();
+        let principal = match account {
+            None => Principal::Admin,
+            Some(a) => Principal::Account { id: a.parse()?, scope },
+        };
+        Ok(Some(VerifiedToken { id, name, principal }))
+    }
+
+    pub async fn verify_token(&self, token: &str) -> Result<Option<Principal>> {
+        Ok(self.verify_token_info(token).await?.map(|t| t.principal))
     }
 
     // ---- scripts ----

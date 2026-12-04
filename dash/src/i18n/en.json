@@ -30,6 +30,7 @@
     "optional": "(optional)",
     "page": "Page {{page}}",
     "previous": "Previous",
+    "refresh": "Refresh",
     "remove": "Remove",
     "retry": "Try again",
     "save": "Save",
@@ -698,6 +699,7 @@
     "tabs": {
       "members": "Members",
       "tokens": "API tokens",
+      "audit": "Audit log",
       "general": "General",
       "danger": "Delete account"
     },
@@ -753,7 +755,8 @@
     "tabs": {
       "accounts": "Accounts",
       "users": "Users",
-      "zones": "Zones"
+      "zones": "Zones",
+      "audit": "Audit log"
     },
     "accounts": "Accounts",
     "noAccounts": "No accounts",
@@ -814,6 +817,67 @@
       "queues": "Queues",
       "access": "Access apps",
       "rpm": "Gateway rate limit (req/min)"
+    }
+  },
+  "governance": {
+    "role": "Role",
+    "changeRole": "Change role",
+    "changeRoleTitle": "Change role for {{name}}",
+    "roleSaved": "Member role updated.",
+    "roles": {
+      "owner": "Owner",
+      "developer": "Developer",
+      "viewer": "Viewer"
+    },
+    "roleHelp": "Owners manage members and settings; Developers deploy workloads; Viewers have read-only access.",
+    "scope": "Scope",
+    "scopeHelp": "Choose the minimum permissions this token needs.",
+    "scopes": {
+      "full": "Full access",
+      "deploy": "Deploy & operate",
+      "read": "Read only"
+    },
+    "expires": "Expires",
+    "never": "Never",
+    "lastUsed": "Last used",
+    "expiryOptions": {
+      "never": "Never expires",
+      "7": "7 days",
+      "30": "30 days",
+      "90": "90 days",
+      "365": "1 year"
+    },
+    "auditTitle": "Audit log",
+    "auditHelp": "Persisted record of control-plane changes made through the dashboard or API tokens (retained 90 days).",
+    "auditEmpty": "No audit events recorded yet",
+    "time": "Time",
+    "actor": "Actor",
+    "action": "Action",
+    "resource": "Resource",
+    "status": "Status",
+    "loadMore": "Load more",
+    "actors": {
+      "user": "User",
+      "token": "Token",
+      "admin_token": "Admin token"
+    },
+    "resources": {
+      "all": "All resources",
+      "workers": "Workers",
+      "kv": "KV",
+      "d1": "D1",
+      "r2": "R2",
+      "queues": "Queues",
+      "workflows": "Workflows",
+      "containers": "Containers",
+      "access": "Access",
+      "members": "Members",
+      "tokens": "Tokens",
+      "governance": "Governance",
+      "account": "Account",
+      "zones": "Zones",
+      "users": "Users",
+      "platform": "Platform"
     }
   }
 }

@@ -128,9 +128,10 @@ can call them too.
 
 | Endpoint | |
 | --- | --- |
-| `GET/POST /accounts/{id}/selvedge/members`, `DELETE …/members/{member}` | List members; invite (`{"email"}`) or add a known user (`{"user_id"}`) (admins) |
+| `GET/POST /accounts/{id}/selvedge/members`, `PUT/DELETE …/members/{member}` | List members; invite (`{"email", "role"}`), update role (`owner`/`developer`/`viewer`), or remove (admins and account owners) |
 | `GET/PUT /accounts/{id}/selvedge/oidc-group` | The account's provider group (`PUT`: admins) |
-| `GET /accounts/{id}/selvedge/tokens`, `DELETE …/tokens/{token}` | List and revoke account tokens (not with an account token) |
+| `GET/POST /accounts/{id}/selvedge/tokens`, `DELETE …/tokens/{token}` | List, create (with `scope`: `full`/`deploy`/`read` and optional `expires_in_days`) and revoke account tokens |
+| `GET /accounts/{id}/selvedge/audit-logs`, `GET /selvedge/audit-logs` | Persisted control-plane audit logs for an account or the whole platform (admins, RFC 0007) |
 | `GET /accounts/{id}/selvedge/workers-tls` | Per-account automatic `workers.dev` wildcard TLS status (`disabled`, `idle`, `pending`, `ready`, `failed`) |
 | `GET/PUT /accounts/{id}/selvedge/quotas` | Account resource usage, effective quotas and per-account overrides (`PUT`: admins, RFC 0006) |
 | `PUT /accounts/{id}/selvedge/suspend` | Suspend or restore an account (`{"suspended": true, "reason": "..."}`, admins, RFC 0006) |
@@ -169,6 +170,10 @@ Under **Manage Account → Access**, accounts can protect any Worker (`workers.d
 ## Tenant Quotas, Gateway Rate Limiting and Suspension
 
 Platform operators can configure cluster-wide default quotas under Helm `quotas.*` (`SELVEDGE_DEFAULT_MAX_*` and `SELVEDGE_DEFAULT_REQUESTS_PER_MINUTE`; `0` means unlimited), and platform admins can override quotas or suspend/restore individual accounts in **Admin → Accounts** or via `/selvedge/quotas` and `/selvedge/suspend`. Exceeding a resource cap returns HTTP `429`; suspended accounts return `403` at the gateway and reject non-admin mutating API calls while keeping data intact and read-only visibility in the dashboard. See [RFC 0006](rfcs/0006-quotas-ratelimit.md).
+
+## Audit Logs, Account RBAC and Scoped API Tokens
+
+Every mutating `/client/v4` call made through the dashboard or an API token is persisted to PostgreSQL (retained for 90 days) and browseable under **Settings → Audit log** and **Admin → Audit log**. Account members carry an explicit role (`owner`, `developer`, or `viewer`), and API tokens support least-privilege scopes (`full`, `deploy`, `read`), optional expiration, and last-used tracking. See [RFC 0007](rfcs/0007-governance-rbac-audit.md).
 
 ## Grafana
 

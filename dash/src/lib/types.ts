@@ -1,6 +1,9 @@
 // Shapes of the API answers the dashboard reads. They follow Cloudflare's API,
 // plus Selvedge's /selvedge/ extensions.
 
+export type AccountRole = "owner" | "developer" | "viewer";
+export type TokenScope = "full" | "deploy" | "read";
+
 export type Account = {
   id: string;
   name: string;
@@ -8,6 +11,7 @@ export type Account = {
   suspended?: boolean;
   suspended_reason?: string | null;
   suspended_at?: string | null;
+  role?: AccountRole | null;
 };
 
 export type AccountUsage = {
@@ -73,7 +77,7 @@ export type User = {
 export type Me = {
   user: User | null;
   groups?: string[];
-  token: { name: string } | null;
+  token: { name: string; scope?: TokenScope | null } | null;
   admin: boolean;
   accounts: Account[];
 };
@@ -194,10 +198,13 @@ export type ContainerApp = {
 
 export type DoNamespace = { id: string; name: string; script: string; class: string; use_sqlite: boolean };
 
-export type Member = { id: string; user: User | null; email: string | null; created_on: string };
+export type Member = { id: string; role: AccountRole; user: User | null; email: string | null; created_on: string };
 export type Token = {
   id: string;
   name: string;
+  scope: TokenScope;
+  expires_at: string | null;
+  last_used_at: string | null;
   created_on: string;
   created_by: User | null;
   creator_is_member: boolean | null;
@@ -205,8 +212,24 @@ export type Token = {
 export type NewToken = {
   id: string;
   name: string;
+  scope: TokenScope;
+  expires_at: string | null;
   value: string;
   s3: { access_key_id: string; secret_access_key: string };
+};
+
+export type AuditEntry = {
+  id: string;
+  account_id: string | null;
+  actor_type: string;
+  actor_id: string;
+  actor_label: string | null;
+  method: string;
+  path: string;
+  resource: string;
+  status: number;
+  client_ip: string | null;
+  created_on: string;
 };
 
 export type TailSession = { id: string; url: string; expires_at: string };

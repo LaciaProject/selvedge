@@ -1157,6 +1157,11 @@ async fn purge_expired(db: Db) {
             Ok(n) => tracing::debug!(n, "dropped queue messages past their retention period"),
             Err(e) => tracing::warn!(error = %e, "dropping old queue messages failed"),
         }
+        match db.purge_old_audit_logs(90).await {
+            Ok(0) => {}
+            Ok(n) => tracing::debug!(n, "purged old audit logs"),
+            Err(e) => tracing::warn!(error = %e, "purging old audit logs failed"),
+        }
     }
 }
 

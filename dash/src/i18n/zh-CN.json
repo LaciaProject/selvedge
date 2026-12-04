@@ -30,6 +30,7 @@
     "optional": "（可选）",
     "page": "第 {{page}} 页",
     "previous": "上一页",
+    "refresh": "刷新",
     "remove": "移除",
     "retry": "重试",
     "save": "保存",
@@ -698,6 +699,7 @@
     "tabs": {
       "members": "成员",
       "tokens": "API Token",
+      "audit": "审计日志",
       "general": "常规",
       "danger": "删除账号"
     },
@@ -753,7 +755,8 @@
     "tabs": {
       "accounts": "账号",
       "users": "用户",
-      "zones": "Zone"
+      "zones": "Zone",
+      "audit": "审计日志"
     },
     "accounts": "账号",
     "noAccounts": "没有账号",
@@ -814,6 +817,67 @@
       "queues": "消息队列",
       "access": "Access 应用",
       "rpm": "网关速率限制（次/分钟）"
+    }
+  },
+  "governance": {
+    "role": "角色",
+    "changeRole": "修改角色",
+    "changeRoleTitle": "修改 {{name}} 的角色",
+    "roleSaved": "成员角色已更新。",
+    "roles": {
+      "owner": "所有者",
+      "developer": "开发者",
+      "viewer": "只读成员"
+    },
+    "roleHelp": "所有者可管理成员与设置；开发者可部署与运维工作负载；只读成员仅可查看资源。",
+    "scope": "权限范围",
+    "scopeHelp": "按最小权限原则选择该 Token 可执行的操作范围。",
+    "scopes": {
+      "full": "完全访问",
+      "deploy": "部署与运维",
+      "read": "仅只读"
+    },
+    "expires": "过期时间",
+    "never": "永不过期",
+    "lastUsed": "最近使用",
+    "expiryOptions": {
+      "never": "永不过期",
+      "7": "7 天",
+      "30": "30 天",
+      "90": "90 天",
+      "365": "1 年"
+    },
+    "auditTitle": "审计日志",
+    "auditHelp": "持久化记录通过控制台或 API Token 发起的控制面变更（默认保留 90 天）。",
+    "auditEmpty": "暂无审计记录",
+    "time": "时间",
+    "actor": "操作者",
+    "action": "操作",
+    "resource": "资源",
+    "status": "状态",
+    "loadMore": "加载更多",
+    "actors": {
+      "user": "用户",
+      "token": "Token",
+      "admin_token": "管理员 Token"
+    },
+    "resources": {
+      "all": "全部资源",
+      "workers": "Workers",
+      "kv": "KV",
+      "d1": "D1",
+      "r2": "R2",
+      "queues": "队列",
+      "workflows": "Workflows",
+      "containers": "容器",
+      "access": "Access",
+      "members": "成员",
+      "tokens": "Token",
+      "governance": "配额与冻结",
+      "account": "账号",
+      "zones": "Zone",
+      "users": "用户",
+      "platform": "平台"
     }
   }
 }

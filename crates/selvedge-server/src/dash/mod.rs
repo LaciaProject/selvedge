@@ -108,16 +108,20 @@ impl Dash {
         let Some(value) = self.cookie(headers, "session") else { return Ok(None) };
         Ok(match self.api.db.session(value, self.cfg.session_idle).await? {
             None => None,
-            Some(SessionOwner::Token { principal, .. }) => Some(DashCaller { principal, user: None }),
+            Some(SessionOwner::Token { id, name, principal }) => {
+                Some(DashCaller { principal, user: None, token_id: Some(id), token_name: Some(name) })
+            }
             Some(SessionOwner::User(user)) => {
-                // Memberships are read on each request, so removing one
-                // takes effect at once.
+                // Memberships and roles are read on each request, so changes
+                // take effect at once.
                 let principal = if user.admin {
                     Principal::Admin
                 } else {
-                    Principal::User { id: user.id.clone(), accounts: self.api.db.user_accounts(&user).await? }
+                    let roles = self.api.db.user_accounts(&user).await?;
+                    let accounts = roles.keys().cloned().collect();
+                    Principal::User { id: user.id.clone(), accounts, roles }
                 };
-                Some(DashCaller { principal, user: Some(user) })
+                Some(DashCaller { principal, user: Some(user), token_id: None, token_name: None })
             }
         })
     }
@@ -626,14 +630,24 @@ async fn me(AxState(d): AxState<State>, headers: HeaderMap) -> ApiResult<Respons
         },
         _ => None,
     };
+    let token_scope = match &caller.principal {
+        Principal::Account { scope, .. } => Some(*scope),
+        _ => None,
+    };
     Ok(ok(json!({
         "user": caller.user,
         "groups": caller.user.as_ref().map(|u| u.groups.as_slice()).unwrap_or(&[]),
-        "token": token_name.map(|name| json!({ "name": name })),
+        "token": token_name.map(|name| json!({ "name": name, "scope": token_scope })),
         "admin": caller.principal == Principal::Admin,
         "accounts": accounts
             .iter()
-            .map(|a| json!({ "id": a.id, "name": a.name, "subdomain": a.subdomain }))
+            .map(|a| json!({
+                "id": a.id,
+                "name": a.name,
+                "subdomain": a.subdomain,
+                "suspended": a.suspended,
+                "role": caller.principal.role_for(&a.id),
+            }))
             .collect::<Vec<_>>(),
     })))
 }

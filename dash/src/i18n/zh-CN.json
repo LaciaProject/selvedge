@@ -367,6 +367,7 @@
       "code": "代码",
       "settings": "设置",
       "triggers": "触发器",
+      "analytics": "流量分析",
       "logs": "日志"
     },
     "currentDeployment": "当前部署",
@@ -879,5 +880,31 @@
       "users": "用户",
       "platform": "平台"
     }
+  },
+  "analytics": {
+    "title": "流量与延迟分析",
+    "description": "当前账号下所有 Worker 经网关转发的小时级请求量、错误率与响应耗时。",
+    "workerDescription": "当前 Worker 经网关转发的小时级请求量、错误率与响应耗时。",
+    "range": "时间范围",
+    "ranges": {
+      "6": "最近 6 小时",
+      "24": "最近 24 小时",
+      "168": "最近 7 天"
+    },
+    "requests": "总请求数",
+    "successRate": "成功率",
+    "errors": "错误数（4xx / 5xx）",
+    "errorSplit": "4xx: {{c4}} · 5xx: {{c5}}",
+    "avgLatency": "平均延迟",
+    "maxLatency": "峰值 {{count}} ms",
+    "ms": "{{count}} ms",
+    "rateLimited": "触发限流：{{count}}",
+    "accessDenied": "Access 拦截：{{count}}",
+    "requestsPerHour": "每小时请求分布",
+    "legendOk": "2xx / 3xx",
+    "legend4xx": "4xx",
+    "legend5xx": "5xx",
+    "empty": "暂无流量数据",
+    "emptyHelp": "经由网关访问 Worker 后，统计数据会在数秒内汇入此处。"
   }
 }

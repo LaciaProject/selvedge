@@ -6,6 +6,7 @@ import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { AnalyticsSection } from "../../components/AnalyticsSection";
 import { Crumbs } from "../../components/Crumbs";
 import { ConfirmDelete } from "../../components/dialogs";
 import { UrlTabs } from "../../components/TabbedPage";
@@ -81,6 +82,7 @@ export function Worker() {
           { value: "code", label: t("workers.tabs.code"), render: () => <Code key={script} script={script} /> },
           { value: "settings", label: t("workers.tabs.settings"), render: () => <Settings script={script} /> },
           { value: "triggers", label: t("workers.tabs.triggers"), render: () => <Triggers script={script} /> },
+          { value: "analytics", label: t("workers.tabs.analytics"), render: () => <AnalyticsSection script={script} /> },
           { value: "logs", label: t("workers.tabs.logs"), render: () => <Logs script={script} /> },
         ]}
       />

@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -185,6 +185,8 @@ struct Shared {
     governance: RwLock<selvedge_store::quotas::GatewayGovernance>,
     /// Per-account token buckets for gateway rate limiting.
     buckets: RwLock<HashMap<String, TokenBucket>>,
+    /// In-memory hourly traffic rollups flushed periodically to the API (RFC 0008).
+    analytics: Mutex<HashMap<(String, String, i64), selvedge_store::analytics::AnalyticsDelta>>,
     /// Runner addresses that passed their last health check, sorted.
     healthy: RwLock<Vec<String>>,
     /// Stopping: health checks fail, requests are still served.
@@ -240,6 +242,15 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
                 loop {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     check_runners(&probe, &cfg, &shared).await;
+                }
+            }
+        }),
+        tokio::spawn({
+            let (http, cfg, shared) = (http.clone(), cfg.clone(), shared.clone());
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    flush_analytics(&http, &cfg, &shared).await;
                 }
             }
         }),
@@ -317,6 +328,7 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
     if !drain.finish(DRAIN_LIMIT).await {
         tracing::warn!(limit = ?DRAIN_LIMIT, "requests still running after the drain limit; stopping anyway");
     }
+    flush_analytics(&http, &cfg, &shared).await;
     for t in tasks {
         t.abort();
     }
@@ -451,7 +463,7 @@ async fn handle(
         return proxy::full(StatusCode::SERVICE_UNAVAILABLE, why);
     }
     let start = std::time::Instant::now();
-    let resp = route(http, cfg, shared, peer, req, internal_listener).await;
+    let resp = route(http, cfg, shared, peer, req, internal_listener, start).await;
     crate::metrics::request("gateway", resp.status(), start.elapsed());
     resp
 }
@@ -463,6 +475,7 @@ async fn route(
     peer: SocketAddr,
     mut req: Request<Incoming>,
     internal_listener: bool,
+    start: std::time::Instant,
 ) -> Response<Body> {
     // Platform components (the API) may name the account and script directly.
     let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -543,6 +556,15 @@ async fn route(
             };
             let mut resp = proxy::full(StatusCode::FORBIDDEN, msg);
             resp.headers_mut().insert("x-selvedge-suspended", HeaderValue::from_static("1"));
+            record_analytics(
+                shared,
+                account_key,
+                &route.service,
+                resp.status(),
+                start.elapsed(),
+                false,
+                false,
+            );
             return resp;
         }
         if let Some(limit) = rpm.filter(|&n| n > 0) {
@@ -567,6 +589,15 @@ async fn route(
                         h.insert("x-ratelimit-limit", v);
                     }
                     h.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+                    record_analytics(
+                        shared,
+                        account_key,
+                        &route.service,
+                        resp.status(),
+                        start.elapsed(),
+                        true,
+                        false,
+                    );
                     return resp;
                 }
             }
@@ -654,7 +685,19 @@ async fn route(
                     headers.insert("cf-access-client-id", v);
                 }
             }
-            AccessDecision::Respond(resp) => return resp,
+            AccessDecision::Respond(resp) => {
+                let denied = matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+                record_analytics(
+                    shared,
+                    route.account_id.as_str(),
+                    &route.service,
+                    resp.status(),
+                    start.elapsed(),
+                    false,
+                    denied,
+                );
+                return resp;
+            }
         }
     }
 
@@ -678,7 +721,19 @@ async fn route(
     let healthy = shared.healthy.read().expect("poisoned").clone();
     let mut ranked = rank(route.account_id.as_str(), &healthy);
     if ranked.is_empty() {
-        return proxy::full(StatusCode::SERVICE_UNAVAILABLE, "no runners available");
+        let resp = proxy::full(StatusCode::SERVICE_UNAVAILABLE, "no runners available");
+        if !internal {
+            record_analytics(
+                shared,
+                route.account_id.as_str(),
+                &route.service,
+                resp.status(),
+                start.elapsed(),
+                false,
+                false,
+            );
+        }
+        return resp;
     }
     // Spread over the account's set; the rest of the ranking is the fallback.
     let set = cfg.replicas.clamp(1, ranked.len());
@@ -698,12 +753,35 @@ async fn route(
                         h.insert("x-ratelimit-remaining", v);
                     }
                 }
+                if !internal {
+                    record_analytics(
+                        shared,
+                        route.account_id.as_str(),
+                        &route.service,
+                        r.status(),
+                        start.elapsed(),
+                        false,
+                        false,
+                    );
+                }
                 return r;
             }
             Err(proxy::Failed::Sent(e)) => {
                 crate::metrics::GATEWAY_RUNNER_ERRORS.inc(&["failed"]);
                 tracing::warn!(runner = %addr, error = %e, "runner request failed");
-                return proxy::full(StatusCode::BAD_GATEWAY, "Worker unavailable");
+                let resp = proxy::full(StatusCode::BAD_GATEWAY, "Worker unavailable");
+                if !internal {
+                    record_analytics(
+                        shared,
+                        route.account_id.as_str(),
+                        &route.service,
+                        resp.status(),
+                        start.elapsed(),
+                        false,
+                        false,
+                    );
+                }
+                return resp;
             }
             Err(proxy::Failed::NotSent(r, e)) => {
                 crate::metrics::GATEWAY_RUNNER_ERRORS.inc(&["unreachable"]);
@@ -713,7 +791,76 @@ async fn route(
             }
         }
     }
-    proxy::full(StatusCode::SERVICE_UNAVAILABLE, "no runners reachable")
+    let resp = proxy::full(StatusCode::SERVICE_UNAVAILABLE, "no runners reachable");
+    if !internal {
+        record_analytics(
+            shared,
+            route.account_id.as_str(),
+            &route.service,
+            resp.status(),
+            start.elapsed(),
+            false,
+            false,
+        );
+    }
+    resp
+}
+
+const ANALYTICS_MAX_KEYS: usize = 10_000;
+
+fn record_analytics(
+    shared: &Shared,
+    account_id: &str,
+    script_name: &str,
+    status: StatusCode,
+    took: Duration,
+    rate_limited: bool,
+    access_denied: bool,
+) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let hour = selvedge_store::analytics::floor_hour_unix(now_secs);
+    let key = (account_id.to_owned(), script_name.to_owned(), hour);
+    let mut map = shared.analytics.lock().expect("poisoned");
+    if !map.contains_key(&key) && map.len() >= ANALYTICS_MAX_KEYS {
+        return;
+    }
+    let entry = map.entry(key).or_insert_with(|| selvedge_store::analytics::AnalyticsDelta {
+        account_id: account_id.to_owned(),
+        script_name: script_name.to_owned(),
+        bucket_hour_unix: hour,
+        ..Default::default()
+    });
+    entry.record(status.as_u16(), took.as_millis() as i64, rate_limited, access_denied);
+}
+
+async fn flush_analytics(http: &reqwest::Client, cfg: &GatewayConfig, shared: &Shared) {
+    let batch: Vec<selvedge_store::analytics::AnalyticsDelta> = {
+        let mut map = shared.analytics.lock().expect("poisoned");
+        if map.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *map).into_values().collect()
+    };
+    let resp = http
+        .post(format!("{}/internal/v1/analytics", cfg.api_url))
+        .bearer_auth(&cfg.internal_token)
+        .json(&batch)
+        .send()
+        .await;
+    if let Err(e) = resp.and_then(|r| r.error_for_status().map(|_| ())) {
+        tracing::warn!(error = %format!("{e:#}"), count = batch.len(), "flushing gateway analytics failed; retaining batch");
+        let mut map = shared.analytics.lock().expect("poisoned");
+        for d in batch {
+            let key = (d.account_id.clone(), d.script_name.clone(), d.bucket_hour_unix);
+            if !map.contains_key(&key) && map.len() >= ANALYTICS_MAX_KEYS {
+                break;
+            }
+            map.entry(key).and_modify(|cur| cur.merge_from(&d)).or_insert(d);
+        }
+    }
 }
 
 // ---- Selvedge Access enforcement (RFC 0005) ----

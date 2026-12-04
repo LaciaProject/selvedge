@@ -16,6 +16,7 @@ use crate::error::{ApiError, ApiResult};
 pub fn routes() -> Router<State> {
     Router::new()
         .route("/internal/v1/routes", get(routes_table))
+        .route("/internal/v1/analytics", post(ingest_analytics))
         .route("/internal/v1/access/service-jwt", post(access_service_jwt))
         .route("/internal/v1/accounts/{account}/generation", get(generation))
         .route("/internal/v1/generations", get(generations))
@@ -62,6 +63,19 @@ async fn routes_table(
         return Ok((StatusCode::NOT_MODIFIED, [("etag", etag)]).into_response());
     }
     Ok(([("etag", etag), ("content-type", "application/json".to_owned())], body).into_response())
+}
+
+/// Receives periodic per-account, per-script rollup batches from gateways (RFC 0008).
+async fn ingest_analytics(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Json(batch): Json<Vec<selvedge_store::analytics::AnalyticsDelta>>,
+) -> ApiResult<Response> {
+    if batch.len() > 10_000 {
+        return Err(ApiError::bad_request("analytics batch exceeds maximum size"));
+    }
+    state.db.ingest_analytics(&batch).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(serde::Deserialize)]

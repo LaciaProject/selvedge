@@ -297,6 +297,41 @@ pub struct SigningKeyRow {
     pub created_at: String,
 }
 
+/// Recorded Access authentication / authorization event (RFC 0010).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessAuthLog {
+    pub id: String,
+    pub account_id: String,
+    pub app_id: Option<String>,
+    pub app_name: String,
+    pub domain: String,
+    pub event_type: String,
+    pub outcome: String,
+    pub user_email: Option<String>,
+    pub idp_id: Option<String>,
+    pub service_token_id: Option<String>,
+    pub policy_name: Option<String>,
+    pub client_ip: Option<String>,
+    pub country: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessAuthLogInput {
+    pub account_id: String,
+    pub app_id: Option<String>,
+    pub app_name: String,
+    pub domain: String,
+    pub event_type: String,
+    pub outcome: String,
+    pub user_email: Option<String>,
+    pub idp_id: Option<String>,
+    pub service_token_id: Option<String>,
+    pub policy_name: Option<String>,
+    pub client_ip: Option<String>,
+    pub country: Option<String>,
+}
+
 /// Normalizes and validates an Access application `domain` (`host` or `host/path`).
 /// Strips optional `http(s)://` scheme and trailing slashes, lowercases host.
 pub fn normalize_domain(raw: &str) -> Result<String> {
@@ -1303,6 +1338,124 @@ impl Db {
             .execute("UPDATE access_service_tokens SET last_seen_at = now() WHERE id = $1", &[&token_id])
             .await?;
         Ok(())
+    }
+
+    // ---- Access App Launcher & Auth Logs (RFC 0010) ----
+
+    /// Enabled applications marked visible in the App Launcher for the given accounts
+    /// (`None` returns visible apps across all accounts, for platform admins).
+    pub async fn list_launcher_access_apps(&self, account_ids: Option<&[String]>) -> Result<Vec<AccessApp>> {
+        let client = self.client().await?;
+        let app_rows = match account_ids {
+            None => {
+                client
+                    .query(
+                        &format!(
+                            "SELECT {APP_SELECT} FROM access_apps
+                             WHERE enabled = TRUE AND app_launcher_visible = TRUE
+                             ORDER BY name ASC, domain ASC"
+                        ),
+                        &[],
+                    )
+                    .await?
+            }
+            Some([]) => return Ok(Vec::new()),
+            Some(ids) => {
+                client
+                    .query(
+                        &format!(
+                            "SELECT {APP_SELECT} FROM access_apps
+                             WHERE enabled = TRUE AND app_launcher_visible = TRUE AND account_id = ANY($1)
+                             ORDER BY name ASC, domain ASC"
+                        ),
+                        &[&ids],
+                    )
+                    .await?
+            }
+        };
+        assemble_apps(app_rows, Vec::new())
+    }
+
+    /// Batch-inserts Access authentication/authorization log events and prunes entries older than 90 days.
+    pub async fn insert_access_auth_logs(&self, entries: &[AccessAuthLogInput]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        for e in entries {
+            let id = HexId::random().as_str().to_owned();
+            tx.execute(
+                "INSERT INTO access_auth_logs (
+                    id, account_id, app_id, app_name, domain, event_type, outcome,
+                    user_email, idp_id, service_token_id, policy_name, client_ip, country
+                 )
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+                 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = $2)",
+                &[
+                    &id,
+                    &e.account_id,
+                    &e.app_id,
+                    &e.app_name,
+                    &e.domain,
+                    &e.event_type,
+                    &e.outcome,
+                    &e.user_email,
+                    &e.idp_id,
+                    &e.service_token_id,
+                    &e.policy_name,
+                    &e.client_ip,
+                    &e.country,
+                ],
+            )
+            .await?;
+        }
+        tx.execute("DELETE FROM access_auth_logs WHERE created_at < now() - interval '90 days'", &[]).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_access_auth_logs(
+        &self,
+        account: &AccountId,
+        app_id: Option<&str>,
+        outcome: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AccessAuthLog>> {
+        let limit = limit.clamp(1, 200);
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, account_id, app_id, app_name, domain, event_type, outcome,
+                        user_email, idp_id, service_token_id, policy_name, client_ip, country, created_at
+                 FROM access_auth_logs
+                 WHERE account_id = $1
+                   AND ($2::text IS NULL OR app_id = $2)
+                   AND ($3::text IS NULL OR outcome = $3)
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT $4",
+                &[&account.as_str(), &app_id, &outcome, &limit],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AccessAuthLog {
+                id: r.get(0),
+                account_id: r.get(1),
+                app_id: r.get(2),
+                app_name: r.get(3),
+                domain: r.get(4),
+                event_type: r.get(5),
+                outcome: r.get(6),
+                user_email: r.get(7),
+                idp_id: r.get(8),
+                service_token_id: r.get(9),
+                policy_name: r.get(10),
+                client_ip: r.get(11),
+                country: r.get(12),
+                created_at: rfc3339(r.get(13)),
+            })
+            .collect())
     }
 }
 

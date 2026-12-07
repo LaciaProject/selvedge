@@ -15,7 +15,7 @@ compatibility date later than that release supports is lowered to the newest one
 | Service-worker syntax | Not supported | Rejected on upload |
 | Compatibility dates and flags | Supported | Passed to workerd as given, except flags that are experimental in workerd (`unsafe_module`, `rtti_api`, ...), which uploads may not use; Cloudflare does not offer them either |
 | Outbound `fetch()` and `connect()` | Supported | Public addresses only; private, loopback and link-local addresses are refused |
-| `request.cf` | Partial | `httpProtocol`; `colo` if the operator names the site (`--colo`); and fields the load balancer's headers carry, mapped with `--cf-header field=header` (Helm `gateway.cfHeaders`, needs `trustForwarded`): `country`, `city`, `continent`, `region`, `regionCode`, `postalCode`, `metroCode`, `timezone`, `latitude`, `longitude`, `asn`, `asOrganization`, `tlsVersion`, `tlsCipher`, `clientTcpRtt`, with `isEUCountry` derived from `country`. Selvedge has no geo database of its own. Clients cannot set it |
+| `request.cf` | Partial | `httpProtocol`; `colo` if the operator names the site (`--colo`); built-in zero-dependency MaxMind DB (`.mmdb`) lookup via `--geoip-db` / `SELVEDGE_GEOIP_DB` (Helm `gateway.geoipDb`) for GeoLite2-Country/City/ASN & DB-IP databases; and fields mapped from trusted load balancer headers via `--cf-header field=header` (Helm `gateway.cfHeaders`, overrides GeoIP when both are set): `country`, `city`, `continent`, `region`, `regionCode`, `postalCode`, `metroCode`, `timezone`, `latitude`, `longitude`, `asn`, `asOrganization`, `tlsVersion`, `tlsCipher`, `clientTcpRtt`, with `isEUCountry` derived from `country`. Clients cannot spoof it |
 | Per-request CPU time limit (error 1102) | Different | Limits apply to the account's process (cgroup). A request stuck in a loop blocks every Worker of the account until the agent's health probe has failed for `--hang-timeout` (30 s); the agent then kills the process, which also fails the account's other in-flight requests |
 
 ## Bindings
@@ -69,6 +69,10 @@ Differences:
 - Parts of a multipart upload other than the last must be at least 5 MiB; R2's rule that they all be
   the same size is not enforced.
 
+### CORS rules
+
+`GET/PUT/DELETE /client/v4/accounts/{id}/r2/buckets/{bucket}/cors` (`wrangler r2 bucket cors`) and S3 XML CORS (`GET/PUT/DELETE /<bucket>?cors`) are supported. Browser `OPTIONS` preflight requests work without credentials on both the S3 presigned-upload endpoint and public bucket URLs (`r2.dev` / custom domains), and matching actual responses include `Access-Control-Allow-Origin`, `Access-Control-Expose-Headers`, and `Vary`.
+
 ### Lifecycle rules
 
 `wrangler r2 bucket lifecycle add|list|remove|set` work. A rule deletes objects under its prefix
@@ -117,7 +121,7 @@ access key is the SHA-256 (hex) of the token's value. Creating a token returns b
 virtual-hosted addressing (`<bucket>.<domain>`, the SDKs' default) works once the operator sets the
 endpoint's domain (`SELVEDGE_R2_S3_DOMAIN`; Helm `data.r2S3.domain`) and points `*.<domain>` at it.
 
-Supported: ListBuckets, CreateBucket, HeadBucket, DeleteBucket and GetBucketLocation; PutObject,
+Supported: ListBuckets, CreateBucket, HeadBucket, DeleteBucket, GetBucketLocation, and Get/Put/DeleteBucketCors (`?cors` plus unsigned `OPTIONS` preflight); PutObject,
 GetObject (ranges, `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`),
 HeadObject, DeleteObject, DeleteObjects and CopyObject; conditional writes (`If-Match`,
 `If-None-Match: *`); ListObjects and ListObjectsV2; multipart uploads (create, upload part,
@@ -129,7 +133,7 @@ Differences:
 
 - The signatures of individual `aws-chunked` chunks and trailing checksums are not checked; the
   request's signature and the object's MD5 are.
-- Object tagging, ACLs, versioning, lifecycle rules, CORS and bucket policies are not available.
+- Object tagging, ACLs, versioning, lifecycle rules (via S3 XML) and bucket policies are not available.
   ListMultipartUploads answers an empty list.
 - The secret access key is the hash the API stores to check the token, so whoever can read the
   database can use the S3 API as that token. Cloudflare's model has the same property.

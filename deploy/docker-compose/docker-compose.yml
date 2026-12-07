@@ -1,0 +1,134 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: selvedge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-selvedge}
+      POSTGRES_DB: selvedge
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U selvedge -d selvedge"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.50
+    restart: unless-stopped
+    command:
+      - server
+      - -s3
+      - -dir=/data
+      - -master.volumeSizeLimitMB=128
+      - -volume.max=20
+    volumes:
+      - seaweedfs_data:/data
+
+  bootstrap:
+    image: curlimages/curl:8.12.1
+    user: "0:0"
+    restart: "no"
+    depends_on:
+      - seaweedfs
+    volumes:
+      - selvedge_state:/var/lib/selvedge
+    entrypoint:
+      - sh
+      - -eu
+      - -c
+      - |
+        chown -R 65532:65532 /var/lib/selvedge
+        for i in $$(seq 1 60); do
+          if curl -s -o /dev/null http://seaweedfs:8333/; then
+            break
+          fi
+          sleep 1
+        done
+        curl -sf -X PUT http://seaweedfs:8333/selvedge >/dev/null || true
+        curl -sf -X PUT http://seaweedfs:8333/selvedge-do >/dev/null || true
+
+  selvedge:
+    image: ${SELVEDGE_IMAGE:-ghcr.io/laciaproject/selvedge:latest}
+    restart: unless-stopped
+    command: ["all"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+    environment:
+      SELVEDGE_DATABASE_URL: postgres://selvedge:${POSTGRES_PASSWORD:-selvedge}@postgres:5432/selvedge
+      SELVEDGE_BLOB_URL: s3://selvedge/blobs
+      SELVEDGE_DO_BUCKET: s3://selvedge-do
+      AWS_ENDPOINT_URL: http://seaweedfs:8333
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: selvedge
+      AWS_SECRET_ACCESS_KEY: selvedge
+      AWS_ALLOW_HTTP: "true"
+
+      SELVEDGE_MASTER_KEY: ${SELVEDGE_MASTER_KEY:?Set SELVEDGE_MASTER_KEY (64 hex chars) in .env}
+      SELVEDGE_INTERNAL_TOKEN: ${SELVEDGE_INTERNAL_TOKEN:?Set SELVEDGE_INTERNAL_TOKEN in .env}
+      SELVEDGE_ADMIN_TOKEN: ${SELVEDGE_ADMIN_TOKEN:?Set SELVEDGE_ADMIN_TOKEN in .env}
+
+      SELVEDGE_API_LISTEN: 0.0.0.0:8787
+      SELVEDGE_DASH_LISTEN: 0.0.0.0:8785
+      SELVEDGE_DASH_URL: ${SELVEDGE_SCHEME:-http}://${DASH_HOST:-dash.localhost}
+      SELVEDGE_DASH_TOKEN_LOGIN: ${SELVEDGE_DASH_TOKEN_LOGIN:-true}
+      SELVEDGE_DASH_AUTO_CREATE_ACCOUNT: ${SELVEDGE_DASH_AUTO_CREATE_ACCOUNT:-true}
+      SELVEDGE_R2_S3_LISTEN: 0.0.0.0:8790
+      SELVEDGE_R2_S3_DOMAIN: ${S3_HOST:-s3.localhost}
+      SELVEDGE_R2_DEV_ZONE: ${R2_DEV_ZONE:-r2.localhost}
+      SELVEDGE_WORKERS_DEV_ZONE: ${WORKERS_DEV_ZONE:-workers.localhost}
+      SELVEDGE_GATEWAY_LISTEN: 0.0.0.0:8080
+      SELVEDGE_TRUST_FORWARDED: "true"
+      SELVEDGE_COLO: ${SELVEDGE_COLO:-local}
+      SELVEDGE_GEOIP_DB: ${SELVEDGE_GEOIP_DB:-}
+
+      # Optional OIDC SSO configuration (leave empty for API-token login)
+      SELVEDGE_OIDC_ISSUER: ${SELVEDGE_OIDC_ISSUER:-}
+      SELVEDGE_OIDC_CLIENT_ID: ${SELVEDGE_OIDC_CLIENT_ID:-}
+      SELVEDGE_OIDC_CLIENT_SECRET: ${SELVEDGE_OIDC_CLIENT_SECRET:-}
+      SELVEDGE_OIDC_NAME: ${SELVEDGE_OIDC_NAME:-SSO}
+      SELVEDGE_OIDC_ADMIN_EMAILS: ${SELVEDGE_OIDC_ADMIN_EMAILS:-}
+      SELVEDGE_OIDC_ADMIN_GROUPS: ${SELVEDGE_OIDC_ADMIN_GROUPS:-}
+    volumes:
+      - selvedge_state:/var/lib/selvedge
+      # Uncomment after placing MaxMind GeoLite2 / DB-IP `.mmdb` files in ./geoip:
+      # - ./geoip:/etc/selvedge/geoip:ro
+    tmpfs:
+      - /run/selvedge:uid=65532,gid=65532
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/healthz >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 15
+
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    depends_on:
+      selvedge:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      CADDY_SCHEME: ${CADDY_SCHEME:-http://}
+      DASH_HOST: ${DASH_HOST:-dash.localhost}
+      API_HOST: ${API_HOST:-api.localhost}
+      S3_HOST: ${S3_HOST:-s3.localhost}
+      R2_DEV_ZONE: ${R2_DEV_ZONE:-r2.localhost}
+      WORKERS_DEV_ZONE: ${WORKERS_DEV_ZONE:-workers.localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  seaweedfs_data:
+  selvedge_state:
+  caddy_data:
+  caddy_config:

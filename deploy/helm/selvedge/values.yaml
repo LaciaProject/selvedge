@@ -180,6 +180,9 @@ gateway:
   cfHeaders: {}
   # request.cf.colo: a name for this site.
   colo: ""
+  # Optional MaxMind `.mmdb` file paths inside the gateway container
+  # (YAML list, e.g. ["/etc/geoip/GeoLite2-City.mmdb", "/etc/geoip/GeoLite2-ASN.mmdb"]).
+  geoipDb: []
   service:
     type: LoadBalancer
     port: 80

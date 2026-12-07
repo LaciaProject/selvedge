@@ -154,6 +154,16 @@ export type R2Object = {
 export type R2ListInfo = { cursor: string | null; is_truncated: boolean; delimited?: string[] };
 export type R2DevUrl = { domain: string; enabled: boolean };
 export type R2CustomDomain = { domain: string; enabled: boolean; zoneId: string; zoneName: string };
+export type R2CorsRule = {
+  id?: string;
+  allowed: {
+    origins: string[];
+    methods: string[];
+    headers?: string[];
+  };
+  exposeHeaders?: string[];
+  maxAgeSeconds?: number;
+};
 export type R2NotificationQueue = {
   queueId: string;
   queueName: string;
@@ -360,6 +370,23 @@ export type AccessEvalOutcome =
   | { outcome: "allow_service_token"; policy_id: string; policy_name: string }
   | { outcome: "deny"; policy_id: string | null; policy_name: string | null; reason: string }
   | { outcome: "unauthenticated" };
+
+export type AccessAuthLog = {
+  id: string;
+  account_id: string;
+  app_id: string | null;
+  app_name: string;
+  domain: string;
+  event_type: string;
+  outcome: string;
+  user_email: string | null;
+  idp_id: string | null;
+  service_token_id: string | null;
+  policy_name: string | null;
+  client_ip: string | null;
+  country: string | null;
+  created_at: string;
+};
 
 export type AnalyticsTotals = {
   requests: number;

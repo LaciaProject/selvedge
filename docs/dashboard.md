@@ -6,7 +6,9 @@ components ([Kumo](https://github.com/cloudflare/kumo)). It shows and manages wh
 - Workers: versions, deployments, traffic splits, bindings, secrets, routes, custom domains, Cron
   Triggers and live logs;
 - storage: KV keys and values, a D1 SQL console with import and export, and an R2 object browser
-  with public access, custom domains, lifecycle rules and event notifications;
+  with public access, custom domains, CORS rules, lifecycle rules and event notifications;
+- Zero Trust Access: multi-domain applications, reusable policies, Access Groups, custom OAuth/OIDC
+  Identity Providers, Service Tokens, Authentication Logs and the `/auth/access/launcher` App Launcher;
 - Queues, Workflows, Durable Objects and Containers;
 - an account's members and API tokens.
 
@@ -142,7 +144,10 @@ can call them too.
 | `GET/POST /accounts/{id}/access/groups`, `GET/PUT/DELETE …/groups/{group}` | Manage reusable Access Groups referenceable from policies (`access_group`, RFC 0009) |
 | `GET/POST /accounts/{id}/access/identity_providers`, `GET/PUT/DELETE …/identity_providers/{idp}` | Manage tenant-owned OIDC, OAuth 2.0, GitHub and Google OAuth clients with encrypted secrets (RFC 0009) |
 | `GET/POST /accounts/{id}/access/service_tokens`, `DELETE …/{token}` | Manage Access Service Tokens (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) |
+| `GET /accounts/{id}/access/logs` | Query persisted Access gateway and login authentication logs (`app_id`, `outcome`, `limit`, RFC 0010) |
+| `GET /auth/access/launcher` | App Launcher HTML portal listing all visible, enabled Access applications for the signed-in user (RFC 0010) |
 | `GET /accounts/{id}/access/certs`, `POST /accounts/{id}/access/keys/rotate` | Public EdDSA (Ed25519) JWKS and zero-downtime signing key rotation |
+| `GET/PUT/DELETE /accounts/{id}/r2/buckets/{bucket}/cors` | Manage R2 bucket CORS policy (enforced on S3 presigned uploads and public buckets, RFC 0010) |
 | `GET /selvedge/users`, `DELETE /selvedge/users/{user}` | People who have logged in (admins) |
 | `DELETE /accounts/{id}` | Delete an account and everything recorded for it (admins) |
 | `GET /accounts/{id}/r2/buckets/{bucket}/objects` | List objects, with `prefix`, `delimiter`, `cursor` and `per_page`, as Cloudflare does |

@@ -553,6 +553,9 @@ struct GatewayArgs {
     /// request.cf.colo: a name for this site.
     #[arg(long, env = "SELVEDGE_COLO")]
     colo: Option<String>,
+    /// Optional MaxMind `.mmdb` databases (City/Country/ASN) for built-in GeoIP enrichment.
+    #[arg(long = "geoip-db", env = "SELVEDGE_GEOIP_DB", value_delimiter = ',')]
+    geoip_dbs: Vec<PathBuf>,
     /// Seconds to keep serving, unhealthy, after SIGTERM before draining.
     #[arg(long, env = "SELVEDGE_DRAIN_DELAY", default_value_t = 5)]
     drain_delay: u64,
@@ -571,6 +574,15 @@ struct AllArgs {
     r2_s3_listen: Option<SocketAddr>,
     #[arg(long, env = "SELVEDGE_GATEWAY_LISTEN", default_value = "0.0.0.0:8080")]
     gateway_listen: SocketAddr,
+    /// Trust X-Forwarded-For/-Proto from a reverse proxy (e.g. Caddy / Nginx) in front.
+    #[arg(long, env = "SELVEDGE_TRUST_FORWARDED")]
+    trust_forwarded: bool,
+    /// Optional MaxMind `.mmdb` databases (City/Country/ASN) for built-in GeoIP enrichment.
+    #[arg(long = "geoip-db", env = "SELVEDGE_GEOIP_DB", value_delimiter = ',')]
+    geoip_dbs: Vec<PathBuf>,
+    /// request.cf.colo: a name for this site.
+    #[arg(long, env = "SELVEDGE_COLO")]
+    colo: Option<String>,
     #[arg(long, env = "SELVEDGE_WORKERD", default_value = "workerd")]
     workerd: PathBuf,
     #[arg(long, env = "SELVEDGE_STATE_DIR", default_value = "/var/lib/selvedge")]
@@ -1078,6 +1090,7 @@ async fn main() -> Result<()> {
                         h
                     },
                     colo: args.colo.filter(|c| !c.is_empty()),
+                    geoip_dbs: args.geoip_dbs.into_iter().filter(|p| !p.as_os_str().is_empty()).collect(),
                     drain_delay: std::time::Duration::from_secs(args.drain_delay),
                 },
                 shutdown_signal(),
@@ -1329,9 +1342,10 @@ async fn run_all(mut args: AllArgs) -> Result<()> {
             internal_token: token,
             runners: Runners::Static(vec![loopback(args.agent_listen).to_string()]),
             replicas: 1,
-            trust_forwarded: false,
+            trust_forwarded: args.trust_forwarded,
             cf_headers: vec![],
-            colo: None,
+            colo: args.colo.filter(|c| !c.is_empty()),
+            geoip_dbs: args.geoip_dbs.into_iter().filter(|p| !p.as_os_str().is_empty()).collect(),
             // One process: nothing in front of it to move away first.
             drain_delay: std::time::Duration::ZERO,
         },

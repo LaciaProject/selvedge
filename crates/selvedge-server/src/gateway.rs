@@ -51,6 +51,8 @@ pub struct GatewayConfig {
     pub cf_headers: Vec<(String, String)>,
     /// `request.cf.colo`: a name for this site.
     pub colo: Option<String>,
+    /// Optional MaxMind `.mmdb` databases (City/Country/ASN) for built-in GeoIP (RFC 0010).
+    pub geoip_dbs: Vec<std::path::PathBuf>,
     /// After SIGTERM, how long to keep serving while health checks fail, so
     /// that kube-proxy and load balancers stop sending new connections first.
     pub drain_delay: Duration,
@@ -110,13 +112,57 @@ pub fn parse_cf_headers(pairs: &[String]) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
-/// `request.cf` for a request: the protocol, the configured `colo`, and the
-/// fields the load balancer's headers carry.
-fn request_cf(cfg: &GatewayConfig, version: http::Version, headers: &http::HeaderMap) -> serde_json::Value {
+/// `request.cf` for a request: the protocol, the configured `colo`, optional
+/// built-in MaxMind GeoIP fields, and the fields the load balancer's headers
+/// carry (`--cf-header`, which take precedence over GeoIP).
+fn request_cf(
+    cfg: &GatewayConfig,
+    geoip: &crate::geoip::GeoIp,
+    client_ip: Option<std::net::IpAddr>,
+    version: http::Version,
+    headers: &http::HeaderMap,
+) -> serde_json::Value {
     let mut cf = serde_json::Map::new();
     cf.insert("httpProtocol".into(), format!("{version:?}").into());
     if let Some(colo) = &cfg.colo {
         cf.insert("colo".into(), colo.clone().into());
+    }
+    if let Some(ip) = client_ip
+        && let Some(geo) = geoip.lookup(ip)
+    {
+        if let Some(v) = geo.country {
+            cf.insert("country".into(), v.into());
+        }
+        if let Some(v) = geo.continent {
+            cf.insert("continent".into(), v.into());
+        }
+        if let Some(v) = geo.city {
+            cf.insert("city".into(), v.into());
+        }
+        if let Some(v) = geo.region {
+            cf.insert("region".into(), v.into());
+        }
+        if let Some(v) = geo.region_code {
+            cf.insert("regionCode".into(), v.into());
+        }
+        if let Some(v) = geo.postal_code {
+            cf.insert("postalCode".into(), v.into());
+        }
+        if let Some(v) = geo.timezone {
+            cf.insert("timezone".into(), v.into());
+        }
+        if let Some(v) = geo.latitude {
+            cf.insert("latitude".into(), v.into());
+        }
+        if let Some(v) = geo.longitude {
+            cf.insert("longitude".into(), v.into());
+        }
+        if let Some(v) = geo.asn {
+            cf.insert("asn".into(), v.into());
+        }
+        if let Some(v) = geo.as_organization {
+            cf.insert("asOrganization".into(), v.into());
+        }
     }
     for (field, header) in &cfg.cf_headers {
         let Some(v) = headers.get(header).and_then(|v| v.to_str().ok()).map(str::trim) else { continue };
@@ -187,6 +233,10 @@ struct Shared {
     buckets: RwLock<HashMap<String, TokenBucket>>,
     /// In-memory hourly traffic rollups flushed periodically to the API (RFC 0008).
     analytics: Mutex<HashMap<(String, String, i64), selvedge_store::analytics::AnalyticsDelta>>,
+    /// Bounded buffer of Access enforcement log events flushed periodically to the API (RFC 0010).
+    access_logs: Mutex<Vec<selvedge_store::access::AccessAuthLogInput>>,
+    /// Optional built-in MaxMind GeoIP lookup tables (RFC 0010).
+    geoip: crate::geoip::GeoIp,
     /// Runner addresses that passed their last health check, sorted.
     healthy: RwLock<Vec<String>>,
     /// Stopping: health checks fail, requests are still served.
@@ -209,8 +259,15 @@ impl Shared {
 }
 
 pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+    let geoip = if cfg.geoip_dbs.is_empty() {
+        crate::geoip::GeoIp::default()
+    } else {
+        let g = crate::geoip::GeoIp::load_paths(&cfg.geoip_dbs)?;
+        tracing::info!(count = cfg.geoip_dbs.len(), "loaded MaxMind GeoIP databases");
+        g
+    };
     let cfg = Arc::new(cfg);
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared { geoip, ..Shared::default() });
     use crate::tls::Role;
     let http = crate::tls::reqwest(reqwest::Client::builder(), &[Role::Api])
         .timeout(Duration::from_secs(5))
@@ -251,6 +308,7 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
                 loop {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     flush_analytics(&http, &cfg, &shared).await;
+                    flush_access_logs(&http, &cfg, &shared).await;
                 }
             }
         }),
@@ -642,7 +700,8 @@ async fn route(
         headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
     }
     let proto = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("http").to_owned();
-    let cf_val = request_cf(cfg, version, headers);
+    let parsed_ip = client_ip.parse::<std::net::IpAddr>().ok();
+    let cf_val = request_cf(cfg, &shared.geoip, parsed_ip, version, headers);
 
     // Enforce Selvedge Access policies on external requests (RFC 0005).
     if !internal && let Some(host) = req_host.as_deref() {
@@ -807,6 +866,39 @@ async fn route(
 }
 
 const ANALYTICS_MAX_KEYS: usize = 10_000;
+const ACCESS_LOG_MAX_BUFFERED: usize = 2_000;
+
+fn record_access_log(shared: &Shared, entry: selvedge_store::access::AccessAuthLogInput) {
+    let mut buf = shared.access_logs.lock().expect("poisoned");
+    if buf.len() >= ACCESS_LOG_MAX_BUFFERED {
+        let drop_n = buf.len() - ACCESS_LOG_MAX_BUFFERED + 1;
+        buf.drain(..drop_n);
+    }
+    buf.push(entry);
+}
+
+async fn flush_access_logs(http: &reqwest::Client, cfg: &GatewayConfig, shared: &Shared) {
+    let batch = {
+        let mut buf = shared.access_logs.lock().expect("poisoned");
+        if buf.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *buf)
+    };
+    let resp = http
+        .post(format!("{}/internal/v1/access/logs", cfg.api_url))
+        .bearer_auth(&cfg.internal_token)
+        .json(&batch)
+        .send()
+        .await;
+    if let Err(e) = resp.and_then(|r| r.error_for_status().map(|_| ())) {
+        tracing::warn!(
+            error = %format!("{e:#}"),
+            count = batch.len(),
+            "flushing gateway access logs failed; dropping batch"
+        );
+    }
+}
 
 fn record_analytics(
     shared: &Shared,
@@ -1037,7 +1129,7 @@ async fn enforce_access(
     let now = crate::access::unix_now();
 
     // 1. Bypass policies require no identity.
-    if let crate::access::EvalOutcome::Bypass { .. } = crate::access::evaluate_app(
+    if let crate::access::EvalOutcome::Bypass { policy_name, .. } = crate::access::evaluate_app(
         app,
         &crate::access::EvalContext {
             client_ip,
@@ -1047,6 +1139,23 @@ async fn enforce_access(
             groups_table: &access.groups,
         },
     ) {
+        record_access_log(
+            shared,
+            selvedge_store::access::AccessAuthLogInput {
+                account_id: app.account_id.clone(),
+                app_id: Some(app.id.clone()),
+                app_name: app.name.clone(),
+                domain: app.domain.clone(),
+                event_type: "gateway".into(),
+                outcome: "bypass".into(),
+                user_email: None,
+                idp_id: None,
+                service_token_id: None,
+                policy_name: Some(policy_name),
+                client_ip: Some(req.client_ip.to_owned()),
+                country: req.country.map(str::to_owned),
+            },
+        );
         return AccessDecision::Allow(InjectedAccessHeaders::default());
     }
 
@@ -1055,6 +1164,23 @@ async fn enforce_access(
         let Some(tok) =
             crate::access::verify_service_token(&access.service_tokens, &app.account_id, cid, csec, now)
         else {
+            record_access_log(
+                shared,
+                selvedge_store::access::AccessAuthLogInput {
+                    account_id: app.account_id.clone(),
+                    app_id: Some(app.id.clone()),
+                    app_name: app.name.clone(),
+                    domain: app.domain.clone(),
+                    event_type: "service_token".into(),
+                    outcome: "deny".into(),
+                    user_email: None,
+                    idp_id: None,
+                    service_token_id: Some(cid.to_owned()),
+                    policy_name: None,
+                    client_ip: Some(req.client_ip.to_owned()),
+                    country: req.country.map(str::to_owned),
+                },
+            );
             return AccessDecision::Respond(json_response(
                 StatusCode::FORBIDDEN,
                 serde_json::json!({
@@ -1073,7 +1199,24 @@ async fn enforce_access(
                 groups_table: &access.groups,
             },
         ) {
-            crate::access::EvalOutcome::AllowServiceToken { .. } => {
+            crate::access::EvalOutcome::AllowServiceToken { policy_name, .. } => {
+                record_access_log(
+                    shared,
+                    selvedge_store::access::AccessAuthLogInput {
+                        account_id: app.account_id.clone(),
+                        app_id: Some(app.id.clone()),
+                        app_name: app.name.clone(),
+                        domain: app.domain.clone(),
+                        event_type: "service_token".into(),
+                        outcome: "service_token".into(),
+                        user_email: None,
+                        idp_id: None,
+                        service_token_id: Some(tok.id.clone()),
+                        policy_name: Some(policy_name),
+                        client_ip: Some(req.client_ip.to_owned()),
+                        country: req.country.map(str::to_owned),
+                    },
+                );
                 let jwt = fetch_service_jwt(http, cfg, shared, app, tok, now).await;
                 AccessDecision::Allow(InjectedAccessHeaders {
                     jwt,
@@ -1081,10 +1224,29 @@ async fn enforce_access(
                     client_id: Some(tok.client_id.clone()),
                 })
             }
-            crate::access::EvalOutcome::Deny { reason, .. } => AccessDecision::Respond(json_response(
-                StatusCode::FORBIDDEN,
-                serde_json::json!({ "error": "access_denied", "message": reason }),
-            )),
+            crate::access::EvalOutcome::Deny { reason, policy_name, .. } => {
+                record_access_log(
+                    shared,
+                    selvedge_store::access::AccessAuthLogInput {
+                        account_id: app.account_id.clone(),
+                        app_id: Some(app.id.clone()),
+                        app_name: app.name.clone(),
+                        domain: app.domain.clone(),
+                        event_type: "service_token".into(),
+                        outcome: "deny".into(),
+                        user_email: None,
+                        idp_id: None,
+                        service_token_id: Some(tok.id.clone()),
+                        policy_name,
+                        client_ip: Some(req.client_ip.to_owned()),
+                        country: req.country.map(str::to_owned),
+                    },
+                );
+                AccessDecision::Respond(json_response(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({ "error": "access_denied", "message": reason }),
+                ))
+            }
             _ => AccessDecision::Respond(json_response(
                 StatusCode::FORBIDDEN,
                 serde_json::json!({ "error": "access_denied", "message": "Service token not permitted" }),
@@ -1110,15 +1272,53 @@ async fn enforce_access(
                 groups_table: &access.groups,
             },
         ) {
-            crate::access::EvalOutcome::AllowUser { .. } => AccessDecision::Allow(InjectedAccessHeaders {
-                jwt: Some(raw_jwt.to_owned()),
-                email: claims.email,
-                client_id: None,
-            }),
-            crate::access::EvalOutcome::Deny { reason, .. } => AccessDecision::Respond(json_response(
-                StatusCode::FORBIDDEN,
-                serde_json::json!({ "error": "access_denied", "message": reason }),
-            )),
+            crate::access::EvalOutcome::AllowUser { policy_name, .. } => {
+                record_access_log(
+                    shared,
+                    selvedge_store::access::AccessAuthLogInput {
+                        account_id: app.account_id.clone(),
+                        app_id: Some(app.id.clone()),
+                        app_name: app.name.clone(),
+                        domain: app.domain.clone(),
+                        event_type: "gateway".into(),
+                        outcome: "allow".into(),
+                        user_email: claims.email.clone(),
+                        idp_id: claims.idp_id.clone(),
+                        service_token_id: None,
+                        policy_name: Some(policy_name),
+                        client_ip: Some(req.client_ip.to_owned()),
+                        country: req.country.map(str::to_owned),
+                    },
+                );
+                AccessDecision::Allow(InjectedAccessHeaders {
+                    jwt: Some(raw_jwt.to_owned()),
+                    email: claims.email,
+                    client_id: None,
+                })
+            }
+            crate::access::EvalOutcome::Deny { reason, policy_name, .. } => {
+                record_access_log(
+                    shared,
+                    selvedge_store::access::AccessAuthLogInput {
+                        account_id: app.account_id.clone(),
+                        app_id: Some(app.id.clone()),
+                        app_name: app.name.clone(),
+                        domain: app.domain.clone(),
+                        event_type: "gateway".into(),
+                        outcome: "deny".into(),
+                        user_email: claims.email.clone(),
+                        idp_id: claims.idp_id.clone(),
+                        service_token_id: None,
+                        policy_name,
+                        client_ip: Some(req.client_ip.to_owned()),
+                        country: req.country.map(str::to_owned),
+                    },
+                );
+                AccessDecision::Respond(json_response(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({ "error": "access_denied", "message": reason }),
+                ))
+            }
             _ => AccessDecision::Respond(json_response(
                 StatusCode::FORBIDDEN,
                 serde_json::json!({ "error": "access_denied", "message": "Access denied" }),
@@ -1206,6 +1406,7 @@ mod tests {
             cf_headers: parse_cf_headers(&cf_headers.iter().map(|s| s.to_string()).collect::<Vec<_>>())
                 .unwrap(),
             colo: colo.map(str::to_owned),
+            geoip_dbs: vec![],
             drain_delay: Duration::ZERO,
         }
     }
@@ -1252,7 +1453,8 @@ mod tests {
         h.insert("x-geo-city", HeaderValue::from_static("Berlin"));
         h.insert("x-geo-asn", HeaderValue::from_static("3320"));
         h.insert("x-geo-lat", HeaderValue::from_static("52.52"));
-        let cf = request_cf(&cfg, http::Version::HTTP_11, &h);
+        let geo = crate::geoip::GeoIp::default();
+        let cf = request_cf(&cfg, &geo, None, http::Version::HTTP_11, &h);
         assert_eq!(
             cf,
             serde_json::json!({
@@ -1264,7 +1466,7 @@ mod tests {
         h.insert("x-geo-asn", HeaderValue::from_static("nope"));
         h.insert("x-geo-country", HeaderValue::from_static("US"));
         h.remove("x-geo-city");
-        let cf = request_cf(&cfg, http::Version::HTTP_2, &h);
+        let cf = request_cf(&cfg, &geo, None, http::Version::HTTP_2, &h);
         assert_eq!(cf["asn"], serde_json::Value::Null);
         assert_eq!(cf["city"], serde_json::Value::Null);
         assert_eq!(cf["isEUCountry"], "0");

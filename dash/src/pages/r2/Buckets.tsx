@@ -1,3 +1,4 @@
+import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Link } from "@cloudflare/kumo/components/link";
@@ -7,7 +8,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { FormDialog } from "../../components/dialogs";
-import { Async, EmptyState, Page, Section, Time } from "../../components/ui";
+import { Async, EmptyState, Page, SearchField, Section, Time } from "../../components/ui";
 import { useAccount, useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import type { Bucket } from "../../lib/types";
 
@@ -21,11 +22,14 @@ export function Buckets() {
   const buckets = useAccountQuery<{ buckets: Bucket[] }>(["r2"], "/r2/buckets");
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
+  const [filter, setFilter] = useState("");
   const create = useChange((name: string) => call("/r2/buckets", { method: "POST", json: { name } }), {
     done: (_, name) => t("r2.created", { name }),
     invalidate: [["r2"]],
     silentError: true,
   });
+  const q = filter.trim().toLowerCase();
+  const listCount = buckets.data?.buckets.length;
   return (
     <Page
       title={t("nav.r2")}
@@ -36,36 +40,62 @@ export function Buckets() {
         </Button>
       }
     >
-      <Section title={t("r2.buckets")} flush>
+      <Section
+        title={t("r2.buckets")}
+        count={listCount}
+        toolbar={
+          (listCount ?? 0) > 0 ? (
+            <SearchField value={filter} onChange={setFilter} placeholder={t("common.search")} />
+          ) : undefined
+        }
+        flush
+      >
         <Async
           query={buckets}
           empty={(b) => b.buckets.length === 0}
-          emptyState={<EmptyState icon={<PackageIcon size={32} />} title={t("r2.empty")} description={t("r2.emptyHelp")} />}
+          emptyState={
+            <EmptyState
+              icon={<PackageIcon size={32} />}
+              title={t("r2.empty")}
+              description={t("r2.emptyHelp")}
+              action={
+                <Button icon={PlusIcon} onClick={() => setCreating(true)}>
+                  {t("r2.create")}
+                </Button>
+              }
+            />
+          }
         >
-          {(b) => (
-            <Table>
-              <Table.Header>
-                <Table.Row>
-                  <Table.Head>{t("common.name")}</Table.Head>
-                  <Table.Head>{t("r2.storageClass")}</Table.Head>
-                  <Table.Head>{t("common.created")}</Table.Head>
-                </Table.Row>
-              </Table.Header>
-              <Table.Body>
-                {b.buckets.map((bucket) => (
-                  <Table.Row key={bucket.name}>
-                    <Table.Cell>
-                      <Link href={`/accounts/${account}/r2/${encodeURIComponent(bucket.name)}`}>{bucket.name}</Link>
-                    </Table.Cell>
-                    <Table.Cell>{bucket.storage_class ?? "Standard"}</Table.Cell>
-                    <Table.Cell>
-                      <Time value={bucket.creation_date} />
-                    </Table.Cell>
+          {(b) => {
+            const shown = q ? b.buckets.filter((bucket) => bucket.name.toLowerCase().includes(q)) : b.buckets;
+            if (shown.length === 0) return <EmptyState title={t("common.noMatches")} />;
+            return (
+              <Table>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.Head>{t("common.name")}</Table.Head>
+                    <Table.Head>{t("r2.storageClass")}</Table.Head>
+                    <Table.Head>{t("common.created")}</Table.Head>
                   </Table.Row>
-                ))}
-              </Table.Body>
-            </Table>
-          )}
+                </Table.Header>
+                <Table.Body>
+                  {shown.map((bucket) => (
+                    <Table.Row key={bucket.name}>
+                      <Table.Cell className="font-medium">
+                        <Link href={`/accounts/${account}/r2/${encodeURIComponent(bucket.name)}`}>{bucket.name}</Link>
+                      </Table.Cell>
+                      <Table.Cell>
+                        <Badge variant="neutral">{bucket.storage_class ?? "Standard"}</Badge>
+                      </Table.Cell>
+                      <Table.Cell className="text-kumo-subtle">
+                        <Time value={bucket.creation_date} />
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                </Table.Body>
+              </Table>
+            );
+          }}
         </Async>
       </Section>
       <FormDialog

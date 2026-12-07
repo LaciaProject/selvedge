@@ -1,15 +1,14 @@
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Link } from "@cloudflare/kumo/components/link";
-import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
 import { ArrowsClockwiseIcon, ChartBarIcon } from "@phosphor-icons/react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { Async, EmptyState, Section } from "./ui";
 import { useAccount, useAccountQuery } from "../lib/hooks";
-import type { AnalyticsReport } from "../lib/types";
+import type { AnalyticsBucket, AnalyticsReport } from "../lib/types";
+import { Async, EmptyState, KpiCard, Section } from "./ui";
 
 const RANGES = ["6", "24", "168"] as const;
 
@@ -25,6 +24,7 @@ export function AnalyticsSection({ script }: { script?: string }) {
   const { t, i18n } = useTranslation();
   const account = useAccount();
   const [hours, setHours] = useState<string>("24");
+  const [hovered, setHovered] = useState<AnalyticsBucket | null>(null);
 
   const qs = new URLSearchParams({ hours });
   if (script) qs.set("script", script);
@@ -34,32 +34,47 @@ export function AnalyticsSection({ script }: { script?: string }) {
     `/selvedge/analytics?${qs.toString()}`,
   );
 
-  const rangeItems = Object.fromEntries(RANGES.map((r) => [r, t(`analytics.ranges.${r}`)]));
-
   return (
     <Section
       title={t("analytics.title")}
       description={script ? t("analytics.workerDescription") : t("analytics.description")}
       actions={
         <div className="flex flex-wrap items-center gap-2">
-          <div className="w-36">
-            <Select
-              label={t("analytics.range")}
-              hideLabel
-              value={hours}
-              onValueChange={(v) => setHours(String(v))}
-              items={rangeItems}
-            >
-              {RANGES.map((r) => (
-                <Select.Option key={r} value={r}>
+          <div
+            role="group"
+            aria-label={t("analytics.range")}
+            className="inline-flex items-center rounded-md border border-kumo-line bg-kumo-canvas p-0.5"
+          >
+            {RANGES.map((r) => {
+              const active = hours === r;
+              return (
+                <button
+                  key={r}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    setHours(r);
+                    setHovered(null);
+                  }}
+                  className={
+                    active
+                      ? "rounded px-2.5 py-1 text-xs font-medium bg-kumo-base text-kumo-default shadow-xs"
+                      : "rounded px-2.5 py-1 text-xs text-kumo-subtle transition-colors hover:text-kumo-default"
+                  }
+                >
                   {t(`analytics.ranges.${r}`)}
-                </Select.Option>
-              ))}
-            </Select>
+                </button>
+              );
+            })}
           </div>
-          <Button size="sm" variant="secondary" icon={ArrowsClockwiseIcon} onClick={() => report.refetch()}>
-            {t("common.refresh")}
-          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            shape="square"
+            icon={ArrowsClockwiseIcon}
+            aria-label={t("common.refresh")}
+            onClick={() => report.refetch()}
+          />
         </div>
       }
     >
@@ -75,14 +90,14 @@ export function AnalyticsSection({ script }: { script?: string }) {
           return (
             <div className="flex flex-col gap-5">
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                <MetricTile label={t("analytics.requests")} value={totals.requests.toLocaleString(i18n.language)} />
-                <MetricTile label={t("analytics.successRate")} value={successRate} />
-                <MetricTile
+                <KpiCard label={t("analytics.requests")} value={totals.requests.toLocaleString(i18n.language)} />
+                <KpiCard label={t("analytics.successRate")} value={successRate} />
+                <KpiCard
                   label={t("analytics.errors")}
                   value={errCount.toLocaleString(i18n.language)}
                   hint={t("analytics.errorSplit", { c4: totals.status_4xx, c5: totals.status_5xx })}
                 />
-                <MetricTile
+                <KpiCard
                   label={t("analytics.avgLatency")}
                   value={totals.requests > 0 ? t("analytics.ms", { count: totals.avg_duration_ms }) : "—"}
                   hint={totals.requests > 0 ? t("analytics.maxLatency", { count: totals.max_duration_ms }) : undefined}
@@ -109,51 +124,72 @@ export function AnalyticsSection({ script }: { script?: string }) {
               ) : (
                 <>
                   <div className="flex flex-col gap-2">
-                    <div className="flex items-center justify-between text-xs text-kumo-subtle">
-                      <span>{t("analytics.requestsPerHour")}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-kumo-subtle">
+                      <span className="font-medium text-kumo-default">
+                        {hovered
+                          ? `${formatHour(hovered.bucket, i18n.language, true)} · ${hovered.requests.toLocaleString(i18n.language)} (${hovered.status_2xx + hovered.status_3xx} / ${hovered.status_4xx} / ${hovered.status_5xx}) · ${t("analytics.ms", { count: hovered.avg_duration_ms })}`
+                          : t("analytics.requestsPerHour")}
+                      </span>
                       <span className="flex items-center gap-3">
-                        <span className="inline-flex items-center gap-1">
+                        <span className="inline-flex items-center gap-1.5">
                           <span className="size-2 rounded-full bg-kumo-brand" />
                           {t("analytics.legendOk")}
                         </span>
-                        <span className="inline-flex items-center gap-1">
+                        <span className="inline-flex items-center gap-1.5">
                           <span className="size-2 rounded-full bg-kumo-warning" />
                           {t("analytics.legend4xx")}
                         </span>
-                        <span className="inline-flex items-center gap-1">
+                        <span className="inline-flex items-center gap-1.5">
                           <span className="size-2 rounded-full bg-kumo-danger" />
                           {t("analytics.legend5xx")}
                         </span>
                       </span>
                     </div>
-                    <div
-                      className="flex h-28 items-end gap-1 rounded-lg border border-kumo-hairline bg-kumo-elevated px-2.5 pt-3 pb-2"
-                      role="img"
-                      aria-label={t("analytics.requestsPerHour")}
-                    >
-                      {series.map((b) => {
-                        const hPct = b.requests > 0 ? Math.max(6, Math.round((b.requests / maxReq) * 100)) : 2;
-                        const s5Pct = b.requests > 0 ? (b.status_5xx / b.requests) * 100 : 0;
-                        const s4Pct = b.requests > 0 ? (b.status_4xx / b.requests) * 100 : 0;
-                        const okPct = Math.max(0, 100 - s5Pct - s4Pct);
-                        const tip = `${formatHour(b.bucket, i18n.language, true)} · ${b.requests} (${b.status_2xx + b.status_3xx}/${b.status_4xx}/${b.status_5xx})`;
-                        return (
-                          <div key={b.bucket} className="flex h-full min-w-0 flex-1 items-end" title={tip}>
-                            {b.requests === 0 ? (
-                              <div className="h-0.5 w-full rounded-full bg-kumo-tint" />
-                            ) : (
-                              <div
-                                className="flex w-full flex-col overflow-hidden rounded-t-sm"
-                                style={{ height: `${hPct}%` }}
-                              >
-                                {s5Pct > 0 && <div className="w-full bg-kumo-danger" style={{ height: `${s5Pct}%` }} />}
-                                {s4Pct > 0 && <div className="w-full bg-kumo-warning" style={{ height: `${s4Pct}%` }} />}
-                                {okPct > 0 && <div className="w-full bg-kumo-brand" style={{ height: `${okPct}%` }} />}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                    <div className="relative rounded-lg border border-kumo-hairline bg-kumo-canvas px-3 pt-4 pb-2.5">
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-x-3 top-4 bottom-2.5 flex flex-col justify-between"
+                      >
+                        <div className="border-t border-dashed border-kumo-hairline" />
+                        <div className="border-t border-dashed border-kumo-hairline" />
+                        <div className="border-t border-kumo-hairline" />
+                      </div>
+                      <div
+                        className="relative flex h-32 items-end gap-1"
+                        role="img"
+                        aria-label={t("analytics.requestsPerHour")}
+                        onMouseLeave={() => setHovered(null)}
+                      >
+                        {series.map((b) => {
+                          const hPct = b.requests > 0 ? Math.max(6, Math.round((b.requests / maxReq) * 100)) : 2;
+                          const s5Pct = b.requests > 0 ? (b.status_5xx / b.requests) * 100 : 0;
+                          const s4Pct = b.requests > 0 ? (b.status_4xx / b.requests) * 100 : 0;
+                          const okPct = Math.max(0, 100 - s5Pct - s4Pct);
+                          const isHovered = hovered?.bucket === b.bucket;
+                          return (
+                            <div
+                              key={b.bucket}
+                              className="flex h-full min-w-0 flex-1 items-end rounded-t-sm transition-colors hover:bg-kumo-tint/50"
+                              onMouseEnter={() => setHovered(b)}
+                            >
+                              {b.requests === 0 ? (
+                                <div className="h-0.5 w-full rounded-full bg-kumo-tint" />
+                              ) : (
+                                <div
+                                  className={`flex w-full flex-col overflow-hidden rounded-t-sm transition-opacity ${
+                                    hovered && !isHovered ? "opacity-55" : "opacity-100"
+                                  }`}
+                                  style={{ height: `${hPct}%` }}
+                                >
+                                  {s5Pct > 0 && <div className="w-full bg-kumo-danger" style={{ height: `${s5Pct}%` }} />}
+                                  {s4Pct > 0 && <div className="w-full bg-kumo-warning" style={{ height: `${s4Pct}%` }} />}
+                                  {okPct > 0 && <div className="w-full bg-kumo-brand" style={{ height: `${okPct}%` }} />}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                     <div className="flex items-center justify-between text-xs text-kumo-subtle tabular-nums">
                       <span>{series[0] ? formatHour(series[0].bucket, i18n.language, longLabels) : ""}</span>
@@ -177,7 +213,7 @@ export function AnalyticsSection({ script }: { script?: string }) {
                         <Table.Body>
                           {by_script.slice(0, 10).map((row) => (
                             <Table.Row key={row.script}>
-                              <Table.Cell>
+                              <Table.Cell className="font-medium">
                                 <Link href={`/accounts/${account}/workers/${encodeURIComponent(row.script)}?tab=analytics`}>
                                   {row.script}
                                 </Link>
@@ -202,15 +238,5 @@ export function AnalyticsSection({ script }: { script?: string }) {
         }}
       </Async>
     </Section>
-  );
-}
-
-function MetricTile({ label, value, hint }: { label: string; value: string; hint?: string }) {
-  return (
-    <div className="flex flex-col gap-1 rounded-lg border border-kumo-hairline bg-kumo-elevated p-3">
-      <span className="text-xs text-kumo-subtle">{label}</span>
-      <span className="text-xl font-semibold tracking-tight tabular-nums text-kumo-default">{value}</span>
-      {hint && <span className="text-xs text-kumo-subtle tabular-nums">{hint}</span>}
-    </div>
   );
 }

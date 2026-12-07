@@ -2,12 +2,12 @@
 @import "@cloudflare/kumo/styles";
 @import "tailwindcss";
 
-/* Selvedge's own colors over Kumo's tokens (RFC 0003 §3.3): denim indigo,
-   not Cloudflare's orange. */
+/* Selvedge's own brand palette over Kumo's semantic tokens (RFC 0003 §3.3):
+   denim indigo with crisp contrast in both light and dark modes. */
 :root {
-  --color-kumo-brand: light-dark(oklch(0.45 0.12 268), oklch(0.62 0.13 268));
-  --color-kumo-brand-hover: light-dark(oklch(0.39 0.12 268), oklch(0.68 0.13 268));
-  --text-color-kumo-brand: light-dark(oklch(0.45 0.12 268), oklch(0.75 0.11 268));
+  --color-kumo-brand: light-dark(oklch(0.47 0.14 265), oklch(0.65 0.14 265));
+  --color-kumo-brand-hover: light-dark(oklch(0.41 0.14 265), oklch(0.71 0.14 265));
+  --text-color-kumo-brand: light-dark(oklch(0.45 0.14 265), oklch(0.76 0.12 265));
 }
 
 html,
@@ -21,6 +21,7 @@ body {
   background: var(--color-kumo-canvas);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 /* Kumo's popups portal to <body>; keep the app's own stacking separate. */
@@ -33,4 +34,46 @@ body {
 [data-sidebar="viewport"] {
   mask-image: none;
   -webkit-mask-image: none;
+}
+
+/* Subtle Cloudflare-style sidebar active left accent bar. */
+[data-sidebar="menu-button"][data-active="true"] {
+  position: relative;
+  font-weight: 500;
+}
+
+[data-sidebar="menu-button"][data-active="true"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 20%;
+  bottom: 20%;
+  width: 2.5px;
+  border-radius: 9999px;
+  background: var(--color-kumo-brand);
+}
+
+/* Crisp table row hover polish across all data tables. */
+table tbody tr {
+  transition: background-color 120ms ease;
+}
+
+table tbody tr:hover {
+  background-color: color-mix(in oklch, var(--color-kumo-tint) 55%, transparent);
+}
+
+/* Subtle dot-grid surface for the authentication screen using semantic tokens. */
+.cf-auth-backdrop {
+  background-color: var(--color-kumo-canvas);
+  background-image: radial-gradient(
+    color-mix(in oklch, var(--color-kumo-line) 70%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 20px 20px;
+}
+
+/* Refined thin scrollbars for main workspace and sidebar. */
+main,
+[data-sidebar="viewport"] {
+  scrollbar-width: thin;
 }

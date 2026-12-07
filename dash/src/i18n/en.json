@@ -94,6 +94,7 @@
     "groups": {
       "compute": "Compute",
       "manage": "Manage Account",
+      "security": "Network & Zero Trust",
       "storage": "Storage & Databases"
     },
     "kv": "KV",
@@ -103,6 +104,7 @@
     "platform": "Platform",
     "platformAdmin": "Platform administrator",
     "profile": "My profile",
+    "quickAdd": "Quick add",
     "queues": "Queues",
     "r2": "R2",
     "settings": "Settings",
@@ -163,6 +165,7 @@
     },
     "appsTitle": "Protected applications",
     "appsHelp": "Requests matching an application's domains and optional path prefixes must satisfy its attached Access policies before reaching your Worker.",
+    "filterApps": "Filter applications or domains…",
     "addApp": "Add application",
     "editApp": "Edit application",
     "appSaved": "Application saved.",
@@ -411,7 +414,8 @@
     "editSubdomain": "Change subdomain",
     "quickStart": "Deploy with Wrangler",
     "quickStartHelp": "Point Wrangler at your platform API with an account token.",
-    "recentDeployments": "Recently deployed Workers"
+    "recentDeployments": "Recently deployed Workers",
+    "viewAll": "View all"
   },
   "tls": {
     "ready": "HTTPS ready",
@@ -424,6 +428,12 @@
     "description": "Create Workers directly here or deploy them with wrangler.",
     "list": "Workers",
     "filter": "Filter Workers…",
+    "sortLabel": "Sort Workers",
+    "sort": {
+      "recent": "Recent",
+      "name": "Name"
+    },
+    "visit": "Open",
     "url": "Default URL",
     "create": "Create Worker",
     "createHelp": "Pick a starter template and deploy a new ES module Worker right away.",

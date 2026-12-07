@@ -1,3 +1,4 @@
+import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Select } from "@cloudflare/kumo/components/select";
@@ -17,6 +18,7 @@ import {
   MagnifyingGlassIcon,
   MoonIcon,
   PackageIcon,
+  PlusIcon,
   QueueIcon,
   ShapesIcon,
   ShieldCheckIcon,
@@ -34,6 +36,7 @@ import { type Language, LANGUAGES, setLanguage } from "../i18n";
 import { logout, meQuery } from "../lib/session";
 import { type ThemeMode, useTheme } from "../lib/theme";
 import { Logo } from "./Logo";
+import { CopyChip } from "./ui";
 
 const CommandSearch = lazy(() => import("./CommandSearch").then((m) => ({ default: m.CommandSearch })));
 
@@ -51,11 +54,12 @@ const STORAGE_SECTIONS = [
   { path: "/queues", icon: QueueIcon, label: "nav.queues" },
 ] as const;
 
-const MANAGE_SECTIONS = [
+const NETWORK_SECURITY_SECTIONS = [
   { path: "/domains", icon: GlobeIcon, label: "nav.domains" },
   { path: "/access", icon: LockKeyIcon, label: "nav.access" },
-  { path: "/settings", icon: GearIcon, label: "nav.settings" },
 ] as const;
+
+const MANAGE_SECTIONS = [{ path: "/settings", icon: GearIcon, label: "nav.settings" }] as const;
 
 const ALL_ACCOUNTS_VALUE = "__all__";
 
@@ -67,6 +71,7 @@ export function Shell() {
   const navigate = useNavigate();
   const [searchOpen, setSearchOpen] = useState(false);
   const account = params.account;
+  const currentAccount = me?.accounts.find((a) => a.id === account);
   const base = account ? `/accounts/${account}` : undefined;
   const active = (path: string) =>
     base !== undefined && (path === "" ? pathname === base || pathname === `${base}/` : pathname.startsWith(base + path));
@@ -92,14 +97,16 @@ export function Shell() {
   return (
     <Sidebar.Provider defaultOpen contained className="h-svh overflow-hidden">
       <Sidebar>
-        <Sidebar.Header className="px-2.5">
+        <Sidebar.Header className="border-b border-kumo-hairline px-2.5">
           <Link
             to="/accounts"
             title={t("app.name")}
             className="flex w-full min-w-0 items-center gap-2.5 rounded-md px-1.5 py-1.5 font-semibold text-kumo-default no-underline transition-colors hover:bg-kumo-tint group-data-[state=collapsed]/sidebar:justify-center group-data-[state=collapsed]/sidebar:px-0"
           >
             <Logo className="size-6 shrink-0" />
-            <span className="truncate tracking-tight group-data-[state=collapsed]/sidebar:hidden">{t("app.name")}</span>
+            <span className="truncate text-[15px] tracking-tight group-data-[state=collapsed]/sidebar:hidden">
+              {t("app.name")}
+            </span>
           </Link>
         </Sidebar.Header>
         <Sidebar.Content>
@@ -167,6 +174,22 @@ export function Shell() {
                 </Sidebar.Menu>
               </Sidebar.Group>
               <Sidebar.Group>
+                <Sidebar.GroupLabel>{t("nav.groups.security")}</Sidebar.GroupLabel>
+                <Sidebar.Menu>
+                  {NETWORK_SECURITY_SECTIONS.map((s) => (
+                    <Sidebar.MenuButton
+                      key={s.path}
+                      icon={s.icon}
+                      href={base + s.path}
+                      active={active(s.path)}
+                      tooltip={t(s.label)}
+                    >
+                      {t(s.label)}
+                    </Sidebar.MenuButton>
+                  ))}
+                </Sidebar.Menu>
+              </Sidebar.Group>
+              <Sidebar.Group>
                 <Sidebar.GroupLabel>{t("nav.groups.manage")}</Sidebar.GroupLabel>
                 <Sidebar.Menu>
                   {MANAGE_SECTIONS.map((s) => (
@@ -200,15 +223,23 @@ export function Shell() {
             </Sidebar.Group>
           )}
         </Sidebar.Content>
+        {account && (
+          <Sidebar.Footer className="border-t border-kumo-hairline p-2.5 group-data-[state=collapsed]/sidebar:hidden">
+            <div className="flex flex-col gap-1">
+              <span className="px-0.5 text-[11px] font-medium text-kumo-subtle">{t("overview.accountId")}</span>
+              <CopyChip value={account} className="w-full justify-between" />
+            </div>
+          </Sidebar.Footer>
+        )}
       </Sidebar>
       <div className="flex h-svh min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="z-10 flex h-[58px] shrink-0 items-center justify-between gap-2 border-b border-kumo-line bg-kumo-base px-4">
+        <header className="z-10 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-kumo-line bg-kumo-base px-3 sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
             <Sidebar.Trigger aria-label={t("nav.toggle")} />
             {me && me.accounts.length > 0 && accountItems && (
               <>
                 <span aria-hidden="true" className="hidden h-5 w-px bg-kumo-line sm:block" />
-                <div className="w-40 sm:w-52">
+                <div className="w-36 sm:w-48">
                   <Select
                     aria-label={t("nav.account")}
                     value={account ?? (pathname === "/accounts" ? ALL_ACCOUNTS_VALUE : null)}
@@ -232,23 +263,28 @@ export function Shell() {
                     ))}
                   </Select>
                 </div>
+                {currentAccount?.suspended && (
+                  <Badge variant="error" className="hidden md:inline-flex">
+                    {t("quotas.suspended")}
+                  </Badge>
+                )}
               </>
             )}
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={MagnifyingGlassIcon}
+            <button
+              type="button"
               onClick={() => setSearchOpen(true)}
               aria-label={t("search.open")}
-              className="gap-2"
+              className="flex h-8 items-center gap-2 rounded-md border border-kumo-line bg-kumo-canvas px-2.5 text-sm text-kumo-subtle transition-colors hover:border-kumo-brand/50 hover:text-kumo-default sm:w-52 lg:w-64"
             >
-              <span className="hidden sm:inline">{t("search.button")}</span>
-              <kbd className="hidden rounded border border-kumo-line bg-kumo-canvas px-1.5 py-0.5 font-mono text-[11px] leading-none text-kumo-subtle md:inline-block">
+              <MagnifyingGlassIcon size={15} aria-hidden="true" className="shrink-0" />
+              <span className="hidden flex-1 truncate text-left text-xs sm:inline">{t("search.button")}</span>
+              <kbd className="hidden rounded border border-kumo-hairline bg-kumo-base px-1.5 py-0.5 font-mono text-[10px] leading-none text-kumo-subtle md:inline-block">
                 {t("search.shortcut")}
               </kbd>
-            </Button>
+            </button>
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            {account && <QuickAddMenu account={account} />}
             <ThemeMenu />
             <LanguageMenu />
             <UserMenu />
@@ -264,6 +300,39 @@ export function Shell() {
         </Suspense>
       )}
     </Sidebar.Provider>
+  );
+}
+
+function QuickAddMenu({ account }: { account: string }) {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const base = `/accounts/${account}`;
+  const items = [
+    { icon: CodeIcon, label: t("workers.create"), to: `${base}/workers` },
+    { icon: KeyIcon, label: t("kv.create"), to: `${base}/kv` },
+    { icon: DatabaseIcon, label: t("d1.create"), to: `${base}/d1` },
+    { icon: PackageIcon, label: t("r2.create"), to: `${base}/r2` },
+    { icon: QueueIcon, label: t("queues.create"), to: `${base}/queues` },
+    { icon: LockKeyIcon, label: t("access.addApp"), to: `${base}/access` },
+    { icon: GlobeIcon, label: t("nav.domains"), to: `${base}/domains` },
+  ];
+  return (
+    <DropdownMenu>
+      <DropdownMenu.Trigger
+        render={
+          <Button variant="secondary" size="sm" icon={PlusIcon} aria-label={t("nav.quickAdd")}>
+            <span className="hidden md:inline">{t("common.add")}</span>
+          </Button>
+        }
+      />
+      <DropdownMenu.Content>
+        {items.map((it) => (
+          <DropdownMenu.Item key={it.to} icon={it.icon} onClick={() => navigate({ to: it.to })}>
+            {it.label}
+          </DropdownMenu.Item>
+        ))}
+      </DropdownMenu.Content>
+    </DropdownMenu>
   );
 }
 
@@ -320,12 +389,23 @@ function UserMenu() {
   const me = useQuery(meQuery).data;
   const navigate = useNavigate();
   const who = me?.user ? (me.user.name ?? me.user.email ?? me.user.id) : me?.token ? t("nav.tokenSession", { name: me.token.name }) : "";
+  const initial = who.trim().slice(0, 1).toUpperCase();
   return (
     <DropdownMenu>
       <DropdownMenu.Trigger
         render={
-          <Button variant="ghost" size="sm" icon={UserCircleIcon}>
-            <span className="max-w-36 truncate sm:max-w-48">{who}</span>
+          <Button variant="ghost" size="sm" className="gap-1.5 pl-1.5">
+            {initial ? (
+              <span
+                aria-hidden="true"
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-kumo-brand/15 text-xs font-semibold text-kumo-brand"
+              >
+                {initial}
+              </span>
+            ) : (
+              <UserCircleIcon size={18} aria-hidden="true" />
+            )}
+            <span className="max-w-32 truncate sm:max-w-44">{who}</span>
           </Button>
         }
       />

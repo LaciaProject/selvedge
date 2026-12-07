@@ -2,7 +2,7 @@ import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { useNavigate } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 
-/** Tabs kept in the URL's `?tab=`, so a tab can be linked and reloaded. */
+/** Cloudflare-style full-width underline tabs synced with URL `?tab=`. */
 export function UrlTabs(props: {
   tabs: { value: string; label: string; render: () => ReactNode }[];
   current: string | undefined;
@@ -12,14 +12,16 @@ export function UrlTabs(props: {
   const active = props.tabs.find((t) => t.value === value)!;
   return (
     <div className="flex flex-col gap-6">
-      <Tabs
-        variant="underline"
-        value={value}
-        tabs={props.tabs.map((t) => ({ value: t.value, label: t.label }))}
-        onValueChange={(v) =>
-          navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, tab: v }), replace: true })
-        }
-      />
+      <div className="-mx-1 overflow-x-auto border-b border-kumo-line px-1">
+        <Tabs
+          variant="underline"
+          value={value}
+          tabs={props.tabs.map((t) => ({ value: t.value, label: t.label }))}
+          onValueChange={(v) =>
+            navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, tab: v }), replace: true })
+          }
+        />
+      </div>
       {active.render()}
     </div>
   );

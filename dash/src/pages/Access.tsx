@@ -28,13 +28,13 @@ import {
   XIcon,
 } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
-import { useSearch } from "@tanstack/react-router";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
 import { UrlTabs } from "../components/TabbedPage";
-import { Async, EmptyState, Mono, Page, Section, Time } from "../components/ui";
+import { Async, EmptyState, KpiCard, Mono, Page, SearchField, Section, Time } from "../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import { authConfigQuery } from "../lib/session";
 import type {
@@ -205,9 +205,49 @@ function RuleBadges({
 
 export function Access() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const search = useSearch({ strict: false }) as { tab?: string };
+  const currentTab = search.tab ?? "apps";
+  const apps = useAccountQuery<AccessApp[]>(["access-apps"], "/access/apps");
+  const policies = useAccountQuery<AccessPolicy[]>(["access-policies"], "/access/policies");
+  const groups = useAccountQuery<AccessGroup[]>(["access-groups"], "/access/groups");
+  const idps = useAccountQuery<AccessIdentityProvider[]>(["access-idps"], "/access/identity_providers");
+
+  const jumpTab = (tab: string) =>
+    navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, tab }), replace: true });
+
   return (
     <Page title={t("access.title")} description={t("access.description")}>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <KpiCard
+          label={t("access.tabs.apps")}
+          value={apps.data?.length ?? "—"}
+          icon={<LockKeyIcon size={16} />}
+          active={currentTab === "apps"}
+          onClick={() => jumpTab("apps")}
+        />
+        <KpiCard
+          label={t("access.tabs.policies")}
+          value={policies.data?.length ?? "—"}
+          icon={<ShieldCheckIcon size={16} />}
+          active={currentTab === "policies"}
+          onClick={() => jumpTab("policies")}
+        />
+        <KpiCard
+          label={t("access.tabs.groups")}
+          value={groups.data?.length ?? "—"}
+          icon={<UsersThreeIcon size={16} />}
+          active={currentTab === "groups"}
+          onClick={() => jumpTab("groups")}
+        />
+        <KpiCard
+          label={t("access.tabs.idps")}
+          value={idps.data?.length ?? "—"}
+          icon={<IdentificationCardIcon size={16} />}
+          active={currentTab === "idps"}
+          onClick={() => jumpTab("idps")}
+        />
+      </div>
       <UrlTabs
         current={search.tab}
         tabs={[
@@ -240,6 +280,7 @@ function AppsTab() {
   const [deletingApp, setDeletingApp] = useState<AccessApp>();
   const [attachingApp, setAttachingApp] = useState<AccessApp>();
   const [editingPolicy, setEditingPolicy] = useState<{ app: AccessApp; policy: AccessPolicy | "new" }>();
+  const [filter, setFilter] = useState("");
 
   const removeApp = useChange((id: string) => call(`/access/apps/${id}`, { method: "DELETE" }), {
     done: t("access.appDeleted"),
@@ -271,7 +312,16 @@ function AppsTab() {
   );
 
   const appList = apps.data ?? [];
-  const selectedApp = appList.find((a) => a.id === selectedAppId) ?? appList[0];
+  const q = filter.trim().toLowerCase();
+  const filteredApps = q
+    ? appList.filter(
+        (a) =>
+          a.name.toLowerCase().includes(q) ||
+          a.domain.toLowerCase().includes(q) ||
+          (a.self_hosted_domains ?? []).some((d) => d.toLowerCase().includes(q)),
+      )
+    : appList;
+  const selectedApp = appList.find((a) => a.id === selectedAppId) ?? filteredApps[0] ?? appList[0];
   const idpList = idps.data ?? [];
   const groupList = groups.data ?? [];
   const tokenList = tokens.data ?? [];
@@ -289,6 +339,12 @@ function AppsTab() {
       <Section
         title={t("access.appsTitle")}
         description={t("access.appsHelp")}
+        count={appList.length}
+        toolbar={
+          appList.length > 0 ? (
+            <SearchField value={filter} onChange={setFilter} placeholder={t("access.filterApps")} />
+          ) : undefined
+        }
         actions={
           <Button size="sm" icon={PlusIcon} onClick={() => setEditingApp("new")}>
             {t("access.addApp")}
@@ -312,33 +368,37 @@ function AppsTab() {
             />
           }
         >
-          {(list) => (
-            <Table>
-              <Table.Header>
-                <Table.Row>
-                  <Table.Head>{t("common.name")}</Table.Head>
-                  <Table.Head>{t("access.domain")}</Table.Head>
-                  <Table.Head>{t("access.tabs.idps")}</Table.Head>
-                  <Table.Head>{t("common.status")}</Table.Head>
-                  <Table.Head>{t("access.managePolicies")}</Table.Head>
-                  <Table.Head />
-                </Table.Row>
-              </Table.Header>
-              <Table.Body>
-                {list.map((app) => {
-                  const extraCount = app.self_hosted_domains?.length ?? 0;
-                  const allowedCount = app.allowed_idps?.length ?? 0;
-                  return (
-                    <Table.Row key={app.id}>
-                      <Table.Cell className="font-medium">
-                        <button
-                          type="button"
-                          className="text-left hover:text-kumo-brand"
-                          onClick={() => setSelectedAppId(app.id)}
-                        >
-                          {app.name}
-                        </button>
-                      </Table.Cell>
+          {() =>
+            filteredApps.length === 0 ? (
+              <EmptyState title={t("common.noMatches")} />
+            ) : (
+              <Table>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.Head>{t("common.name")}</Table.Head>
+                    <Table.Head>{t("access.domain")}</Table.Head>
+                    <Table.Head>{t("access.tabs.idps")}</Table.Head>
+                    <Table.Head>{t("common.status")}</Table.Head>
+                    <Table.Head>{t("access.managePolicies")}</Table.Head>
+                    <Table.Head />
+                  </Table.Row>
+                </Table.Header>
+                <Table.Body>
+                  {filteredApps.map((app) => {
+                    const extraCount = app.self_hosted_domains?.length ?? 0;
+                    const allowedCount = app.allowed_idps?.length ?? 0;
+                    const isSelected = selectedApp?.id === app.id;
+                    return (
+                      <Table.Row key={app.id} className={isSelected ? "bg-kumo-brand/5" : undefined}>
+                        <Table.Cell className="font-medium">
+                          <button
+                            type="button"
+                            className="text-left hover:text-kumo-brand"
+                            onClick={() => setSelectedAppId(app.id)}
+                          >
+                            {app.name}
+                          </button>
+                        </Table.Cell>
                       <Table.Cell>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Mono>{app.domain}</Mono>
@@ -402,11 +462,12 @@ function AppsTab() {
                         </div>
                       </Table.Cell>
                     </Table.Row>
-                  );
-                })}
-              </Table.Body>
-            </Table>
-          )}
+                    );
+                  })}
+                </Table.Body>
+              </Table>
+            )
+          }
         </Async>
       </Section>
 

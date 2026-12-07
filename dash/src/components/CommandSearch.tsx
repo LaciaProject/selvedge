@@ -25,7 +25,7 @@ import { useTranslation } from "react-i18next";
 
 import { accountPath, api } from "../lib/api";
 import { meQuery } from "../lib/session";
-import type { Bucket, D1Database, KvNamespace, Queue, Script, Workflow } from "../lib/types";
+import type { AccessApp, Bucket, D1Database, Domain, KvNamespace, Queue, Script, Workflow } from "../lib/types";
 
 type Item = {
   id: string;
@@ -79,6 +79,16 @@ export function CommandSearch({
   const workflows = useQuery({
     queryKey: [account, "workflows"],
     queryFn: () => api<Workflow[]>(accountPath(account!, "/workflows")),
+    enabled: open && !!account,
+  });
+  const accessApps = useQuery({
+    queryKey: [account, "access-apps"],
+    queryFn: () => api<AccessApp[]>(accountPath(account!, "/access/apps")),
+    enabled: open && !!account,
+  });
+  const domains = useQuery({
+    queryKey: [account, "domains"],
+    queryFn: () => api<Domain[]>(accountPath(account!, "/workers/domains")),
     enabled: open && !!account,
   });
 
@@ -159,17 +169,52 @@ export function CommandSearch({
           icon: FlowArrowIcon,
         });
       }
+      for (const app of accessApps.data ?? []) {
+        out.push({
+          id: `acc-${app.id}`,
+          group: t("nav.access"),
+          label: app.name,
+          detail: app.domain,
+          to: `${base}/access`,
+          icon: LockKeyIcon,
+        });
+      }
+      for (const d of domains.data ?? []) {
+        out.push({
+          id: `dom-${d.id}`,
+          group: t("nav.domains"),
+          label: d.hostname,
+          detail: d.service,
+          to: `${base}/domains`,
+          icon: GlobeIcon,
+        });
+      }
     }
     return out;
-  }, [account, me, scripts.data, kv.data, d1.data, r2.data, queues.data, workflows.data, t]);
+  }, [account, me, scripts.data, kv.data, d1.data, r2.data, queues.data, workflows.data, accessApps.data, domains.data, t]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return items.slice(0, 20);
+    if (!q) return items.slice(0, 24);
     return items
       .filter((it) => it.label.toLowerCase().includes(q) || it.group.toLowerCase().includes(q) || it.detail?.toLowerCase().includes(q))
-      .slice(0, 30);
+      .slice(0, 32);
   }, [items, query]);
+
+  const grouped = useMemo(() => {
+    const groups: { name: string; entries: { item: Item; flatIndex: number }[] }[] = [];
+    const byName = new Map<string, { item: Item; flatIndex: number }[]>();
+    filtered.forEach((item, flatIndex) => {
+      let bucket = byName.get(item.group);
+      if (!bucket) {
+        bucket = [];
+        byName.set(item.group, bucket);
+        groups.push({ name: item.group, entries: bucket });
+      }
+      bucket.push({ item, flatIndex });
+    });
+    return groups;
+  }, [filtered]);
 
   const activeIndex = filtered.length === 0 ? 0 : Math.min(index, filtered.length - 1);
 
@@ -216,33 +261,41 @@ export function CommandSearch({
           />
         </div>
         <div className="max-h-96 overflow-y-auto p-2" role="listbox" aria-label={t("search.results")}>
-          {filtered.length === 0 ? (
+          {grouped.length === 0 ? (
             <div className="px-4 py-8 text-center text-sm text-kumo-subtle">{t("search.empty")}</div>
           ) : (
-            filtered.map((item, i) => {
-              const Icon = item.icon;
-              const selected = i === activeIndex;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="option"
-                  aria-selected={selected}
-                  onMouseEnter={() => setIndex(i)}
-                  onClick={() => choose(item)}
-                  className={`flex w-full items-center justify-between gap-3 rounded-md px-3 py-2 text-left text-sm transition-colors ${
-                    selected ? "bg-kumo-tint text-kumo-default" : "text-kumo-default hover:bg-kumo-tint/60"
-                  }`}
-                >
-                  <span className="flex min-w-0 items-center gap-2.5">
-                    <Icon size={16} className="shrink-0 text-kumo-subtle" />
-                    <span className="truncate font-medium">{item.label}</span>
-                    {item.detail && <span className="truncate font-mono text-xs text-kumo-subtle">{item.detail}</span>}
-                  </span>
-                  <span className="shrink-0 rounded bg-kumo-canvas px-1.5 py-0.5 text-xs text-kumo-subtle">{item.group}</span>
-                </button>
-              );
-            })
+            <div className="flex flex-col gap-2">
+              {grouped.map((grp) => (
+                <div key={grp.name} className="flex flex-col gap-0.5">
+                  <div className="px-3 py-1 text-[11px] font-semibold tracking-wider text-kumo-subtle uppercase">
+                    {grp.name}
+                  </div>
+                  {grp.entries.map(({ item, flatIndex }) => {
+                    const Icon = item.icon;
+                    const selected = flatIndex === activeIndex;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        onMouseEnter={() => setIndex(flatIndex)}
+                        onClick={() => choose(item)}
+                        className={`flex w-full items-center justify-between gap-3 rounded-md px-3 py-2 text-left text-sm transition-colors ${
+                          selected ? "bg-kumo-tint text-kumo-default" : "text-kumo-default hover:bg-kumo-tint/60"
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2.5">
+                          <Icon size={16} className={selected ? "shrink-0 text-kumo-brand" : "shrink-0 text-kumo-subtle"} />
+                          <span className="truncate font-medium">{item.label}</span>
+                          {item.detail && <span className="truncate font-mono text-xs text-kumo-subtle">{item.detail}</span>}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
           )}
         </div>
         <div className="flex items-center justify-between gap-4 border-t border-kumo-line bg-kumo-canvas px-4 py-2 text-xs text-kumo-subtle">

@@ -68,10 +68,46 @@ export function Login() {
   const error = search.error && (KNOWN_ERRORS.includes(search.error) ? t(`login.errors.${search.error}`) : t("login.errors.login_failed"));
 
   return (
-    <div className="flex min-h-full items-center justify-center p-4 sm:p-6">
-      <div className="flex w-full max-w-sm flex-col gap-6">
+    <div className="cf-auth-backdrop flex min-h-full flex-col justify-between p-4 sm:p-6">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2 font-semibold text-kumo-default">
+          <Logo className="size-6" />
+          <span className="tracking-tight">{t("app.name")}</span>
+        </div>
+        <div className="flex items-center gap-2 text-xs text-kumo-subtle">
+          <button
+            type="button"
+            onClick={nextTheme}
+            className="inline-flex items-center gap-1.5 rounded-md border border-kumo-hairline bg-kumo-base px-2.5 py-1.5 transition-colors hover:border-kumo-brand/50 hover:text-kumo-default"
+            aria-label={t("theme.label")}
+          >
+            <ThemeIcon size={14} />
+            <span>{t(`theme.${mode}`)}</span>
+          </button>
+          <span className="inline-flex items-center rounded-md border border-kumo-hairline bg-kumo-base p-0.5">
+            {LANGUAGES.map((l) => (
+              <button
+                key={l}
+                type="button"
+                className={`rounded px-2 py-1 transition-colors ${
+                  l === i18n.language
+                    ? "bg-kumo-tint font-medium text-kumo-default"
+                    : "hover:text-kumo-default"
+                }`}
+                onClick={() => setLanguage(l)}
+              >
+                {t(`languages.${l}`)}
+              </button>
+            ))}
+          </span>
+        </div>
+      </div>
+
+      <div className="mx-auto my-8 flex w-full max-w-md flex-col gap-6">
         <div className="flex flex-col items-center gap-2 text-center">
-          <Logo className="mb-1 size-12" />
+          <div className="mb-1 inline-flex size-12 items-center justify-center rounded-xl border border-kumo-line bg-kumo-base shadow-xs">
+            <Logo className="size-8" />
+          </div>
           <Text variant="heading" size="lg" as="h1">
             {t("login.title")}
           </Text>
@@ -79,8 +115,9 @@ export function Login() {
             {t("login.subtitle")}
           </Text>
         </div>
-        <LayerCard>
-          <LayerCard.Primary className="flex flex-col gap-4 p-6">
+
+        <LayerCard className="shadow-sm">
+          <LayerCard.Primary className="flex flex-col gap-5 p-6 sm:p-7">
             {error && <Banner variant="error" icon={<WarningCircleIcon weight="fill" />} description={error} />}
             {config.isPending && <Loading />}
             {config.isError && <ErrorBanner error={config.error} onRetry={() => config.refetch()} />}
@@ -96,14 +133,14 @@ export function Login() {
               </Button>
             )}
             {config.data?.oidc && config.data.token_login && (
-              <div className="flex items-center gap-3 text-xs uppercase tracking-wider text-kumo-subtle">
+              <div className="flex items-center gap-3 text-xs tracking-wider text-kumo-subtle uppercase">
                 <div className="h-px flex-1 bg-kumo-line" />
                 {t("login.or")}
                 <div className="h-px flex-1 bg-kumo-line" />
               </div>
             )}
             {config.data?.token_login && (
-              <form onSubmit={submit} className="flex flex-col gap-3">
+              <form onSubmit={submit} className="flex flex-col gap-3.5">
                 <SensitiveInput
                   label={t("login.token")}
                   value={token}
@@ -124,35 +161,9 @@ export function Login() {
             )}
           </LayerCard.Primary>
         </LayerCard>
-        <div className="flex items-center justify-center gap-4 text-sm text-kumo-subtle">
-          <button
-            type="button"
-            onClick={nextTheme}
-            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors hover:bg-kumo-tint hover:text-kumo-default"
-            aria-label={t("theme.label")}
-          >
-            <ThemeIcon size={15} />
-            <span>{t(`theme.${mode}`)}</span>
-          </button>
-          <span aria-hidden="true" className="h-3.5 w-px bg-kumo-line" />
-          <span className="flex items-center gap-1 whitespace-nowrap">
-            {LANGUAGES.map((l) => (
-              <button
-                key={l}
-                type="button"
-                className={`rounded-md px-2 py-1 transition-colors ${
-                  l === i18n.language
-                    ? "bg-kumo-tint font-medium text-kumo-default"
-                    : "hover:bg-kumo-tint/60 hover:text-kumo-default"
-                }`}
-                onClick={() => setLanguage(l)}
-              >
-                {t(`languages.${l}`)}
-              </button>
-            ))}
-          </span>
-        </div>
       </div>
+
+      <div aria-hidden="true" className="h-6" />
     </div>
   );
 }

@@ -4,14 +4,14 @@ import { Input } from "@cloudflare/kumo/components/input";
 import { Link } from "@cloudflare/kumo/components/link";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
-import { CodeIcon, PlusIcon } from "@phosphor-icons/react";
+import { ChartBarIcon, CodeIcon, GearIcon, PlusIcon, TerminalWindowIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { FormDialog } from "../../components/dialogs";
-import { Async, EmptyState, Mono, Page, SearchField, Section, Time } from "../../components/ui";
+import { Async, CopyChip, EmptyState, Page, SearchField, Section, Time } from "../../components/ui";
 import { useAccount, useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import { authConfigQuery } from "../../lib/session";
 import type { Script } from "../../lib/types";
@@ -23,17 +23,22 @@ import {
   type WorkerTemplateId,
 } from "../../lib/workerCode";
 
+type SortMode = "recent" | "name";
+
 export function Workers() {
   const { t } = useTranslation();
   const account = useAccount();
+  const navigate = useNavigate();
   const config = useQuery(authConfigQuery).data;
   const scripts = useAccountQuery<Script[]>(["scripts"], "/workers/scripts");
   const subdomain = useAccountQuery<{ subdomain: string }>(["subdomain"], "/workers/subdomain");
   const [filter, setFilter] = useState("");
+  const [sort, setSort] = useState<SortMode>("recent");
   const [creating, setCreating] = useState(false);
 
   const q = filter.trim().toLowerCase();
   const devSuffix = subdomain.data && config?.workers_dev_zone ? `${subdomain.data.subdomain}.${config.workers_dev_zone}` : undefined;
+  const hasScripts = (scripts.data?.length ?? 0) > 0;
 
   return (
     <Page
@@ -45,10 +50,39 @@ export function Workers() {
         </Button>
       }
     >
-      {(scripts.data?.length ?? 0) > 0 && (
-        <SearchField value={filter} onChange={setFilter} placeholder={t("workers.filter")} />
-      )}
-      <Section title={t("workers.list")} flush>
+      <Section
+        title={t("workers.list")}
+        count={scripts.data?.length}
+        toolbar={
+          hasScripts ? (
+            <>
+              <SearchField value={filter} onChange={setFilter} placeholder={t("workers.filter")} />
+              <div
+                role="group"
+                aria-label={t("workers.sortLabel")}
+                className="inline-flex items-center rounded-md border border-kumo-line bg-kumo-canvas p-0.5"
+              >
+                {(["recent", "name"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={sort === mode}
+                    onClick={() => setSort(mode)}
+                    className={
+                      sort === mode
+                        ? "rounded bg-kumo-base px-2.5 py-1 text-xs font-medium text-kumo-default shadow-xs"
+                        : "rounded px-2.5 py-1 text-xs text-kumo-subtle transition-colors hover:text-kumo-default"
+                    }
+                  >
+                    {t(`workers.sort.${mode}`)}
+                  </button>
+                ))}
+              </div>
+            </>
+          ) : undefined
+        }
+        flush
+      >
         <Async
           query={scripts}
           empty={(s) => s.length === 0}
@@ -67,7 +101,7 @@ export function Workers() {
         >
           {(list) => {
             const shown = [...list]
-              .sort((a, b) => a.id.localeCompare(b.id))
+              .sort((a, b) => (sort === "name" ? a.id.localeCompare(b.id) : b.modified_on.localeCompare(a.modified_on)))
               .filter((s) => !q || s.id.toLowerCase().includes(q));
             if (shown.length === 0) return <EmptyState title={t("common.noMatches")} />;
             return (
@@ -79,37 +113,105 @@ export function Workers() {
                     <Table.Head>{t("workers.handlers")}</Table.Head>
                     <Table.Head>{t("workers.lastDeployed")}</Table.Head>
                     <Table.Head>{t("common.created")}</Table.Head>
+                    <Table.Head />
                   </Table.Row>
                 </Table.Header>
                 <Table.Body>
-                  {shown.map((s) => (
-                    <Table.Row key={s.id}>
-                      <Table.Cell>
-                        <Link href={`/accounts/${account}/workers/${encodeURIComponent(s.id)}`}>{s.id}</Link>
-                      </Table.Cell>
-                      {devSuffix && (
-                        <Table.Cell>
-                          <Mono className="text-xs text-kumo-subtle">{`${s.id}.${devSuffix}`}</Mono>
+                  {shown.map((s) => {
+                    const host = devSuffix ? `${s.id}.${devSuffix}` : undefined;
+                    return (
+                      <Table.Row key={s.id} className="group">
+                        <Table.Cell className="font-medium">
+                          <Link href={`/accounts/${account}/workers/${encodeURIComponent(s.id)}`}>{s.id}</Link>
                         </Table.Cell>
-                      )}
-                      <Table.Cell>
-                        <div className="flex flex-wrap gap-1">
-                          {s.handlers.map((h) => (
-                            <Badge key={h} variant="neutral">
-                              {h}
-                            </Badge>
-                          ))}
-                          {s.has_assets && <Badge variant="info">{t("workers.assets")}</Badge>}
-                        </div>
-                      </Table.Cell>
-                      <Table.Cell>
-                        <Time value={s.modified_on} />
-                      </Table.Cell>
-                      <Table.Cell>
-                        <Time value={s.created_on} />
-                      </Table.Cell>
-                    </Table.Row>
-                  ))}
+                        {host && (
+                          <Table.Cell>
+                            <CopyChip value={`https://${host}`} label={host} />
+                          </Table.Cell>
+                        )}
+                        <Table.Cell>
+                          <div className="flex flex-wrap gap-1">
+                            {s.handlers.map((h) => (
+                              <Badge key={h} variant="neutral">
+                                {h}
+                              </Badge>
+                            ))}
+                            {s.has_assets && <Badge variant="info">{t("workers.assets")}</Badge>}
+                          </div>
+                        </Table.Cell>
+                        <Table.Cell className="text-kumo-subtle">
+                          <Time value={s.modified_on} />
+                        </Table.Cell>
+                        <Table.Cell className="text-kumo-subtle">
+                          <Time value={s.created_on} />
+                        </Table.Cell>
+                        <Table.Cell className="w-px whitespace-nowrap text-right">
+                          <div className="flex items-center justify-end gap-1 opacity-70 transition-opacity group-hover:opacity-100">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              shape="square"
+                              aria-label={t("workers.editCode")}
+                              onClick={() =>
+                                navigate({
+                                  to: "/accounts/$account/workers/$script",
+                                  params: { account, script: s.id },
+                                  search: { tab: "code" },
+                                })
+                              }
+                            >
+                              <CodeIcon size={15} />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              shape="square"
+                              aria-label={t("workers.tabs.logs")}
+                              onClick={() =>
+                                navigate({
+                                  to: "/accounts/$account/workers/$script",
+                                  params: { account, script: s.id },
+                                  search: { tab: "logs" },
+                                })
+                              }
+                            >
+                              <TerminalWindowIcon size={15} />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              shape="square"
+                              aria-label={t("workers.tabs.analytics")}
+                              onClick={() =>
+                                navigate({
+                                  to: "/accounts/$account/workers/$script",
+                                  params: { account, script: s.id },
+                                  search: { tab: "analytics" },
+                                })
+                              }
+                            >
+                              <ChartBarIcon size={15} />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              shape="square"
+                              aria-label={t("workers.tabs.settings")}
+                              onClick={() =>
+                                navigate({
+                                  to: "/accounts/$account/workers/$script",
+                                  params: { account, script: s.id },
+                                  search: { tab: "settings" },
+                                })
+                              }
+                            >
+                              <GearIcon size={15} />
+                            </Button>
+                          </div>
+                        </Table.Cell>
+                      </Table.Row>
+                    );
+                  })}
                 </Table.Body>
               </Table>
             );

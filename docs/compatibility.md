@@ -1,8 +1,9 @@
 # Compatibility
 
 Selvedge aims to run Workers written for Cloudflare unchanged, and to accept the requests that
-`wrangler` and the official SDKs send. This page lists what is supported and where behavior differs.
-If you find a difference that is not listed, please open an issue.
+`wrangler` and the official SDKs send. This page lists what is supported and where behavior differs;
+see also the auto-generated, CI-verified [Wrangler & Cloudflare API Compatibility Report](wrangler-compatibility.md)
+for the live endpoint coverage matrix. If you find a difference that is not listed, please open an issue.
 
 ## Runtime
 

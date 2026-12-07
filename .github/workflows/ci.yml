@@ -48,6 +48,8 @@ jobs:
           tools/grafana-dashboard.py --rules > "$RUNNER_TEMP/dashboard-rules.json"
           docker run --rm -v "$RUNNER_TEMP/dashboard-rules.json:/rules.json:ro" --entrypoint promtool \
             prom/prometheus:v3.5.0 check rules /rules.json
+      - name: Wrangler API compatibility report matches control-plane routes
+        run: node tools/wrangler-compat.mjs --check
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
@@ -100,6 +102,19 @@ jobs:
         run: |
           cd test/e2e && npm install --no-audit --no-fund
           echo "SELVEDGE_WORKERD=$(readlink -f node_modules/@cloudflare/workerd-linux-64/bin/workerd)" >> "$GITHUB_ENV"
+      - name: Generate Wrangler compatibility report (CI summary & artifacts)
+        run: |
+          node tools/wrangler-compat.mjs --check --github-summary \
+            --md "$RUNNER_TEMP/wrangler-compat-report.md" \
+            --json "$RUNNER_TEMP/wrangler-compat-report.json"
+      - name: Upload Wrangler compatibility report
+        uses: actions/upload-artifact@v4
+        with:
+          name: wrangler-compat-report
+          path: |
+            ${{ runner.temp }}/wrangler-compat-report.md
+            ${{ runner.temp }}/wrangler-compat-report.json
+          retention-days: 30
       - name: Single-node end-to-end (wrangler against selvedge all)
         env:
           SELVEDGE_DATABASE_URL: postgres://postgres:pg@127.0.0.1:5432/selvedge

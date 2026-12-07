@@ -66,7 +66,8 @@ The design and its trade-offs are in [RFC 0001](docs/rfcs/0001-architecture.md).
 | A web dashboard in English and Chinese, with OpenID Connect single sign-on ([docs/dashboard.md](docs/dashboard.md)) | Per-Worker analytics |
 
 Uploads that use an unsupported binding are rejected rather than deployed without it. See
-[docs/compatibility.md](docs/compatibility.md) for details and known differences, and
+[docs/compatibility.md](docs/compatibility.md) for details and known differences,
+[docs/wrangler-compatibility.md](docs/wrangler-compatibility.md) for the CI-verified Wrangler API compatibility matrix, and
 [docs/status.md](docs/status.md) for the project's progress and limitations.
 
 ## Quick start

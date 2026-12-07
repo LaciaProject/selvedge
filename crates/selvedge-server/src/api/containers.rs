@@ -49,6 +49,8 @@ pub fn routes() -> Router<State> {
     Router::new()
         .route(&format!("{base}/me"), get(me))
         .route(&format!("{base}/applications"), get(list).post(create))
+        .route(&format!("{base}/dash/applications"), get(list_dash_applications))
+        .route(&format!("{base}/dash/applications/{{id}}/instances"), get(list_dash_instances))
         .route(&format!("{base}/applications/{{id}}"), get(describe).patch(modify).delete(remove))
         .route(&format!("{base}/applications/{{id}}/status"), get(app_status))
         .route(&format!("{base}/applications/{{id}}/instances"), get(app_instances))
@@ -467,6 +469,40 @@ async fn app_instances(
     let id = account_access(&state, &caller, &account).await?;
     let _ = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
     Ok(ok(json!([])))
+}
+
+async fn list_dash_applications(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let apps: Vec<Value> = state.db.container_apps(&id).await?.iter().map(app_json).collect();
+    Ok(axum::Json(json!({
+        "success": true,
+        "errors": [],
+        "messages": [],
+        "result": apps,
+        "result_info": { "next_page_token": Value::Null },
+    }))
+    .into_response())
+}
+
+async fn list_dash_instances(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, app)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let _ = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
+    Ok(axum::Json(json!({
+        "success": true,
+        "errors": [],
+        "messages": [],
+        "result": { "instances": [], "durable_objects": [] },
+        "result_info": { "next_page_token": Value::Null },
+    }))
+    .into_response())
 }
 
 async fn app_deployments(

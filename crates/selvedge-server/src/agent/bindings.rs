@@ -51,15 +51,20 @@ pub fn serve(
     let account_header = HeaderValue::from_str(account.as_str())?;
     let auth = HeaderValue::from_str(&format!("Bearer {}", cfg.internal_token))?;
     let cache_dir = cfg.state_dir.join("assets").join(account.as_str());
+    let worker_cache = Arc::new(crate::edge_cache::EdgeCache::new(32 << 20));
     let handler = Arc::new(move |mut req: http::Request<hyper::body::Incoming>| {
         let cfg = cfg.clone();
         let account_header = account_header.clone();
         let auth = auth.clone();
         let cache_dir = cache_dir.clone();
+        let worker_cache = worker_cache.clone();
         let tailed = tailed.clone();
         let http = http.clone();
         let account = account.clone();
         async move {
+            if req.headers().contains_key(selvedge_workerd::render::CACHE_HEADER) {
+                return handle_cache_api(&worker_cache, &account, req).await;
+            }
             if req.headers().contains_key(selvedge_workerd::render::TAIL_HEADER) {
                 return forward_trace(&cfg, &http, &tailed, &account, req).await;
             }
@@ -263,4 +268,81 @@ async fn forward_trace(
         }
     });
     proxy::full(StatusCode::ACCEPTED, "")
+}
+
+/// Handles `workerd` `cacheApiOutbound` requests (`caches.default` and `caches.open(name)`).
+async fn handle_cache_api(
+    cache: &crate::edge_cache::EdgeCache,
+    account: &AccountId,
+    req: http::Request<hyper::body::Incoming>,
+) -> http::Response<Body> {
+    let namespace = req
+        .headers()
+        .get("cf-cache-namespace")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "default".into());
+    let host = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().host())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let path_and_query =
+        req.uri().path_and_query().map(|pq| pq.as_str().to_owned()).unwrap_or_else(|| "/".into());
+    let key =
+        crate::edge_cache::CacheKey { account: account.as_str().to_owned(), namespace, host, path_and_query };
+
+    match req.method().as_str() {
+        "GET" => match cache.get(&key, None) {
+            Some((status, headers, body, age)) => {
+                let mut resp = http::Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+                    .header("cf-cache-status", "HIT")
+                    .header("age", age.to_string());
+                for (k, v) in headers {
+                    if let (Ok(hn), Ok(hv)) =
+                        (http::header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
+                    {
+                        resp = resp.header(hn, hv);
+                    }
+                }
+                resp.body(Full::new(body).map_err(|e| match e {}).boxed())
+                    .unwrap_or_else(|_| proxy::full(StatusCode::INTERNAL_SERVER_ERROR, "cache build error"))
+            }
+            None => {
+                let mut resp = proxy::full(StatusCode::GATEWAY_TIMEOUT, "Asset not found in cache");
+                resp.headers_mut().insert("cf-cache-status", HeaderValue::from_static("MISS"));
+                resp
+            }
+        },
+        "PUT" => {
+            let max = crate::edge_cache::MAX_CACHE_OBJECT_BYTES + 16_384;
+            let Ok(raw) = http_body_util::Limited::new(req.into_body(), max).collect().await else {
+                return proxy::full(StatusCode::PAYLOAD_TOO_LARGE, "Cache object too large");
+            };
+            let raw_bytes = raw.to_bytes();
+            let Some((status, headers, body)) = crate::edge_cache::parse_serialized_http_response(&raw_bytes)
+            else {
+                return proxy::full(StatusCode::BAD_REQUEST, "Malformed cache payload");
+            };
+            let Some(ttl) = crate::edge_cache::cache_api_response_ttl(status, &headers) else {
+                return proxy::full(StatusCode::PAYLOAD_TOO_LARGE, "Response is not cacheable");
+            };
+            if cache.put(key, status, headers, body, ttl, 0) {
+                proxy::full(StatusCode::NO_CONTENT, "")
+            } else {
+                proxy::full(StatusCode::PAYLOAD_TOO_LARGE, "Cache storage failed")
+            }
+        }
+        "PURGE" => {
+            if cache.delete(&key) {
+                proxy::full(StatusCode::OK, "")
+            } else {
+                proxy::full(StatusCode::NOT_FOUND, "Not found")
+            }
+        }
+        _ => proxy::full(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed"),
+    }
 }

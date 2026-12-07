@@ -1,8 +1,9 @@
 # Compatibility
 
 Selvedge aims to run Workers written for Cloudflare unchanged, and to accept the requests that
-`wrangler` and the official SDKs send. This page lists what is supported and where behavior differs.
-If you find a difference that is not listed, please open an issue.
+`wrangler` and the official SDKs send. This page lists what is supported and where behavior differs;
+see also the auto-generated, CI-verified [Wrangler & Cloudflare API Compatibility Report](wrangler-compatibility.md)
+for the live endpoint coverage matrix. If you find a difference that is not listed, please open an issue.
 
 ## Runtime
 
@@ -16,6 +17,8 @@ compatibility date later than that release supports is lowered to the newest one
 | Compatibility dates and flags | Supported | Passed to workerd as given, except flags that are experimental in workerd (`unsafe_module`, `rtti_api`, ...), which uploads may not use; Cloudflare does not offer them either |
 | Outbound `fetch()` and `connect()` | Supported | Public addresses only; private, loopback and link-local addresses are refused |
 | `request.cf` | Partial | `httpProtocol`; `colo` if the operator names the site (`--colo`); built-in zero-dependency MaxMind DB (`.mmdb`) lookup via `--geoip-db` / `SELVEDGE_GEOIP_DB` (Helm `gateway.geoipDb`) for GeoLite2-Country/City/ASN & DB-IP databases; and fields mapped from trusted load balancer headers via `--cf-header field=header` (Helm `gateway.cfHeaders`, overrides GeoIP when both are set): `country`, `city`, `continent`, `region`, `regionCode`, `postalCode`, `metroCode`, `timezone`, `latitude`, `longitude`, `asn`, `asOrganization`, `tlsVersion`, `tlsCipher`, `clientTcpRtt`, with `isEUCountry` derived from `country`. Clients cannot spoof it |
+| `caches.default` / `caches.open(name)` | Supported | Backed by workerd's `cacheApiOutbound` wired to each account's bounded in-memory runner cache (`GET`/`PUT`/`PURGE`, `CF-Cache-Namespace`, `Cache-Control` TTL, `CF-Cache-Status: HIT/MISS`) |
+| Gateway Edge Cache & Rules | Supported | Bounded in-memory gateway HTTP cache (`--edge-cache-mb`, default 64 MiB; `CF-Cache-Status: HIT/MISS/BYPASS/DYNAMIC`; distributed purge via `/selvedge/cache/purge` & `/zones/{zone}/purge_cache`) plus per-account Edge Rules (WAF, route rate limits, redirects, header transforms; RFC 0011) |
 | Per-request CPU time limit (error 1102) | Different | Limits apply to the account's process (cgroup). A request stuck in a loop blocks every Worker of the account until the agent's health probe has failed for `--hang-timeout` (30 s); the agent then kills the process, which also fails the account's other in-flight requests |
 
 ## Bindings
@@ -327,6 +330,19 @@ Differences:
 - Versions are not tracked: `versionId` is empty, and an instance resumes on whatever code is
   deployed when it next runs.
 - `instances list` shows instances newest first and does not filter by status or date.
+
+## Containers
+
+When the operator enables a container registry (`--registry-host`, `--registry-token-key`, `--registry-token-cert`) and a container runtime backend (Docker for single-node or Kubernetes for clusters), `wrangler deploy` with `containers` in `wrangler.jsonc` works end-to-end: building the image, pushing it to the account's registry namespace, creating/updating the container application, rolling out new images, and running `ctx.container` (`start`, `exec`, `signal`, `monitor`, `destroy`, outbound HTTP/HTTPS interception).
+
+Set `CLOUDFLARE_CONTAINER_REGISTRY=<your-registry-host>` alongside `CLOUDFLARE_API_BASE_URL` so `wrangler` pushes to Selvedge's registry instead of `registry.cloudflare.com`.
+
+Supported `/containers` API endpoints: `GET /me`, `GET/POST /applications`, `GET/PATCH/DELETE /applications/{id}`, `GET /applications/{id}/status`, `GET /applications/{id}/instances`, `GET /applications/{id}/deployments`, `GET/POST /applications/{id}/rollouts`, `GET /applications/{id}/rollouts/{rollout}`, `GET /registries`, and `POST /registries/{domain}/credentials`.
+
+Differences:
+
+- Standalone Cloudchamber deployments without a Durable Object (`durable_objects.namespace_id`) are not supported; every container application binds to a Durable Object class.
+- Images must reside under `<registry-host>/<account-id>/`.
 
 ## wrangler tail
 

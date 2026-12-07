@@ -52,6 +52,8 @@ spec:
             - name: SELVEDGE_GEOIP_DB
               value: {{ join "," . | quote }}
             {{- end }}
+            - name: SELVEDGE_EDGE_CACHE_MB
+              value: {{ .Values.gateway.edgeCacheMb | default 64 | quote }}
             {{- if .Values.gateway.trustForwarded }}
             - name: SELVEDGE_TRUST_FORWARDED
               value: "true"

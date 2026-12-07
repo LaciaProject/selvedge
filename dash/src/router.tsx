@@ -155,6 +155,18 @@ const accountRoutes = [
   }),
   createRoute({
     getParentRoute: () => account,
+    path: "/edge",
+    validateSearch: tabSearch,
+    component: lazyRouteComponent(() => import("./pages/Edge"), "Edge"),
+  }),
+  createRoute({
+    getParentRoute: () => account,
+    path: "/observability",
+    validateSearch: tabSearch,
+    component: lazyRouteComponent(() => import("./pages/Observability"), "Observability"),
+  }),
+  createRoute({
+    getParentRoute: () => account,
     path: "/settings",
     validateSearch: tabSearch,
     component: lazyRouteComponent(() => import("./pages/settings/Settings"), "Settings"),

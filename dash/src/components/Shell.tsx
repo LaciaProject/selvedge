@@ -4,12 +4,14 @@ import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Sidebar } from "@cloudflare/kumo/components/sidebar";
 import {
+  BellRingingIcon,
   BuildingsIcon,
   CodeIcon,
   CubeIcon,
   DatabaseIcon,
   DesktopIcon,
   FlowArrowIcon,
+  FunnelIcon,
   GearIcon,
   GlobeIcon,
   HouseIcon,
@@ -56,10 +58,14 @@ const STORAGE_SECTIONS = [
 
 const NETWORK_SECURITY_SECTIONS = [
   { path: "/domains", icon: GlobeIcon, label: "nav.domains" },
+  { path: "/edge", icon: FunnelIcon, label: "nav.edge" },
   { path: "/access", icon: LockKeyIcon, label: "nav.access" },
 ] as const;
 
-const MANAGE_SECTIONS = [{ path: "/settings", icon: GearIcon, label: "nav.settings" }] as const;
+const MANAGE_SECTIONS = [
+  { path: "/observability", icon: BellRingingIcon, label: "nav.observability" },
+  { path: "/settings", icon: GearIcon, label: "nav.settings" },
+] as const;
 
 const ALL_ACCOUNTS_VALUE = "__all__";
 

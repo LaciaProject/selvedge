@@ -53,6 +53,8 @@ pub struct GatewayConfig {
     pub colo: Option<String>,
     /// Optional MaxMind `.mmdb` databases (City/Country/ASN) for built-in GeoIP (RFC 0010).
     pub geoip_dbs: Vec<std::path::PathBuf>,
+    /// In-memory HTTP edge cache budget in MiB (`0` disables gateway edge caching, RFC 0011).
+    pub edge_cache_mb: usize,
     /// After SIGTERM, how long to keep serving while health checks fail, so
     /// that kube-proxy and load balancers stop sending new connections first.
     pub drain_delay: Duration,
@@ -235,6 +237,14 @@ struct Shared {
     analytics: Mutex<HashMap<(String, String, i64), selvedge_store::analytics::AnalyticsDelta>>,
     /// Bounded buffer of Access enforcement log events flushed periodically to the API (RFC 0010).
     access_logs: Mutex<Vec<selvedge_store::access::AccessAuthLogInput>>,
+    /// Edge Rules, Cache Purge epochs, and Logpush account set synced from API (RFC 0011).
+    edge: RwLock<selvedge_store::edge::GatewayEdgeTable>,
+    /// Per-edge-rule rate-limit token buckets (`rule_id:key -> TokenBucket`, RFC 0011).
+    rule_buckets: RwLock<HashMap<String, TokenBucket>>,
+    /// Bounded in-memory HTTP edge cache (RFC 0011).
+    cache: crate::edge_cache::EdgeCache,
+    /// Bounded buffer of HTTP request logs for enabled Logpush accounts (RFC 0011).
+    http_logs: Mutex<Vec<crate::observability::HttpRequestLog>>,
     /// Optional built-in MaxMind GeoIP lookup tables (RFC 0010).
     geoip: crate::geoip::GeoIp,
     /// Runner addresses that passed their last health check, sorted.
@@ -266,8 +276,9 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
         tracing::info!(count = cfg.geoip_dbs.len(), "loaded MaxMind GeoIP databases");
         g
     };
+    let cache = crate::edge_cache::EdgeCache::new(cfg.edge_cache_mb.saturating_mul(1 << 20));
     let cfg = Arc::new(cfg);
-    let shared = Arc::new(Shared { geoip, ..Shared::default() });
+    let shared = Arc::new(Shared { geoip, cache, ..Shared::default() });
     use crate::tls::Role;
     let http = crate::tls::reqwest(reqwest::Client::builder(), &[Role::Api])
         .timeout(Duration::from_secs(5))
@@ -309,6 +320,7 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     flush_analytics(&http, &cfg, &shared).await;
                     flush_access_logs(&http, &cfg, &shared).await;
+                    flush_http_logs(&http, &cfg, &shared).await;
                 }
             }
         }),
@@ -387,6 +399,8 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
         tracing::warn!(limit = ?DRAIN_LIMIT, "requests still running after the drain limit; stopping anyway");
     }
     flush_analytics(&http, &cfg, &shared).await;
+    flush_access_logs(&http, &cfg, &shared).await;
+    flush_http_logs(&http, &cfg, &shared).await;
     for t in tasks {
         t.abort();
     }
@@ -418,6 +432,8 @@ async fn refresh_routes(
         access: crate::access::GatewayAccessTable,
         #[serde(default)]
         governance: selvedge_store::quotas::GatewayGovernance,
+        #[serde(default)]
+        edge: selvedge_store::edge::GatewayEdgeTable,
     }
     let table: Table = resp.json().await?;
     let map = table.routes.into_iter().map(|r| (r.hostname.clone(), r)).collect();
@@ -426,6 +442,15 @@ async fn refresh_routes(
     *shared.access.write().expect("poisoned") = table.access;
     shared.buckets.write().expect("poisoned").retain(|k, _| table.governance.rate_limits.contains_key(k));
     *shared.governance.write().expect("poisoned") = table.governance;
+    shared.cache.apply_purges(&table.edge.purges);
+    let active_rule_ids: HashSet<String> =
+        table.edge.rules.values().flat_map(|v| v.iter().map(|r| r.id.clone())).collect();
+    shared
+        .rule_buckets
+        .write()
+        .expect("poisoned")
+        .retain(|k, _| k.split(':').next().is_some_and(|id| active_rule_ids.contains(id)));
+    *shared.edge.write().expect("poisoned") = table.edge;
     *etag = new_etag;
     shared.routes_loaded.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
@@ -667,6 +692,7 @@ async fn route(
     let req_path_and_query =
         req.uri().path_and_query().map(|pq| pq.as_str().to_owned()).unwrap_or_else(|| "/".into());
     let req_path = req.uri().path().to_owned();
+    let req_query = req.uri().query().map(str::to_owned);
     let accept_html = req
         .headers()
         .get(http::header::ACCEPT)
@@ -702,10 +728,245 @@ async fn route(
     let proto = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("http").to_owned();
     let parsed_ip = client_ip.parse::<std::net::IpAddr>().ok();
     let cf_val = request_cf(cfg, &shared.geoip, parsed_ip, version, headers);
+    let cf_country = cf_val.get("country").and_then(|v| v.as_str()).map(str::to_owned);
+    let req_headers_snap = headers.clone();
+
+    // Snapshot account Edge Rules, Cache Purge state, and HTTP Logpush opt-in (RFC 0011).
+    let (account_rules, purge_state, logpush_enabled) = if !internal {
+        let edge = shared.edge.read().expect("poisoned");
+        let acct = route.account_id.as_str();
+        (
+            edge.rules.get(acct).cloned().unwrap_or_default(),
+            edge.purges.get(acct).cloned(),
+            edge.http_logpush_accounts.iter().any(|a| a == acct),
+        )
+    } else {
+        (Vec::new(), None, false)
+    };
+
+    // Execute Gateway Edge Rules: WAF -> Rate Limit -> Redirect -> Header Transform (RFC 0011).
+    let mut resp_set_headers: Vec<(String, String)> = Vec::new();
+    let mut resp_remove_headers: Vec<String> = Vec::new();
+    if !internal
+        && !account_rules.is_empty()
+        && let Some(host) = req_host.as_deref()
+    {
+        let match_ctx = crate::edge_rules::MatchContext {
+            host,
+            path: &req_path,
+            method: method.as_str(),
+            client_ip: parsed_ip,
+            country: cf_country.as_deref(),
+            headers: &req_headers_snap,
+        };
+        // Phase 1: WAF
+        for rule in
+            crate::edge_rules::rules_for_phase(&account_rules, selvedge_store::edge::EdgeRulePhase::Waf)
+        {
+            if !crate::edge_rules::rule_matches(&rule.matcher, &match_ctx) {
+                continue;
+            }
+            match &rule.action {
+                selvedge_store::edge::EdgeRuleAction::Allow {} => break,
+                selvedge_store::edge::EdgeRuleAction::Block { status, body } => {
+                    let code = StatusCode::from_u16(*status).unwrap_or(StatusCode::FORBIDDEN);
+                    let mut resp =
+                        proxy::full(code, body.clone().unwrap_or_else(|| "Blocked by Edge WAF".into()));
+                    if let Ok(v) = HeaderValue::from_str(&rule.name) {
+                        resp.headers_mut().insert("x-selvedge-waf-rule", v);
+                    }
+                    record_analytics(
+                        shared,
+                        route.account_id.as_str(),
+                        &route.service,
+                        resp.status(),
+                        start.elapsed(),
+                        false,
+                        false,
+                    );
+                    if logpush_enabled {
+                        record_http_log(
+                            shared,
+                            &route,
+                            host,
+                            method.as_str(),
+                            &req_path,
+                            resp.status(),
+                            start.elapsed(),
+                            &client_ip,
+                            cf_country.as_deref(),
+                            None,
+                            Some(&rule.name),
+                            false,
+                            false,
+                        );
+                    }
+                    return resp;
+                }
+                _ => {}
+            }
+        }
+        // Phase 2: Route-level Rate Limit
+        for rule in
+            crate::edge_rules::rules_for_phase(&account_rules, selvedge_store::edge::EdgeRulePhase::RateLimit)
+        {
+            if !crate::edge_rules::rule_matches(&rule.matcher, &match_ctx) {
+                continue;
+            }
+            if let selvedge_store::edge::EdgeRuleAction::RateLimit { requests_per_minute, key_by } =
+                &rule.action
+            {
+                let bucket_key = match key_by.as_str() {
+                    "account" => format!("{}:acct", rule.id),
+                    "ip_path" => format!("{}:{client_ip}:{req_path}", rule.id),
+                    _ => format!("{}:{client_ip}", rule.id),
+                };
+                let decision = {
+                    let mut buckets = shared.rule_buckets.write().expect("poisoned");
+                    if buckets.len() > 20_000 && !buckets.contains_key(&bucket_key) {
+                        buckets.clear();
+                    }
+                    let now = std::time::Instant::now();
+                    buckets
+                        .entry(bucket_key)
+                        .or_insert_with(|| TokenBucket::new(*requests_per_minute, now))
+                        .take(*requests_per_minute, now)
+                };
+                match decision {
+                    Ok(rem) => rate_limit_headers = Some((*requests_per_minute, rem)),
+                    Err(retry_after) => {
+                        crate::metrics::GATEWAY_RATE_LIMITED.inc(&[]);
+                        let mut resp = proxy::full(StatusCode::TOO_MANY_REQUESTS, "Edge rate limit exceeded");
+                        let h = resp.headers_mut();
+                        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+                            h.insert(http::header::RETRY_AFTER, v);
+                        }
+                        if let Ok(v) = HeaderValue::from_str(&requests_per_minute.to_string()) {
+                            h.insert("x-ratelimit-limit", v);
+                        }
+                        h.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+                        record_analytics(
+                            shared,
+                            route.account_id.as_str(),
+                            &route.service,
+                            resp.status(),
+                            start.elapsed(),
+                            true,
+                            false,
+                        );
+                        if logpush_enabled {
+                            record_http_log(
+                                shared,
+                                &route,
+                                host,
+                                method.as_str(),
+                                &req_path,
+                                resp.status(),
+                                start.elapsed(),
+                                &client_ip,
+                                cf_country.as_deref(),
+                                None,
+                                Some(&rule.name),
+                                true,
+                                false,
+                            );
+                        }
+                        return resp;
+                    }
+                }
+            }
+        }
+        // Phase 3: Redirect Rules
+        for rule in
+            crate::edge_rules::rules_for_phase(&account_rules, selvedge_store::edge::EdgeRulePhase::Redirect)
+        {
+            if !crate::edge_rules::rule_matches(&rule.matcher, &match_ctx) {
+                continue;
+            }
+            if let selvedge_store::edge::EdgeRuleAction::Redirect {
+                target_url,
+                status_code,
+                preserve_query,
+            } = &rule.action
+            {
+                let loc = crate::edge_rules::build_redirect_location(
+                    target_url,
+                    req_query.as_deref(),
+                    *preserve_query,
+                );
+                let code = StatusCode::from_u16(*status_code).unwrap_or(StatusCode::FOUND);
+                let mut resp = proxy::full(code, "");
+                if let Ok(v) = HeaderValue::from_str(&loc) {
+                    resp.headers_mut().insert(http::header::LOCATION, v);
+                }
+                record_analytics(
+                    shared,
+                    route.account_id.as_str(),
+                    &route.service,
+                    resp.status(),
+                    start.elapsed(),
+                    false,
+                    false,
+                );
+                if logpush_enabled {
+                    record_http_log(
+                        shared,
+                        &route,
+                        host,
+                        method.as_str(),
+                        &req_path,
+                        resp.status(),
+                        start.elapsed(),
+                        &client_ip,
+                        cf_country.as_deref(),
+                        None,
+                        None,
+                        false,
+                        false,
+                    );
+                }
+                return resp;
+            }
+        }
+        // Phase 4: Header Transforms
+        for rule in
+            crate::edge_rules::rules_for_phase(&account_rules, selvedge_store::edge::EdgeRulePhase::Transform)
+        {
+            if !crate::edge_rules::rule_matches(&rule.matcher, &match_ctx) {
+                continue;
+            }
+            if let selvedge_store::edge::EdgeRuleAction::Transform {
+                set_request_headers,
+                remove_request_headers,
+                set_response_headers,
+                remove_response_headers,
+            } = &rule.action
+            {
+                for name in remove_request_headers {
+                    if let Ok(hn) = http::header::HeaderName::from_bytes(name.as_bytes()) {
+                        headers.remove(hn);
+                    }
+                }
+                for (name, val) in set_request_headers {
+                    if let (Ok(hn), Ok(hv)) =
+                        (http::header::HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(val))
+                    {
+                        headers.insert(hn, hv);
+                    }
+                }
+                for name in remove_response_headers {
+                    resp_remove_headers.push(name.clone());
+                }
+                for (name, val) in set_response_headers {
+                    resp_set_headers.push((name.clone(), val.clone()));
+                }
+            }
+        }
+    }
 
     // Enforce Selvedge Access policies on external requests (RFC 0005).
+    let mut access_cacheable = true;
     if !internal && let Some(host) = req_host.as_deref() {
-        let country = cf_val.get("country").and_then(|v| v.as_str()).map(str::to_owned);
         match enforce_access(
             http,
             cfg,
@@ -719,7 +980,7 @@ async fn route(
                 path_and_query: &req_path_and_query,
                 accept_html,
                 client_ip: &client_ip,
-                country: country.as_deref(),
+                country: cf_country.as_deref(),
                 client_id: access_client_id.as_deref(),
                 client_secret: access_client_secret.as_deref(),
                 jwt_presented: access_jwt_presented.as_deref(),
@@ -728,6 +989,9 @@ async fn route(
         .await
         {
             AccessDecision::Allow(injected) => {
+                if injected.jwt.is_some() || injected.email.is_some() || injected.client_id.is_some() {
+                    access_cacheable = false;
+                }
                 if let Some(jwt) = injected.jwt
                     && let Ok(v) = HeaderValue::from_str(&jwt)
                 {
@@ -755,9 +1019,90 @@ async fn route(
                     false,
                     denied,
                 );
+                if logpush_enabled {
+                    record_http_log(
+                        shared,
+                        &route,
+                        host,
+                        method.as_str(),
+                        &req_path,
+                        resp.status(),
+                        start.elapsed(),
+                        &client_ip,
+                        cf_country.as_deref(),
+                        None,
+                        None,
+                        false,
+                        denied,
+                    );
+                }
                 return resp;
             }
         }
+    }
+
+    // Check Gateway HTTP Edge Cache before forwarding to runners (RFC 0011).
+    let req_cache_allowed = !internal
+        && access_cacheable
+        && shared.cache.enabled()
+        && crate::edge_cache::request_allows_cache(&method, &req_headers_snap);
+    let edge_cache_key = req_cache_allowed.then(|| crate::edge_cache::CacheKey {
+        account: route.account_id.as_str().to_owned(),
+        namespace: "edge".into(),
+        host: req_host.clone().unwrap_or_default(),
+        path_and_query: req_path_and_query.clone(),
+    });
+    if let Some(ref key) = edge_cache_key
+        && let Some((status, cached_headers, body, age)) = shared.cache.get(key, purge_state.as_ref())
+    {
+        let body_out = if method == http::Method::HEAD { bytes::Bytes::new() } else { body };
+        let mut r = Response::builder()
+            .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+            .body(http_body_util::BodyExt::boxed(http_body_util::BodyExt::map_err(
+                http_body_util::Full::new(body_out),
+                |e| match e {},
+            )))
+            .unwrap_or_else(|_| proxy::full(StatusCode::INTERNAL_SERVER_ERROR, "cache build error"));
+        for (k, v) in cached_headers {
+            if let (Ok(hn), Ok(hv)) =
+                (http::header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
+            {
+                r.headers_mut().append(hn, hv);
+            }
+        }
+        r.headers_mut().insert("cf-cache-status", HeaderValue::from_static("HIT"));
+        if let Ok(v) = HeaderValue::from_str(&age.to_string()) {
+            r.headers_mut().insert(http::header::AGE, v);
+        }
+        apply_response_transforms(r.headers_mut(), &resp_remove_headers, &resp_set_headers);
+        apply_rate_limit_headers(r.headers_mut(), rate_limit_headers);
+        record_analytics(
+            shared,
+            route.account_id.as_str(),
+            &route.service,
+            r.status(),
+            start.elapsed(),
+            false,
+            false,
+        );
+        if logpush_enabled {
+            record_http_log(
+                shared,
+                &route,
+                req_host.as_deref().unwrap_or(""),
+                method.as_str(),
+                &req_path,
+                r.status(),
+                start.elapsed(),
+                &client_ip,
+                cf_country.as_deref(),
+                Some("HIT"),
+                None,
+                false,
+                false,
+            );
+        }
+        return r;
     }
 
     let (Ok(account), Ok(script), Ok(token)) = (
@@ -803,15 +1148,87 @@ async fn route(
     for addr in &ranked {
         match proxy::POOL.request(addr, crate::tls::Role::Runner, req).await {
             Ok(mut r) => {
-                if let Some((limit, remaining)) = rate_limit_headers {
-                    let h = r.headers_mut();
-                    if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
-                        h.insert("x-ratelimit-limit", v);
-                    }
-                    if let Ok(v) = HeaderValue::from_str(&remaining.to_string()) {
-                        h.insert("x-ratelimit-remaining", v);
+                apply_response_transforms(r.headers_mut(), &resp_remove_headers, &resp_set_headers);
+                apply_rate_limit_headers(r.headers_mut(), rate_limit_headers);
+
+                let mut cache_status: Option<&'static str> = None;
+                if !internal && shared.cache.enabled() {
+                    let ttl = edge_cache_key.as_ref().and_then(|_| {
+                        crate::edge_cache::gateway_response_ttl(
+                            &req_headers_snap,
+                            r.status().as_u16(),
+                            r.headers(),
+                        )
+                    });
+                    let len_ok = r
+                        .headers()
+                        .get(http::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .is_none_or(|n| n <= crate::edge_cache::MAX_CACHE_OBJECT_BYTES);
+                    if let (Some(key), Some(ttl)) = (edge_cache_key, ttl)
+                        && method == http::Method::GET
+                        && len_ok
+                    {
+                        let (parts, body) = r.into_parts();
+                        match http_body_util::BodyExt::collect(http_body_util::Limited::new(
+                            body,
+                            crate::edge_cache::MAX_CACHE_OBJECT_BYTES,
+                        ))
+                        .await
+                        {
+                            Ok(collected) => {
+                                let bytes = collected.to_bytes();
+                                let stored_headers: Vec<(String, String)> = parts
+                                    .headers
+                                    .iter()
+                                    .filter_map(|(k, v)| {
+                                        let name = k.as_str();
+                                        if crate::edge_cache::is_hop_by_hop_header(name) {
+                                            return None;
+                                        }
+                                        v.to_str().ok().map(|s| (name.to_owned(), s.to_owned()))
+                                    })
+                                    .collect();
+                                let epoch = crate::edge_cache::effective_purge_epoch(purge_state.as_ref());
+                                shared.cache.put(
+                                    key,
+                                    parts.status.as_u16(),
+                                    stored_headers,
+                                    bytes.clone(),
+                                    ttl,
+                                    epoch,
+                                );
+                                let mut rebuilt = Response::from_parts(
+                                    parts,
+                                    http_body_util::BodyExt::boxed(http_body_util::BodyExt::map_err(
+                                        http_body_util::Full::new(bytes),
+                                        |e| match e {},
+                                    )),
+                                );
+                                rebuilt
+                                    .headers_mut()
+                                    .insert("cf-cache-status", HeaderValue::from_static("MISS"));
+                                cache_status = Some("MISS");
+                                r = rebuilt;
+                            }
+                            Err(_) => {
+                                let mut err_resp =
+                                    proxy::full(StatusCode::BAD_GATEWAY, "cacheable response exceeded 2 MiB");
+                                err_resp
+                                    .headers_mut()
+                                    .insert("cf-cache-status", HeaderValue::from_static("BYPASS"));
+                                cache_status = Some("BYPASS");
+                                r = err_resp;
+                            }
+                        }
+                    } else {
+                        let st = if !req_cache_allowed { "BYPASS" } else { "DYNAMIC" };
+                        r.headers_mut().insert("cf-cache-status", HeaderValue::from_static(st));
+                        cache_status = Some(st);
                     }
                 }
+
                 if !internal {
                     record_analytics(
                         shared,
@@ -822,6 +1239,23 @@ async fn route(
                         false,
                         false,
                     );
+                    if logpush_enabled {
+                        record_http_log(
+                            shared,
+                            &route,
+                            req_host.as_deref().unwrap_or(""),
+                            method.as_str(),
+                            &req_path,
+                            r.status(),
+                            start.elapsed(),
+                            &client_ip,
+                            cf_country.as_deref(),
+                            cache_status,
+                            None,
+                            false,
+                            false,
+                        );
+                    }
                 }
                 return r;
             }
@@ -867,6 +1301,100 @@ async fn route(
 
 const ANALYTICS_MAX_KEYS: usize = 10_000;
 const ACCESS_LOG_MAX_BUFFERED: usize = 2_000;
+const HTTP_LOG_MAX_BUFFERED: usize = 2_000;
+
+fn apply_response_transforms(
+    headers: &mut http::HeaderMap,
+    remove_headers: &[String],
+    set_headers: &[(String, String)],
+) {
+    for name in remove_headers {
+        if let Ok(hn) = http::header::HeaderName::from_bytes(name.as_bytes()) {
+            headers.remove(hn);
+        }
+    }
+    for (name, val) in set_headers {
+        if let (Ok(hn), Ok(hv)) =
+            (http::header::HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(val))
+        {
+            headers.insert(hn, hv);
+        }
+    }
+}
+
+fn apply_rate_limit_headers(headers: &mut http::HeaderMap, rate_limit_headers: Option<(u32, u32)>) {
+    if let Some((limit, remaining)) = rate_limit_headers {
+        if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
+            headers.insert("x-ratelimit-limit", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&remaining.to_string()) {
+            headers.insert("x-ratelimit-remaining", v);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_http_log(
+    shared: &Shared,
+    route: &Route,
+    host: &str,
+    method: &str,
+    path: &str,
+    status: StatusCode,
+    took: Duration,
+    client_ip: &str,
+    country: Option<&str>,
+    cache_status: Option<&str>,
+    waf_rule: Option<&str>,
+    rate_limited: bool,
+    access_denied: bool,
+) {
+    let entry = crate::observability::HttpRequestLog {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        account_id: route.account_id.as_str().to_owned(),
+        script: route.service.clone(),
+        host: host.to_owned(),
+        method: method.to_owned(),
+        path: path.to_owned(),
+        status: status.as_u16(),
+        duration_ms: took.as_millis() as u64,
+        client_ip: client_ip.to_owned(),
+        country: country.map(str::to_owned),
+        cache_status: cache_status.map(str::to_owned),
+        waf_rule: waf_rule.map(str::to_owned),
+        rate_limited,
+        access_denied,
+    };
+    let mut buf = shared.http_logs.lock().expect("poisoned");
+    if buf.len() >= HTTP_LOG_MAX_BUFFERED {
+        let drop_n = buf.len() - HTTP_LOG_MAX_BUFFERED + 1;
+        buf.drain(..drop_n);
+    }
+    buf.push(entry);
+}
+
+async fn flush_http_logs(http: &reqwest::Client, cfg: &GatewayConfig, shared: &Shared) {
+    let batch = {
+        let mut buf = shared.http_logs.lock().expect("poisoned");
+        if buf.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *buf)
+    };
+    let resp = http
+        .post(format!("{}/internal/v1/logpush/http", cfg.api_url))
+        .bearer_auth(&cfg.internal_token)
+        .json(&batch)
+        .send()
+        .await;
+    if let Err(e) = resp.and_then(|r| r.error_for_status().map(|_| ())) {
+        tracing::warn!(
+            error = %format!("{e:#}"),
+            count = batch.len(),
+            "flushing gateway HTTP Logpush batch failed; dropping batch"
+        );
+    }
+}
 
 fn record_access_log(shared: &Shared, entry: selvedge_store::access::AccessAuthLogInput) {
     let mut buf = shared.access_logs.lock().expect("poisoned");
@@ -1407,6 +1935,7 @@ mod tests {
                 .unwrap(),
             colo: colo.map(str::to_owned),
             geoip_dbs: vec![],
+            edge_cache_mb: 8,
             drain_delay: Duration::ZERO,
         }
     }

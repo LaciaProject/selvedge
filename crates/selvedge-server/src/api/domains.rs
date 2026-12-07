@@ -1,9 +1,9 @@
 //! Workers Custom Domains (`/workers/domains`): a hostname served by a script.
 
 use axum::Router;
-use axum::extract::{Path, State as AxState};
+use axum::extract::{Path, Query, State as AxState};
 use axum::response::Response;
-use axum::routing::{delete, get};
+use axum::routing::get;
 use selvedge_core::validate_script_name;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,7 +14,9 @@ use crate::error::{ApiError, ApiResult, ok};
 pub fn routes() -> Router<State> {
     Router::new()
         .route("/client/v4/accounts/{account}/workers/domains", get(list).put(attach))
-        .route("/client/v4/accounts/{account}/workers/domains/{id}", delete(detach))
+        .route("/client/v4/accounts/{account}/workers/domains/{id}", get(get_one).delete(detach))
+        .route("/client/v4/accounts/{account}/workers/domains/records", get(list).put(attach))
+        .route("/client/v4/accounts/{account}/workers/domains/records/{id}", get(get_one).delete(detach))
 }
 
 /// A DNS hostname: labels of letters, digits and hyphens.
@@ -74,21 +76,56 @@ async fn attach(
     })))
 }
 
+#[derive(Deserialize, Default)]
+struct ListQuery {
+    service: Option<String>,
+    hostname: Option<String>,
+}
+
 async fn list(
     AxState(state): AxState<State>,
     caller: Caller,
     Path(account): Path<String>,
+    Query(q): Query<ListQuery>,
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
     let domains = state.db.domains(&id).await?;
     Ok(ok(json!(
         domains
             .iter()
+            .filter(|(_, _, svc)| q.service.as_deref().is_none_or(|s| s == svc))
+            .filter(|(_, host, _)| q.hostname.as_deref().is_none_or(|h| h.eq_ignore_ascii_case(host)))
             .map(|(id, hostname, service)| json!({
-                "id": id, "hostname": hostname, "service": service, "environment": "production",
+                "id": id,
+                "hostname": hostname,
+                "service": service,
+                "environment": "production",
+                "zone_id": "",
+                "zone_name": "",
             }))
             .collect::<Vec<_>>()
     )))
+}
+
+async fn get_one(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, domain)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let domains = state.db.domains(&id).await?;
+    let (dom_id, hostname, service) = domains
+        .into_iter()
+        .find(|(d_id, _, _)| *d_id == domain)
+        .ok_or_else(|| ApiError::not_found("Domain not found"))?;
+    Ok(ok(json!({
+        "id": dom_id,
+        "hostname": hostname,
+        "service": service,
+        "environment": "production",
+        "zone_id": "",
+        "zone_name": "",
+    })))
 }
 
 async fn detach(

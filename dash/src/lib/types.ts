@@ -414,3 +414,112 @@ export type AnalyticsReport = {
   series: AnalyticsBucket[];
   by_script: AnalyticsScriptSummary[];
 };
+
+export type EdgeRulePhase = "waf" | "rate_limit" | "redirect" | "transform";
+
+export type EdgeHeaderMatch = {
+  name: string;
+  value: string;
+  contains?: boolean;
+};
+
+export type EdgeRuleMatch = {
+  hosts?: string[];
+  path_prefix?: string | null;
+  methods?: string[];
+  countries?: string[];
+  ip_cidrs?: string[];
+  user_agent_contains?: string[];
+  header_match?: EdgeHeaderMatch | null;
+};
+
+export type EdgeRuleAction =
+  | { type: "block"; status?: number; body?: string | null }
+  | { type: "allow" }
+  | { type: "rate_limit"; requests_per_minute: number; key_by?: string }
+  | { type: "redirect"; target_url: string; status_code?: number; preserve_query?: boolean }
+  | {
+      type: "transform";
+      set_request_headers?: Record<string, string>;
+      remove_request_headers?: string[];
+      set_response_headers?: Record<string, string>;
+      remove_response_headers?: string[];
+    };
+
+export type EdgeRule = {
+  id: string;
+  account_id: string;
+  name: string;
+  phase: EdgeRulePhase;
+  priority: number;
+  enabled: boolean;
+  matcher: EdgeRuleMatch;
+  action: EdgeRuleAction;
+  created_at: string;
+  updated_at: string;
+};
+
+export type EdgeCachePurgeState = {
+  purge_epoch: number;
+  prefix_entries: { epoch: number; host?: string | null; prefix: string }[];
+  last_purged_at: string | null;
+};
+
+export type LogpushJob = {
+  id: string;
+  account_id: string;
+  name: string;
+  dataset: "http_requests" | "access_events";
+  destination_type: "http" | "r2";
+  destination_conf: Record<string, unknown>;
+  has_secret: boolean;
+  sample_rate: number;
+  enabled: boolean;
+  total_pushed: number;
+  last_pushed_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AlertWebhook = {
+  id: string;
+  account_id: string;
+  name: string;
+  url: string;
+  has_secret: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AlertRule = {
+  id: string;
+  account_id: string;
+  name: string;
+  metric: "error_5xx_count" | "error_5xx_rate" | "rate_limited_count" | "access_denied_count" | "avg_latency_ms";
+  threshold: number;
+  window_minutes: number;
+  cooldown_minutes: number;
+  script_name: string | null;
+  webhook_id: string;
+  enabled: boolean;
+  last_triggered_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AlertDelivery = {
+  id: string;
+  account_id: string;
+  rule_id: string | null;
+  rule_name: string;
+  webhook_id: string | null;
+  webhook_name: string;
+  metric: string;
+  observed_value: number;
+  threshold: number;
+  status_code: number | null;
+  ok: boolean;
+  error: string | null;
+  created_at: string;
+};

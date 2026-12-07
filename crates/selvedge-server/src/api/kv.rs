@@ -28,6 +28,7 @@ pub fn routes() -> Router<State> {
         .route(&format!("{ns}/{{ns}}/values/{{*key}}"), get(get_value).put(put_value).delete(delete_value))
         .route(&format!("{ns}/{{ns}}/metadata/{{*key}}"), get(get_metadata))
         .route(&format!("{ns}/{{ns}}/bulk"), put(bulk_put).delete(bulk_delete_legacy))
+        .route(&format!("{ns}/{{ns}}/bulk/get"), post(bulk_get))
         .route(&format!("{ns}/{{ns}}/bulk/delete"), post(bulk_delete))
 }
 
@@ -301,6 +302,54 @@ async fn bulk_put(
         state.db.kv_put(&ns, key, entry).await?;
     }
     Ok(ok(json!({ "successful_key_count": entries.len(), "unsuccessful_keys": [] })))
+}
+
+#[derive(Deserialize)]
+struct BulkGetBody {
+    keys: Vec<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(rename = "withMetadata", default)]
+    with_metadata: bool,
+}
+
+async fn bulk_get(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, ns)): Path<(String, String)>,
+    super::JsonBody(body): super::JsonBody<BulkGetBody>,
+) -> ApiResult<Response> {
+    let (_, ns) = namespace_access(&state, &caller, &account, &ns).await?;
+    if body.keys.len() > 100 {
+        return Err(ApiError::bad_request("at most 100 keys per bulk/get request"));
+    }
+    let as_json = body.kind.as_deref() == Some("json");
+    let mut values = serde_json::Map::new();
+    for key in &body.keys {
+        let entry = state.db.kv_get(&ns, key).await?;
+        let val = match entry {
+            None => Value::Null,
+            Some(e) => {
+                let text = String::from_utf8_lossy(&e.value).into_owned();
+                let parsed = if as_json {
+                    serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text))
+                } else {
+                    Value::String(text)
+                };
+                if body.with_metadata {
+                    let meta = e
+                        .metadata
+                        .and_then(|m| serde_json::from_str::<Value>(&m).ok())
+                        .unwrap_or(Value::Null);
+                    json!({ "value": parsed, "metadata": meta })
+                } else {
+                    parsed
+                }
+            }
+        };
+        values.insert(key.clone(), val);
+    }
+    Ok(ok(json!({ "values": values })))
 }
 
 async fn bulk_delete(

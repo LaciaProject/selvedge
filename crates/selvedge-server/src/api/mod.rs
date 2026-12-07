@@ -7,10 +7,12 @@ mod assets;
 pub mod containers;
 mod d1;
 mod domains;
+mod edge;
 mod internal;
 mod kv;
 mod members;
 mod notifications;
+mod observability;
 mod queues;
 mod r2;
 
@@ -84,6 +86,8 @@ pub fn router(state: State) -> Router {
         .merge(r2::routes())
         .merge(notifications::routes())
         .merge(d1::routes())
+        .merge(edge::routes())
+        .merge(observability::routes())
         .merge(queues::routes())
         .merge(containers::routes())
         .merge(internal::routes())

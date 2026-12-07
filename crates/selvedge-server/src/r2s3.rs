@@ -524,6 +524,10 @@ async fn dispatch(st: &S3State, req: Request) -> S3Result<Response> {
     {
         return Ok(public_read(st, bucket, &parts.method, &path, &parts.headers).await);
     }
+    // Unsigned browser CORS preflight against the S3 endpoint (e.g. before presigned PUT/GET).
+    if parts.method == Method::OPTIONS && parts.headers.contains_key(http::header::ORIGIN) {
+        return s3_preflight(st, &path, &query, &parts.headers).await;
+    }
     let (account, payload) = authenticate(st, &parts.method, &path, &query, &parts.headers).await?;
     let pairs = query_pairs(&query);
     let has = |k: &str| pairs.iter().any(|(n, _)| n == k);
@@ -553,36 +557,48 @@ async fn dispatch(st: &S3State, req: Request) -> S3Result<Response> {
         };
     }
     let Some(key) = key else {
-        return match method {
-            Method::PUT => create_bucket(st, &account, &bucket_name).await,
-            Method::DELETE => delete_bucket(st, &account, &bucket_name).await,
+        let mut resp = match method {
+            Method::PUT if !has("cors") => create_bucket(st, &account, &bucket_name).await?,
+            Method::DELETE if !has("cors") => delete_bucket(st, &account, &bucket_name).await?,
             _ => {
                 let bucket = open(st, &account, &bucket_name).await?;
                 match method {
-                    Method::HEAD => Ok(StatusCode::OK.into_response()),
+                    Method::HEAD => StatusCode::OK.into_response(),
+                    Method::GET if has("cors") => get_bucket_cors(st, &bucket.id).await?,
+                    Method::PUT if has("cors") => put_bucket_cors(st, &bucket.id, body).await?,
+                    Method::DELETE if has("cors") => delete_bucket_cors(st, &bucket.id).await?,
                     Method::GET if has("location") => {
-                        Ok(xml(StatusCode::OK, "<LocationConstraint>auto</LocationConstraint>".into()))
+                        xml(StatusCode::OK, "<LocationConstraint>auto</LocationConstraint>".into())
                     }
-                    Method::GET if has("uploads") => Ok(xml(
+                    Method::GET if has("uploads") => xml(
                         StatusCode::OK,
                         format!(
                             "<ListMultipartUploadsResult><Bucket>{}</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>",
                             esc(&bucket_name)
                         ),
-                    )),
-                    Method::GET => list_objects(&bucket, &bucket_name, &pairs).await,
-                    Method::POST if has("delete") => delete_objects(&bucket, body).await,
-                    _ => Err(S3Error::bad("unsupported bucket request")),
+                    ),
+                    Method::GET => list_objects(&bucket, &bucket_name, &pairs).await?,
+                    Method::POST if has("delete") => delete_objects(&bucket, body).await?,
+                    _ => return Err(S3Error::bad("unsupported bucket request")),
                 }
             }
         };
+        if headers.contains_key(http::header::ORIGIN)
+            && let Ok(Some((bid, _))) = st.db.r2_bucket(&account, &bucket_name).await
+            && let Ok(raw) = st.db.r2_cors(&bid).await
+        {
+            let rules = crate::r2cors::load_rules(&raw);
+            crate::r2cors::apply_actual_cors(&rules, headers, &method, resp.headers_mut());
+        }
+        return Ok(resp);
     };
     let bucket = open(st, &account, &bucket_name).await?;
-    match method {
+    let bucket_id = bucket.id.clone();
+    let mut resp = match method {
         Method::GET if has("uploadId") => {
-            list_parts(st, &bucket, &bucket_name, &key, &q("uploadId").unwrap_or_default()).await
+            list_parts(st, &bucket, &bucket_name, &key, &q("uploadId").unwrap_or_default()).await?
         }
-        Method::GET | Method::HEAD => get_object(&bucket, &key, headers, method == Method::HEAD).await,
+        Method::GET | Method::HEAD => get_object(&bucket, &key, headers, method == Method::HEAD).await?,
         Method::PUT if has("uploadId") => {
             let number: u64 = q("partNumber")
                 .and_then(|n| n.parse().ok())
@@ -590,46 +606,55 @@ async fn dispatch(st: &S3State, req: Request) -> S3Result<Response> {
             let etag = bucket
                 .upload_part(&key, &q("uploadId").unwrap_or_default(), number, body_stream(body, &payload))
                 .await?;
-            Ok((StatusCode::OK, [("etag", format!("\"{etag}\""))]).into_response())
+            (StatusCode::OK, [("etag", format!("\"{etag}\""))]).into_response()
         }
         Method::PUT if headers.contains_key("x-amz-copy-source") => {
-            copy_object(st, &account, &bucket, &key, headers).await
+            copy_object(st, &account, &bucket, &key, headers).await?
         }
         Method::PUT => {
             let req = put_request(headers, &payload);
             match bucket.put(&key, &req, body_stream(body, &payload)).await? {
-                Some(o) => Ok((StatusCode::OK, [("etag", format!("\"{}\"", o.etag))]).into_response()),
-                None => Err(S3Error::new(
-                    StatusCode::PRECONDITION_FAILED,
-                    "PreconditionFailed",
-                    "At least one of the pre-conditions you specified did not hold",
-                )),
+                Some(o) => (StatusCode::OK, [("etag", format!("\"{}\"", o.etag))]).into_response(),
+                None => {
+                    return Err(S3Error::new(
+                        StatusCode::PRECONDITION_FAILED,
+                        "PreconditionFailed",
+                        "At least one of the pre-conditions you specified did not hold",
+                    ));
+                }
             }
         }
         Method::DELETE if has("uploadId") => {
             bucket.abort_upload(&key, &q("uploadId").unwrap_or_default()).await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
+            StatusCode::NO_CONTENT.into_response()
         }
         Method::DELETE => {
             bucket.delete(vec![key]).await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
+            StatusCode::NO_CONTENT.into_response()
         }
         Method::POST if has("uploads") => {
             let id = bucket.create_upload(&key, &put_request(headers, &Payload::Unsigned)).await?;
-            Ok(xml(
+            xml(
                 StatusCode::OK,
                 format!(
                     "<InitiateMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key><UploadId>{id}</UploadId></InitiateMultipartUploadResult>",
                     esc(&bucket_name),
                     esc(&key)
                 ),
-            ))
+            )
         }
         Method::POST if has("uploadId") => {
-            complete_upload(&bucket, &bucket_name, &key, &q("uploadId").unwrap_or_default(), body).await
+            complete_upload(&bucket, &bucket_name, &key, &q("uploadId").unwrap_or_default(), body).await?
         }
-        _ => Err(S3Error::bad("unsupported object request")),
+        _ => return Err(S3Error::bad("unsupported object request")),
+    };
+    if headers.contains_key(http::header::ORIGIN)
+        && let Ok(raw) = st.db.r2_cors(&bucket_id).await
+    {
+        let rules = crate::r2cors::load_rules(&raw);
+        crate::r2cors::apply_actual_cors(&rules, headers, &method, resp.headers_mut());
     }
+    Ok(resp)
 }
 
 /// Whether a request carries a SigV4 signature (header or presigned URL).
@@ -647,7 +672,7 @@ fn request_host(headers: &HeaderMap) -> Option<String> {
     Some(host.trim_end_matches('.').to_ascii_lowercase())
 }
 
-/// An anonymous read of a public bucket: GET and HEAD of objects, no listing.
+/// An anonymous read of a public bucket: GET, HEAD and CORS preflight OPTIONS, no listing.
 async fn public_read(
     st: &S3State,
     bucket: String,
@@ -658,6 +683,14 @@ async fn public_read(
     let plain = |status: StatusCode, text: &'static str| {
         (status, [(http::header::CONTENT_TYPE, "text/plain")], text).into_response()
     };
+    let cors_rules = match st.db.r2_cors(&bucket).await {
+        Ok(raw) => crate::r2cors::load_rules(&raw),
+        Err(_) => Vec::new(),
+    };
+    if method == Method::OPTIONS && headers.contains_key(http::header::ORIGIN) {
+        let (status, h) = crate::r2cors::preflight_status_response(&cors_rules, headers);
+        return (status, h).into_response();
+    }
     if method != Method::GET && method != Method::HEAD {
         return (StatusCode::METHOD_NOT_ALLOWED, [(http::header::ALLOW, "GET, HEAD")], "Method not allowed")
             .into_response();
@@ -669,11 +702,69 @@ async fn public_read(
         return plain(StatusCode::NOT_FOUND, "Object not found");
     }
     let bucket = Bucket { db: &st.db, blobs: &st.blobs, id: bucket };
-    match get_object(&bucket, &key, headers, method == Method::HEAD).await {
+    let mut resp = match get_object(&bucket, &key, headers, method == Method::HEAD).await {
         Ok(r) => r,
         Err(e) if e.status == StatusCode::NOT_FOUND => plain(StatusCode::NOT_FOUND, "Object not found"),
         Err(e) => e.into_response(),
+    };
+    crate::r2cors::apply_actual_cors(&cors_rules, headers, method, resp.headers_mut());
+    resp
+}
+
+async fn s3_preflight(st: &S3State, path: &str, query: &str, headers: &HeaderMap) -> S3Result<Response> {
+    let decoded =
+        percent_decode_str(path).decode_utf8().map_err(|_| S3Error::bad("invalid path"))?.into_owned();
+    let bucket_name = match host_bucket(request_host(headers).as_deref(), st.domain.as_deref()) {
+        Some(b) => b,
+        None => decoded.trim_start_matches('/').split('/').next().unwrap_or("").to_owned(),
+    };
+    if bucket_name.is_empty() {
+        return Ok(StatusCode::FORBIDDEN.into_response());
     }
+    // Narrow to the presigned credential's account when present in the query string.
+    let pairs = query_pairs(query);
+    let akid = pairs.iter().find(|(k, _)| k == "X-Amz-Credential").and_then(|(_, v)| v.split('/').next());
+    let account = match akid {
+        Some(id) => st.db.s3_credentials(id).await?.map(|(_, acct)| acct),
+        None => None,
+    };
+    let rule_sets = st.db.r2_cors_for_preflight(&bucket_name, account.as_ref()).await?;
+    for raw in rule_sets {
+        let rules = crate::r2cors::load_rules(&raw);
+        if let Some(h) = crate::r2cors::preflight_headers(&rules, headers) {
+            return Ok((StatusCode::NO_CONTENT, h).into_response());
+        }
+    }
+    Ok(StatusCode::FORBIDDEN.into_response())
+}
+
+async fn get_bucket_cors(st: &S3State, bucket_id: &str) -> S3Result<Response> {
+    let raw = st.db.r2_cors(bucket_id).await?;
+    let rules = crate::r2cors::load_rules(&raw);
+    if rules.is_empty() {
+        return Err(S3Error::new(
+            StatusCode::NOT_FOUND,
+            "NoSuchCORSConfiguration",
+            "The CORS configuration does not exist.",
+        ));
+    }
+    Ok(xml(StatusCode::OK, crate::r2cors::rules_to_s3_xml(&rules)))
+}
+
+async fn put_bucket_cors(st: &S3State, bucket_id: &str, body: Body) -> S3Result<Response> {
+    let bytes = axum::body::to_bytes(body, MAX_XML_BODY)
+        .await
+        .map_err(|_| S3Error::bad("CORS XML body too large"))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| S3Error::bad("CORS XML must be UTF-8"))?;
+    let rules = crate::r2cors::parse_s3_cors_xml(text).map_err(S3Error::bad)?;
+    let val = serde_json::to_value(&rules).map_err(anyhow::Error::from)?;
+    st.db.set_r2_cors(bucket_id, &val).await?;
+    Ok(StatusCode::OK.into_response())
+}
+
+async fn delete_bucket_cors(st: &S3State, bucket_id: &str) -> S3Result<Response> {
+    st.db.set_r2_cors(bucket_id, &json!([])).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// The bucket an S3 request names, owned by the caller's account.

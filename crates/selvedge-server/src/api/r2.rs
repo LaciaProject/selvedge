@@ -28,6 +28,7 @@ pub fn routes() -> Router<State> {
         )
         .route(&format!("{base}/{{bucket}}/domains/managed"), get(get_dev_url).put(put_dev_url))
         .route(&format!("{base}/{{bucket}}/lifecycle"), get(get_lifecycle).put(put_lifecycle))
+        .route(&format!("{base}/{{bucket}}/cors"), get(get_cors).put(put_cors).delete(delete_cors))
         .route(&format!("{base}/{{bucket}}/domains/custom"), get(list_custom).post(add_custom))
         .route(
             &format!("{base}/{{bucket}}/domains/custom/{{domain}}"),
@@ -500,5 +501,48 @@ async fn put_lifecycle(
     let bucket_id = bucket_id(&state, &id, &bucket).await?;
     crate::r2lifecycle::parse_rules(&body.rules).map_err(ApiError::bad_request)?;
     state.db.set_r2_lifecycle(&bucket_id, &body.rules).await?;
+    Ok(ok(Value::Null))
+}
+
+// ---- CORS rules (RFC 0010) ----
+
+async fn get_cors(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, bucket)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let bucket_id = bucket_id(&state, &id, &bucket).await?;
+    let rules = state.db.r2_cors(&bucket_id).await?;
+    Ok(ok(json!({ "rules": rules })))
+}
+
+#[derive(Deserialize)]
+struct CorsBody {
+    rules: Value,
+}
+
+async fn put_cors(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, bucket)): Path<(String, String)>,
+    super::JsonBody(body): super::JsonBody<CorsBody>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let bucket_id = bucket_id(&state, &id, &bucket).await?;
+    let parsed = crate::r2cors::parse_rules(&body.rules).map_err(ApiError::bad_request)?;
+    let normalized = serde_json::to_value(&parsed).map_err(anyhow::Error::from)?;
+    state.db.set_r2_cors(&bucket_id, &normalized).await?;
+    Ok(ok(json!({ "rules": normalized })))
+}
+
+async fn delete_cors(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, bucket)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let bucket_id = bucket_id(&state, &id, &bucket).await?;
+    state.db.set_r2_cors(&bucket_id, &json!([])).await?;
     Ok(ok(Value::Null))
 }

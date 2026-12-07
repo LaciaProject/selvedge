@@ -17,6 +17,7 @@ pub fn routes() -> Router<State> {
     Router::new()
         .route("/internal/v1/routes", get(routes_table))
         .route("/internal/v1/analytics", post(ingest_analytics))
+        .route("/internal/v1/access/logs", post(ingest_access_logs))
         .route("/internal/v1/access/service-jwt", post(access_service_jwt))
         .route("/internal/v1/accounts/{account}/generation", get(generation))
         .route("/internal/v1/generations", get(generations))
@@ -77,6 +78,19 @@ async fn ingest_analytics(
         return Err(ApiError::bad_request("analytics batch exceeds maximum size"));
     }
     state.db.ingest_analytics(&batch).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Receives periodic Access enforcement log batches from gateways (RFC 0010).
+async fn ingest_access_logs(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Json(batch): Json<Vec<selvedge_store::access::AccessAuthLogInput>>,
+) -> ApiResult<Response> {
+    if batch.len() > 2_000 {
+        return Err(ApiError::bad_request("access log batch exceeds maximum size"));
+    }
+    state.db.insert_access_auth_logs(&batch).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

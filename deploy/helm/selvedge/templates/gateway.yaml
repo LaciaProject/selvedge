@@ -48,6 +48,10 @@ spec:
             - name: SELVEDGE_COLO
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.gateway.geoipDb }}
+            - name: SELVEDGE_GEOIP_DB
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- if .Values.gateway.trustForwarded }}
             - name: SELVEDGE_TRUST_FORWARDED
               value: "true"

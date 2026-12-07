@@ -11,6 +11,7 @@ import { Table } from "@cloudflare/kumo/components/table";
 import { Text } from "@cloudflare/kumo/components/text";
 import {
   ArrowDownIcon,
+  ArrowSquareOutIcon,
   ArrowsClockwiseIcon,
   ArrowUpIcon,
   CheckCircleIcon,
@@ -39,6 +40,7 @@ import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import { authConfigQuery } from "../lib/session";
 import type {
   AccessApp,
+  AccessAuthLog,
   AccessDecision,
   AccessEvalOutcome,
   AccessGroup,
@@ -217,7 +219,20 @@ export function Access() {
     navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, tab }), replace: true });
 
   return (
-    <Page title={t("access.title")} description={t("access.description")}>
+    <Page
+      title={t("access.title")}
+      description={t("access.description")}
+      actions={
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={ArrowSquareOutIcon}
+          onClick={() => window.open("/auth/access/launcher", "_blank", "noopener,noreferrer")}
+        >
+          {t("access.openLauncher")}
+        </Button>
+      }
+    >
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <KpiCard
           label={t("access.tabs.apps")}
@@ -256,6 +271,7 @@ export function Access() {
           { value: "groups", label: t("access.tabs.groups"), render: () => <GroupsTab /> },
           { value: "idps", label: t("access.tabs.idps"), render: () => <IdpsTab /> },
           { value: "tokens", label: t("access.tabs.tokens"), render: () => <TokensTab /> },
+          { value: "logs", label: t("access.tabs.logs"), render: () => <AuthLogsTab /> },
           { value: "certs", label: t("access.tabs.certs"), render: () => <CertsTab /> },
         ]}
       />
@@ -691,6 +707,7 @@ function AppDialog({
   const [allowedIdps, setAllowedIdps] = useState<string[]>(initial?.allowed_idps ?? []);
   const [autoRedirect, setAutoRedirect] = useState(initial?.auto_redirect_to_identity ?? false);
   const [httpOnly, setHttpOnly] = useState(initial?.http_only_cookie_attribute ?? true);
+  const [appLauncherVisible, setAppLauncherVisible] = useState(initial?.app_launcher_visible ?? true);
   const [sameSite, setSameSite] = useState<"lax" | "strict" | "none">(
     initial?.same_site_cookie_attribute ?? "lax",
   );
@@ -712,6 +729,7 @@ function AppDialog({
           auto_redirect_to_identity: autoRedirect,
           http_only_cookie_attribute: httpOnly,
           same_site_cookie_attribute: sameSite,
+          app_launcher_visible: appLauncherVisible,
         },
       }),
     { done: t("access.appSaved"), invalidate: [["access-apps"]], silentError: true },
@@ -857,6 +875,11 @@ function AppDialog({
           label={t("access.httpOnlyCookie")}
           checked={httpOnly}
           onClick={() => setHttpOnly((v) => !v)}
+        />
+        <Switch
+          label={t("access.appLauncherVisible")}
+          checked={appLauncherVisible}
+          onClick={() => setAppLauncherVisible((v) => !v)}
         />
       </div>
     </FormDialog>
@@ -2308,7 +2331,163 @@ function CreateTokenDialog({
   );
 }
 
-// ---- Tab 6: Certificates & Key Rotation ----
+// ---- Tab 6: Authentication Logs ----
+
+function logOutcomeVariant(outcome: string): "success" | "error" | "info" | "warning" | "neutral" {
+  switch (outcome) {
+    case "allow":
+      return "success";
+    case "deny":
+      return "error";
+    case "service_token":
+      return "warning";
+    case "bypass":
+      return "info";
+    default:
+      return "neutral";
+  }
+}
+
+function AuthLogsTab() {
+  const { t } = useTranslation();
+  const apps = useAccountQuery<AccessApp[]>(["access-apps"], "/access/apps");
+  const [appId, setAppId] = useState("all");
+  const [outcome, setOutcome] = useState("all");
+
+  const params = new URLSearchParams({ limit: "100" });
+  if (appId !== "all") params.set("app_id", appId);
+  if (outcome !== "all") params.set("outcome", outcome);
+
+  const logs = useAccountQuery<AccessAuthLog[]>(["access-logs", appId, outcome], `/access/logs?${params.toString()}`);
+
+  const appItems: Record<string, string> = {
+    all: t("access.logsFilterAllApps"),
+    ...Object.fromEntries((apps.data ?? []).map((a) => [a.id, a.name])),
+  };
+  const outcomeItems: Record<string, string> = {
+    all: t("access.logsFilterAllOutcomes"),
+    allow: t("access.logOutcomes.allow"),
+    deny: t("access.logOutcomes.deny"),
+    service_token: t("access.logOutcomes.service_token"),
+    bypass: t("access.logOutcomes.bypass"),
+  };
+
+  return (
+    <Section
+      title={t("access.logsTitle")}
+      description={t("access.logsHelp")}
+      count={logs.data?.length}
+      toolbar={
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="w-48">
+            <Select
+              aria-label={t("access.logsApp")}
+              value={appId}
+              onValueChange={(v) => setAppId(String(v || "all"))}
+              items={appItems}
+            >
+              {Object.entries(appItems).map(([k, label]) => (
+                <Select.Option key={k} value={k}>
+                  {label}
+                </Select.Option>
+              ))}
+            </Select>
+          </div>
+          <div className="w-44">
+            <Select
+              aria-label={t("access.logsOutcome")}
+              value={outcome}
+              onValueChange={(v) => setOutcome(String(v || "all"))}
+              items={outcomeItems}
+            >
+              {Object.entries(outcomeItems).map(([k, label]) => (
+                <Select.Option key={k} value={k}>
+                  {label}
+                </Select.Option>
+              ))}
+            </Select>
+          </div>
+        </div>
+      }
+      actions={
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={ArrowsClockwiseIcon}
+          loading={logs.isFetching}
+          onClick={() => logs.refetch()}
+        >
+          {t("common.refresh")}
+        </Button>
+      }
+      flush
+    >
+      <Async
+        query={logs}
+        empty={(list) => list.length === 0}
+        emptyState={<EmptyState title={t("access.noLogs")} description={t("access.noLogsHelp")} />}
+      >
+        {(list) => (
+          <Table>
+            <Table.Header>
+              <Table.Row>
+                <Table.Head>{t("access.logsTime")}</Table.Head>
+                <Table.Head>{t("access.logsApp")}</Table.Head>
+                <Table.Head>{t("access.logsOutcome")}</Table.Head>
+                <Table.Head>{t("access.logsIdentity")}</Table.Head>
+                <Table.Head>{t("access.logsPolicy")}</Table.Head>
+                <Table.Head>{t("access.logsSource")}</Table.Head>
+              </Table.Row>
+            </Table.Header>
+            <Table.Body>
+              {list.map((entry) => (
+                <Table.Row key={entry.id}>
+                  <Table.Cell className="whitespace-nowrap">
+                    <Time value={entry.created_at} />
+                  </Table.Cell>
+                  <Table.Cell>
+                    <div className="flex flex-col">
+                      <span className="font-medium">{entry.app_name}</span>
+                      <Mono className="text-xs text-kumo-subtle">{entry.domain}</Mono>
+                    </div>
+                  </Table.Cell>
+                  <Table.Cell className="whitespace-nowrap">
+                    <div className="flex items-center gap-1.5">
+                      <Badge variant={logOutcomeVariant(entry.outcome)}>
+                        {t(`access.logOutcomes.${entry.outcome}`, { defaultValue: entry.outcome })}
+                      </Badge>
+                      <Badge variant="neutral">
+                        {t(`access.logEvents.${entry.event_type}`, { defaultValue: entry.event_type })}
+                      </Badge>
+                    </div>
+                  </Table.Cell>
+                  <Table.Cell>
+                    {entry.user_email ? (
+                      <span>{entry.user_email}</span>
+                    ) : entry.service_token_id ? (
+                      <Mono>{entry.service_token_id}</Mono>
+                    ) : (
+                      <span className="text-kumo-subtle">—</span>
+                    )}
+                  </Table.Cell>
+                  <Table.Cell className="text-kumo-subtle">{entry.policy_name ?? "—"}</Table.Cell>
+                  <Table.Cell className="whitespace-nowrap">
+                    <div className="flex items-center gap-1.5">
+                      {entry.client_ip ? <Mono>{entry.client_ip}</Mono> : <span className="text-kumo-subtle">—</span>}
+                      {entry.country && <Badge variant="neutral">{entry.country}</Badge>}
+                    </div>
+                  </Table.Cell>
+                </Table.Row>
+              ))}
+            </Table.Body>
+          </Table>
+        )}
+      </Async>
+    </Section>
+  );
+}
+
+// ---- Tab 7: Certificates & Key Rotation ----
 
 function CertsTab() {
   const { t } = useTranslation();

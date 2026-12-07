@@ -226,8 +226,28 @@ test("Access protects a Worker path at the gateway with Service Tokens", async (
   }).toPass({ timeout: 15_000 });
   expect(await workerGet("/cdn-cgi/access/certs")).toBe(200);
 
+  // Verify the App Launcher portal lists the visible protected application.
+  const launcherRes = await page.request.get("/auth/access/launcher");
+  expect(launcherRes.status()).toBe(200);
+  const launcherHtml = await launcherRes.text();
+  expect(launcherHtml).toContain(`Protected ${tag}`);
+
+  // Verify gateway Access enforcement decisions were flushed to Access Auth Logs (every 5s).
+  await expect(async () => {
+    const logsRes = await apiCall(`/accounts/${env.account}/access/logs?app_id=${app.id}&limit=20`, {
+      token: env.token,
+    });
+    expect(logsRes.status).toBe(200);
+    const entries = (await logsRes.json()).result as { outcome: string; event_type: string }[];
+    expect(entries.some((e) => e.outcome === "service_token")).toBe(true);
+    expect(entries.some((e) => e.outcome === "deny")).toBe(true);
+  }).toPass({ timeout: 20_000 });
+
+  await page.goto(`${base()}/access?tab=logs`);
+  await expect(page.getByText(`Protected ${tag}`).first()).toBeVisible();
+
   // Verify the Policy Simulator UI renders the Service Token decision.
-  await page.reload();
+  await page.goto(`${base()}/access?tab=apps`);
   await page.getByRole("button", { name: tr(info, "access.testPolicies") }).first().click();
   await page.getByRole("button", { name: tr(info, "access.testRun") }).click();
   await expect(page.getByText(tr(info, "access.outcomes.unauthenticated"))).toBeVisible();
@@ -552,4 +572,41 @@ test("gateway traffic analytics are collected and shown on Worker detail", async
 
   await page.goto(`${base()}/workers/dash-app?tab=analytics`);
   await expect(page.getByText(tr(info, "analytics.requestsPerHour"))).toBeVisible();
+});
+
+test("R2 bucket CORS rules can be configured and viewed in Settings", async ({ page }, info) => {
+  const origin = `https://app-${suffix(info.project.name)}.example.com`;
+  try {
+    const put = await apiCall(`/accounts/${env.account}/r2/buckets/dash-bucket/cors`, {
+      method: "PUT",
+      token: env.token,
+      body: {
+        rules: [
+          {
+            id: "browser-upload",
+            allowed: {
+              origins: [origin],
+              methods: ["GET", "PUT", "HEAD"],
+              headers: ["content-type"],
+            },
+            exposeHeaders: ["ETag"],
+            maxAgeSeconds: 3600,
+          },
+        ],
+      },
+    });
+    expect(put.status).toBe(200);
+
+    const get = await apiCall(`/accounts/${env.account}/r2/buckets/dash-bucket/cors`, { token: env.token });
+    expect(get.status).toBe(200);
+    const data = (await get.json()).result as { rules: { allowed: { origins: string[] } }[] };
+    expect(data.rules).toHaveLength(1);
+    expect(data.rules[0].allowed.origins).toEqual([origin]);
+
+    await page.goto(`${base()}/r2/dash-bucket?tab=settings`);
+    await expect(page.getByText(tr(info, "r2.cors"))).toBeVisible();
+    await expect(page.getByText(origin)).toBeVisible();
+  } finally {
+    await apiCall(`/accounts/${env.account}/r2/buckets/dash-bucket/cors`, { method: "DELETE", token: env.token });
+  }
 });

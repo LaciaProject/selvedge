@@ -473,6 +473,46 @@ impl Db {
         Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
+    // ---- CORS rules (RFC 0010) ----
+
+    pub async fn r2_cors(&self, bucket: &str) -> Result<Value> {
+        let row =
+            self.client().await?.query_opt("SELECT cors FROM r2_buckets WHERE id = $1", &[&bucket]).await?;
+        Ok(row.map(|r| r.get(0)).unwrap_or_else(|| Value::Array(Vec::new())))
+    }
+
+    pub async fn set_r2_cors(&self, bucket: &str, rules: &Value) -> Result<()> {
+        self.client()
+            .await?
+            .execute("UPDATE r2_buckets SET cors = $2 WHERE id = $1", &[&bucket, &rules])
+            .await?;
+        Ok(())
+    }
+
+    /// CORS rules for unsigned S3 `OPTIONS` preflight requests.
+    /// When `account` is known (e.g. from presigned `X-Amz-Credential`), narrows strictly to that account.
+    pub async fn r2_cors_for_preflight(
+        &self,
+        bucket_name: &str,
+        account: Option<&AccountId>,
+    ) -> Result<Vec<Value>> {
+        let client = self.client().await?;
+        let rows = match account {
+            Some(acct) => {
+                client
+                    .query(
+                        "SELECT cors FROM r2_buckets WHERE account_id = $1 AND name = $2",
+                        &[&acct.as_str(), &bucket_name],
+                    )
+                    .await?
+            }
+            None => {
+                client.query("SELECT cors FROM r2_buckets WHERE name = $1 LIMIT 16", &[&bucket_name]).await?
+            }
+        };
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
     /// Keys under `prefix` uploaded before `before_ms`.
     pub async fn r2_keys_uploaded_before(
         &self,

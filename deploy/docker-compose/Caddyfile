@@ -1,0 +1,23 @@
+# Selvedge reverse proxy routes.
+#
+# Local development defaults to plain HTTP on `*.localhost` (CADDY_SCHEME=http://).
+# For public production domains with automatic Let's Encrypt HTTPS, set:
+#   CADDY_SCHEME=
+#   SELVEDGE_SCHEME=https
+# and point your DNS records at this host.
+
+{$CADDY_SCHEME:http://}{$DASH_HOST:dash.localhost} {
+	reverse_proxy selvedge:8785
+}
+
+{$CADDY_SCHEME:http://}{$API_HOST:api.localhost} {
+	reverse_proxy selvedge:8787
+}
+
+{$CADDY_SCHEME:http://}{$S3_HOST:s3.localhost}, {$CADDY_SCHEME:http://}*.{$S3_HOST:s3.localhost}, {$CADDY_SCHEME:http://}*.{$R2_DEV_ZONE:r2.localhost} {
+	reverse_proxy selvedge:8790
+}
+
+{$CADDY_SCHEME:http://}*.{$WORKERS_DEV_ZONE:workers.localhost} {
+	reverse_proxy selvedge:8080
+}

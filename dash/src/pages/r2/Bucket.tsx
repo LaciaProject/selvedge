@@ -1,3 +1,4 @@
+import { Badge } from "@cloudflare/kumo/components/badge";
 import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
 import { Button } from "@cloudflare/kumo/components/button";
 import { ClipboardText } from "@cloudflare/kumo/components/clipboard-text";
@@ -20,7 +21,7 @@ import { accountPath, api, apiPage, apiRaw, encodeKey } from "../../lib/api";
 import { useFormat } from "../../lib/format";
 import { useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import { notifyDone, notifyFailed } from "../../lib/toast";
-import type { R2CustomDomain, R2DevUrl, R2ListInfo, R2NotificationQueue, R2Object, Zone } from "../../lib/types";
+import type { R2CorsRule, R2CustomDomain, R2DevUrl, R2ListInfo, R2NotificationQueue, R2Object, Zone } from "../../lib/types";
 
 export function Bucket() {
   const { t } = useTranslation();
@@ -252,6 +253,7 @@ function BucketSettings({ bucket }: { bucket: string }) {
   const dev = useAccountQuery<R2DevUrl>(["r2-dev", bucket], `${b}/domains/managed`);
   const custom = useAccountQuery<{ domains: R2CustomDomain[] }>(["r2-custom", bucket], `${b}/domains/custom`);
   const lifecycle = useAccountQuery<{ rules: unknown[] }>(["r2-lifecycle", bucket], `${b}/lifecycle`);
+  const cors = useAccountQuery<{ rules: R2CorsRule[] }>(["r2-cors", bucket], `${b}/cors`);
   const notifications = useAccountQuery<{ queues: R2NotificationQueue[] }>(
     ["r2-notifications", bucket],
     `/event_notifications/r2/${encodeURIComponent(bucket)}/configuration`,
@@ -259,6 +261,12 @@ function BucketSettings({ bucket }: { bucket: string }) {
   const [addingDomain, setAddingDomain] = useState(false);
   const [removingDomain, setRemovingDomain] = useState<string>();
   const [editingRules, setEditingRules] = useState(false);
+  const [editingCors, setEditingCors] = useState(false);
+
+  const clearCors = useChange(() => call(`${b}/cors`, { method: "DELETE" }), {
+    done: t("r2.corsCleared"),
+    invalidate: [["r2-cors", bucket]],
+  });
 
   const toggleDev = useChange((enabled: boolean) => call(`${b}/domains/managed`, { method: "PUT", json: { enabled } }), {
     done: (_, on) => (on ? t("r2.publicOn") : t("r2.publicOff")),
@@ -316,6 +324,61 @@ function BucketSettings({ bucket }: { bucket: string }) {
               </Table.Body>
             </Table>
           )}
+        </Async>
+      </Section>
+      <Section
+        title={t("r2.cors")}
+        description={t("r2.corsHelp")}
+        actions={
+          <div className="flex items-center gap-2">
+            {cors.data && cors.data.rules.length > 0 && (
+              <Button
+                size="sm"
+                variant="secondary-destructive"
+                loading={clearCors.isPending}
+                onClick={() => clearCors.mutate()}
+              >
+                {t("r2.corsClear")}
+              </Button>
+            )}
+            <Button size="sm" onClick={() => setEditingCors(true)} disabled={!cors.data}>
+              {t("common.edit")}
+            </Button>
+          </div>
+        }
+      >
+        <Async query={cors}>
+          {(c) =>
+            c.rules.length === 0 ? (
+              <span className="text-kumo-subtle">{t("r2.noCors")}</span>
+            ) : (
+              <div className="flex flex-col gap-3">
+                {c.rules.map((rule, idx) => (
+                  <div
+                    key={rule.id ?? idx}
+                    className="flex flex-col gap-2 rounded-lg border border-kumo-line bg-kumo-canvas p-3"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {rule.allowed.methods.map((m) => (
+                        <Badge key={m} variant="info">
+                          {m}
+                        </Badge>
+                      ))}
+                      {rule.maxAgeSeconds !== undefined && (
+                        <Badge variant="neutral">{t("r2.corsMaxAge", { seconds: rule.maxAgeSeconds })}</Badge>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="text-kumo-subtle">{t("r2.corsOrigins")}</span>
+                      {rule.allowed.origins.map((o) => (
+                        <Mono key={o}>{o}</Mono>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          }
         </Async>
       </Section>
       <Section
@@ -383,6 +446,9 @@ function BucketSettings({ bucket }: { bucket: string }) {
       />
       {editingRules && lifecycle.data && (
         <LifecycleEditor bucket={bucket} rules={lifecycle.data.rules} onClose={() => setEditingRules(false)} />
+      )}
+      {editingCors && cors.data && (
+        <CorsEditor bucket={bucket} rules={cors.data.rules} onClose={() => setEditingCors(false)} />
       )}
     </div>
   );
@@ -474,6 +540,73 @@ function LifecycleEditor({ bucket, rules, onClose }: { bucket: string; rules: un
     >
       <InputArea
         aria-label={t("r2.lifecycle")}
+        value={text}
+        onValueChange={setText}
+        rows={14}
+        spellCheck={false}
+        className="font-mono text-xs"
+        error={Array.isArray(parsed) ? undefined : t("r2.rulesInvalid")}
+      />
+    </FormDialog>
+  );
+}
+
+const BROWSER_UPLOAD_CORS_PRESET: R2CorsRule[] = [
+  {
+    id: "browser-upload",
+    allowed: {
+      origins: ["https://app.example.com"],
+      methods: ["GET", "PUT", "POST", "HEAD"],
+      headers: ["content-type", "x-amz-*"],
+    },
+    exposeHeaders: ["ETag"],
+    maxAgeSeconds: 3600,
+  },
+];
+
+function CorsEditor({ bucket, rules, onClose }: { bucket: string; rules: R2CorsRule[]; onClose: () => void }) {
+  const { t } = useTranslation();
+  const { call } = useAccountApi();
+  const [text, setText] = useState(JSON.stringify(rules, null, 2));
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = undefined;
+  }
+  const put = useChange(
+    () => call(`/r2/buckets/${encodeURIComponent(bucket)}/cors`, { method: "PUT", json: { rules: parsed } }),
+    {
+      done: t("r2.corsSaved"),
+      invalidate: [["r2-cors", bucket]],
+      silentError: true,
+    },
+  );
+  return (
+    <FormDialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={t("r2.cors")}
+      description={t("r2.corsEditHelp")}
+      size="xl"
+      submitLabel={t("common.save")}
+      disabled={!Array.isArray(parsed)}
+      onSubmit={async () => {
+        await put.mutateAsync();
+      }}
+    >
+      <div className="flex justify-end">
+        <Button
+          size="sm"
+          variant="secondary"
+          type="button"
+          onClick={() => setText(JSON.stringify(BROWSER_UPLOAD_CORS_PRESET, null, 2))}
+        >
+          {t("r2.corsInsertPreset")}
+        </Button>
+      </div>
+      <InputArea
+        aria-label={t("r2.cors")}
         value={text}
         onValueChange={setText}
         rows={14}

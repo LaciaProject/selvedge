@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
-use axum::extract::{Path, State as AxState};
+use axum::extract::{Path, Query, State as AxState};
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use selvedge_core::HexId;
@@ -67,9 +67,10 @@ pub fn routes() -> Router<State> {
             get(list_service_tokens).post(create_service_token),
         )
         .route("/client/v4/accounts/{account}/access/service_tokens/{token}", delete(delete_service_token))
-        // Certificates & Key Rotation
+        // Certificates, Key Rotation & Auth Logs
         .route("/client/v4/accounts/{account}/access/certs", get(get_certs))
         .route("/client/v4/accounts/{account}/access/keys/rotate", post(rotate_keys))
+        .route("/client/v4/accounts/{account}/access/logs", get(list_auth_logs))
 }
 
 // ---- Applications ----
@@ -862,4 +863,27 @@ async fn rotate_keys(
     let active = rotate_signing_key(&state.db, &state.secrets).await?;
     let keys = public_jwks(&state.db, &state.secrets).await?;
     Ok(ok(json!({ "rotated_kid": active.kid, "keys": keys })))
+}
+
+// ---- Access Authentication Logs (RFC 0010) ----
+
+#[derive(Deserialize)]
+struct AuthLogsQuery {
+    app_id: Option<String>,
+    outcome: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_auth_logs(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+    Query(q): Query<AuthLogsQuery>,
+) -> ApiResult<Response> {
+    let account = account_access(&state, &caller, &account).await?;
+    let app_id = q.app_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let outcome = q.outcome.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let logs = state.db.list_access_auth_logs(&account, app_id, outcome, limit).await?;
+    Ok(ok(json!(logs)))
 }

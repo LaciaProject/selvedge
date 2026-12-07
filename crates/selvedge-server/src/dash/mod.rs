@@ -161,6 +161,7 @@ pub fn router(dash: State) -> Router {
         .route("/auth/access/authorize", get(access_authorize))
         .route("/auth/access/idp/login", get(access_idp_login))
         .route("/auth/access/idp/callback", get(access_idp_callback))
+        .route("/auth/access/launcher", get(access_launcher))
         .route("/auth/token", post(token_login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
@@ -310,7 +311,9 @@ fn safe_return(to: Option<&str>) -> String {
             if p.starts_with('/')
                 && !p.starts_with("//")
                 && !p.contains('\\')
-                && (!p.starts_with("/auth/") || p.starts_with("/auth/access/authorize?")) =>
+                && (!p.starts_with("/auth/")
+                    || p.starts_with("/auth/access/authorize?")
+                    || p == "/auth/access/launcher") =>
         {
             p.to_owned()
         }
@@ -599,7 +602,8 @@ async fn issue_access_redirect(
         },
     );
     match outcome {
-        crate::access::EvalOutcome::AllowUser { .. } | crate::access::EvalOutcome::Bypass { .. } => {
+        crate::access::EvalOutcome::AllowUser { ref policy_name, .. }
+        | crate::access::EvalOutcome::Bypass { ref policy_name, .. } => {
             let key = match crate::access::ensure_active_key(&d.api.db, &d.api.secrets).await {
                 Ok(k) => k,
                 Err(e) => return ApiError::from(e).into_response(),
@@ -633,6 +637,24 @@ async fn issue_access_redirect(
                 pct(&jwt),
                 pct(&rel)
             );
+            let _ = d
+                .api
+                .db
+                .insert_access_auth_logs(&[selvedge_store::access::AccessAuthLogInput {
+                    account_id: app.account_id.clone(),
+                    app_id: Some(app.id.clone()),
+                    app_name: app.name.clone(),
+                    domain: app.domain.clone(),
+                    event_type: "login".into(),
+                    outcome: "allow".into(),
+                    user_email: email.map(str::to_owned),
+                    idp_id: idp_id.map(str::to_owned),
+                    service_token_id: None,
+                    policy_name: Some(policy_name.clone()),
+                    client_ip: None,
+                    country: None,
+                }])
+                .await;
             tracing::info!(
                 app = %app.id,
                 domain = %app.domain,
@@ -644,7 +666,25 @@ async fn issue_access_redirect(
             ([(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"))], Redirect::to(&cb))
                 .into_response()
         }
-        crate::access::EvalOutcome::Deny { reason, .. } => {
+        crate::access::EvalOutcome::Deny { reason, policy_name, .. } => {
+            let _ = d
+                .api
+                .db
+                .insert_access_auth_logs(&[selvedge_store::access::AccessAuthLogInput {
+                    account_id: app.account_id.clone(),
+                    app_id: Some(app.id.clone()),
+                    app_name: app.name.clone(),
+                    domain: app.domain.clone(),
+                    event_type: "login".into(),
+                    outcome: "deny".into(),
+                    user_email: email.map(str::to_owned),
+                    idp_id: idp_id.map(str::to_owned),
+                    service_token_id: None,
+                    policy_name,
+                    client_ip: None,
+                    country: None,
+                }])
+                .await;
             tracing::info!(
                 app = %app.id,
                 domain = %app.domain,
@@ -929,6 +969,97 @@ async fn finish_access_idp_callback(d: &Dash, headers: &HeaderMap, q: &CallbackQ
         Some(&idp.provider.id),
     )
     .await
+}
+
+/// Cloudflare-Access-style App Launcher portal (`/auth/access/launcher`, RFC 0010).
+/// Lists all enabled, launcher-visible Access applications across the signed-in user's accounts.
+async fn access_launcher(AxState(d): AxState<State>, headers: HeaderMap) -> Response {
+    let caller = match d.caller(&headers).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return Redirect::to(&format!("/login?return_to={}", pct("/auth/access/launcher")))
+                .into_response();
+        }
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let acct_filter: Option<Vec<String>> = match &caller.principal {
+        Principal::Admin => None,
+        _ => match d.api.db.accounts(&caller.principal).await {
+            Ok(list) => Some(list.into_iter().map(|a| a.id.as_str().to_owned()).collect()),
+            Err(e) => return ApiError::from(e).into_response(),
+        },
+    };
+    let apps = match d.api.db.list_launcher_access_apps(acct_filter.as_deref()).await {
+        Ok(list) => list,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let who = caller
+        .user
+        .as_ref()
+        .and_then(|u| u.email.as_deref().or(u.name.as_deref()))
+        .or(caller.token_name.as_deref())
+        .unwrap_or("Signed in");
+    let scheme = if d.secure { "https" } else { "http" };
+    let cards = if apps.is_empty() {
+        "<div class=\"empty\"><h2>No applications available</h2>\
+         <p>No Access applications are currently enabled and marked visible in the App Launcher.</p></div>"
+            .to_owned()
+    } else {
+        let mut out = String::from("<div class=\"grid\">");
+        for app in &apps {
+            let href = format!("{scheme}://{}", app.domain);
+            let extra = if app.self_hosted_domains.is_empty() {
+                String::new()
+            } else {
+                format!("<span class=\"pill\">+{} more</span>", app.self_hosted_domains.len())
+            };
+            out.push_str(&format!(
+                "<a class=\"app\" href=\"{}\" target=\"_blank\" rel=\"noreferrer\">\
+                 <div class=\"app-top\"><span class=\"app-name\">{}</span>{}</div>\
+                 <div class=\"app-domain\">{}</div>\
+                 <div class=\"app-foot\">Open application &#8599;</div></a>",
+                html_escape(&href),
+                html_escape(&app.name),
+                extra,
+                html_escape(&app.domain),
+            ));
+        }
+        out.push_str("</div>");
+        out
+    };
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>Selvedge Access — App Launcher</title>\
+         <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0f1117;color:#e5e7eb;\
+         margin:0;min-height:100vh}}.wrap{{max-width:960px;margin:0 auto;padding:32px 20px}}\
+         header{{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;\
+         padding-bottom:20px;border-bottom:1px solid #232837;margin-bottom:28px}}\
+         .eyebrow{{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;\
+         color:#818cf8;margin:0 0 4px}}h1{{margin:0;font-size:24px;font-weight:600}}\
+         .meta{{display:flex;align-items:center;gap:12px;font-size:13px;color:#9ca3af}}\
+         .dash-link{{color:#e5e7eb;text-decoration:none;border:1px solid #2b3040;background:#181b23;\
+         padding:6px 12px;border-radius:8px;font-size:13px}}.dash-link:hover{{border-color:#818cf8}}\
+         .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:16px}}\
+         .app{{display:flex;flex-direction:column;gap:8px;padding:18px;border-radius:12px;\
+         background:#181b23;border:1px solid #262b3b;color:inherit;text-decoration:none;\
+         transition:border-color .15s,transform .15s}}.app:hover{{border-color:#818cf8;transform:translateY(-1px)}}\
+         .app-top{{display:flex;align-items:center;justify-content:space-between;gap:8px}}\
+         .app-name{{font-size:16px;font-weight:600;color:#f9fafb}}\
+         .pill{{font-size:11px;color:#9ca3af;background:#11131a;border:1px solid #2b3040;\
+         padding:2px 8px;border-radius:999px;white-space:nowrap}}\
+         .app-domain{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;\
+         color:#9ca3af;word-break:break-all}}\
+         .app-foot{{margin-top:auto;padding-top:10px;font-size:12px;color:#818cf8;font-weight:500}}\
+         .empty{{background:#181b23;border:1px solid #262b3b;border-radius:12px;padding:36px;\
+         text-align:center}}h2{{margin:0 0 8px;font-size:18px}}p{{margin:0;color:#9ca3af;font-size:14px}}</style></head>\
+         <body><div class=\"wrap\"><header><div><p class=\"eyebrow\">Selvedge Zero Trust</p>\
+         <h1>App Launcher</h1></div><div class=\"meta\"><span>{}</span>\
+         <a class=\"dash-link\" href=\"/\">Dashboard</a></div></header>{}</div></body></html>",
+        html_escape(who),
+        cards,
+    );
+    (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
 }
 
 #[derive(Deserialize)]

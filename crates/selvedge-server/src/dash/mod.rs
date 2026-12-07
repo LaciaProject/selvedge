@@ -76,6 +76,10 @@ impl Dash {
         format!("{}/auth/callback", self.origin)
     }
 
+    fn access_idp_redirect_uri(&self) -> String {
+        format!("{}/auth/access/idp/callback", self.origin)
+    }
+
     fn cookie_name(&self, base: &str) -> String {
         // __Host-: Secure, Path=/, no Domain; the browser holds us to it.
         if self.secure { format!("__Host-selvedge-{base}") } else { format!("selvedge-{base}") }
@@ -155,6 +159,8 @@ pub fn router(dash: State) -> Router {
         .route("/auth/login", get(login))
         .route("/auth/callback", get(callback))
         .route("/auth/access/authorize", get(access_authorize))
+        .route("/auth/access/idp/login", get(access_idp_login))
+        .route("/auth/access/idp/callback", get(access_idp_callback))
         .route("/auth/token", post(token_login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
@@ -275,6 +281,7 @@ async fn config(AxState(d): AxState<State>) -> Response {
         "auto_create_account": d.cfg.auto_create_account,
         // For showing Workers' workers.dev-style URLs.
         "workers_dev_zone": d.api.workers_dev_zone,
+        "dash_url": d.origin,
     }))
 }
 
@@ -437,7 +444,28 @@ fn server_error(e: anyhow::Error) -> &'static str {
 struct AccessAuthorizeQuery {
     app: String,
     redirect: String,
+    method: Option<String>,
 }
+
+#[derive(Deserialize)]
+struct AccessIdpLoginQuery {
+    app: String,
+    idp: String,
+    redirect: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingAccessIdp {
+    app_id: String,
+    idp_id: String,
+    redirect: String,
+    state: String,
+    nonce: String,
+    verifier: String,
+    expires: i64,
+}
+
+const ACCESS_IDP_AAD: &str = "selvedge-access-idp-login";
 
 fn pct(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
@@ -474,49 +502,99 @@ fn access_denied_page(app_name: &str, email: Option<&str>, reason: &str) -> Resp
     (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
 }
 
-/// Completes OIDC authentication for a Selvedge Access protected application
-/// (RFC 0005) and redirects back to `/cdn-cgi/access/callback` with a signed
-/// EdDSA JWT.
-async fn access_authorize(
-    AxState(d): AxState<State>,
-    headers: HeaderMap,
-    Query(q): Query<AccessAuthorizeQuery>,
-) -> Response {
-    let app = match d.api.db.get_access_app_by_id(&q.app).await {
-        Ok(Some(a)) if a.enabled => a,
-        Ok(_) => return (StatusCode::NOT_FOUND, "Access application not found").into_response(),
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let Ok(redirect_url) = url::Url::parse(&q.redirect) else {
-        return (StatusCode::BAD_REQUEST, "Invalid redirect URL").into_response();
-    };
-    if !crate::access::url_matches_app(&app, &redirect_url) {
-        return (StatusCode::BAD_REQUEST, "Redirect URL does not match application domain").into_response();
+fn idp_type_label(t: selvedge_store::access::IdpType) -> &'static str {
+    match t {
+        selvedge_store::access::IdpType::Oidc => "OIDC",
+        selvedge_store::access::IdpType::Oauth2 => "OAuth 2.0",
+        selvedge_store::access::IdpType::Github => "GitHub",
+        selvedge_store::access::IdpType::Google => "Google",
     }
-    let user = match d.caller(&headers).await {
-        Ok(Some(caller)) => caller.user,
-        Ok(None) => None,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let Some(user) = user else {
-        let return_to = format!("/auth/access/authorize?app={}&redirect={}", pct(&q.app), pct(&q.redirect));
-        if d.oidc.is_some() {
-            return Redirect::to(&format!("/auth/login?return_to={}", pct(&return_to))).into_response();
-        }
-        return access_denied_page(
-            &app.name,
-            None,
-            "OpenID Connect single sign-on is not configured on this platform.",
-        );
-    };
+}
 
+fn access_idp_chooser_page(
+    app: &selvedge_store::access::AccessApp,
+    redirect: &str,
+    custom_idps: &[selvedge_store::access::IdentityProvider],
+    platform_name: Option<&str>,
+) -> Response {
+    let mut buttons = String::new();
+    for idp in custom_idps {
+        let href = format!(
+            "/auth/access/idp/login?app={}&idp={}&redirect={}",
+            pct(&app.id),
+            pct(&idp.id),
+            pct(redirect)
+        );
+        buttons.push_str(&format!(
+            "<a class=\"btn\" href=\"{}\"><span class=\"name\">{}</span><span class=\"tag\">{}</span></a>",
+            html_escape(&href),
+            html_escape(&idp.name),
+            idp_type_label(idp.provider_type),
+        ));
+    }
+    if let Some(name) = platform_name {
+        let href =
+            format!("/auth/access/authorize?app={}&redirect={}&method=platform", pct(&app.id), pct(redirect));
+        buttons.push_str(&format!(
+            "<a class=\"btn\" href=\"{}\"><span class=\"name\">{}</span><span class=\"tag\">Platform SSO</span></a>",
+            html_escape(&href),
+            html_escape(name),
+        ));
+    }
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>Sign in — {}</title>\
+         <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0f1117;color:#e5e7eb;\
+         display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}}\
+         .card{{max-width:440px;width:100%;background:#181b23;border:1px solid #2b3040;\
+         border-radius:14px;padding:28px;box-shadow:0 12px 32px rgba(0,0,0,.35)}}\
+         .eyebrow{{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;\
+         color:#f59e0b;margin:0 0 8px}}h1{{margin:0 0 6px;font-size:21px;font-weight:600}}\
+         .sub{{margin:0 0 20px;color:#9ca3af;font-size:13px;word-break:break-all}}\
+         .list{{display:flex;flex-direction:column;gap:10px}}\
+         .btn{{display:flex;align-items:center;justify-content:space-between;gap:12px;\
+         padding:12px 14px;border-radius:10px;background:#11131a;border:1px solid #2b3040;\
+         color:#f3f4f6;text-decoration:none;font-size:14px;font-weight:500;transition:border-color .15s,background .15s}}\
+         .btn:hover{{border-color:#f59e0b;background:#1d2230}}\
+         .tag{{font-size:11px;color:#9ca3af;background:#181b23;border:1px solid #2b3040;\
+         padding:2px 8px;border-radius:999px;white-space:nowrap}}</style></head>\
+         <body><div class=\"card\"><p class=\"eyebrow\">Selvedge Access</p>\
+         <h1>{}</h1><p class=\"sub\">{}</p>\
+         <div class=\"list\">{}</div></div></body></html>",
+        html_escape(&app.name),
+        html_escape(&app.name),
+        html_escape(&app.domain),
+        buttons,
+    );
+    (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
+}
+
+fn app_allows_idp(app: &selvedge_store::access::AccessApp, idp_id: &str) -> bool {
+    app.allowed_idps.is_empty() || app.allowed_idps.iter().any(|x| x == idp_id)
+}
+
+async fn issue_access_redirect(
+    d: &Dash,
+    app: &selvedge_store::access::AccessApp,
+    redirect_url: &url::Url,
+    sub: &str,
+    email: Option<&str>,
+    groups: &[String],
+    idp_id: Option<&str>,
+) -> Response {
+    let groups_table = match app.account_id.parse::<selvedge_core::AccountId>() {
+        Ok(acct) => match d.api.db.list_access_groups(&acct).await {
+            Ok(g) => g,
+            Err(e) => return ApiError::from(e).into_response(),
+        },
+        Err(_) => Vec::new(),
+    };
     let outcome = crate::access::evaluate_app(
-        &app,
+        app,
         &crate::access::EvalContext {
-            identity: Some(crate::access::UserIdentity {
-                email: user.email.as_deref(),
-                groups: &user.groups,
-            }),
+            identity: Some(crate::access::UserIdentity { email, groups, idp_id }),
+            groups_table: &groups_table,
             ..Default::default()
         },
     );
@@ -527,15 +605,17 @@ async fn access_authorize(
                 Err(e) => return ApiError::from(e).into_response(),
             };
             let now = crate::access::unix_now();
+            let duration = crate::access::effective_session_duration(app, &outcome);
             let claims = crate::access::AccessClaims {
                 aud: vec![app.aud.clone()],
-                sub: user.id.clone(),
-                email: user.email.clone(),
-                groups: user.groups.clone(),
+                sub: sub.to_owned(),
+                email: email.map(str::to_owned),
+                groups: groups.to_vec(),
+                idp_id: idp_id.map(str::to_owned),
                 common_name: None,
                 iss: d.origin.clone(),
                 iat: now,
-                exp: now + app.session_duration as i64,
+                exp: now + duration as i64,
                 token_type: "app".into(),
             };
             let jwt = match crate::access::sign_jwt(&key, &claims) {
@@ -556,8 +636,9 @@ async fn access_authorize(
             tracing::info!(
                 app = %app.id,
                 domain = %app.domain,
-                user = %user.id,
-                email = user.email.as_deref(),
+                user = %sub,
+                email,
+                idp_id,
                 "access login granted"
             );
             ([(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"))], Redirect::to(&cb))
@@ -567,18 +648,287 @@ async fn access_authorize(
             tracing::info!(
                 app = %app.id,
                 domain = %app.domain,
-                user = %user.id,
-                email = user.email.as_deref(),
+                user = %sub,
+                email,
+                idp_id,
                 %reason,
                 "access login denied"
             );
-            access_denied_page(&app.name, user.email.as_deref(), &reason)
+            access_denied_page(&app.name, email, &reason)
         }
         crate::access::EvalOutcome::Unauthenticated
         | crate::access::EvalOutcome::AllowServiceToken { .. } => {
-            access_denied_page(&app.name, user.email.as_deref(), "Access policy denied this request.")
+            access_denied_page(&app.name, email, "Access policy denied this request.")
         }
     }
+}
+
+/// Entry point for Selvedge Access authentication (RFC 0005, RFC 0009).
+/// Supports per-app Identity Provider selection, `auto_redirect_to_identity`,
+/// tenant-managed OAuth/OIDC clients, and platform OIDC SSO.
+async fn access_authorize(
+    AxState(d): AxState<State>,
+    headers: HeaderMap,
+    Query(q): Query<AccessAuthorizeQuery>,
+) -> Response {
+    let app = match d.api.db.get_access_app_by_id(&q.app).await {
+        Ok(Some(a)) if a.enabled => a,
+        Ok(_) => return (StatusCode::NOT_FOUND, "Access application not found").into_response(),
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let Ok(redirect_url) = url::Url::parse(&q.redirect) else {
+        return (StatusCode::BAD_REQUEST, "Invalid redirect URL").into_response();
+    };
+    if !crate::access::url_matches_app(&app, &redirect_url) {
+        return (StatusCode::BAD_REQUEST, "Redirect URL does not match application domain").into_response();
+    }
+
+    let custom_idps: Vec<_> = match d.api.db.list_enabled_access_idps_for_account(&app.account_id).await {
+        Ok(list) => list.into_iter().filter(|idp| app_allows_idp(&app, &idp.id)).collect(),
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let platform_name =
+        d.oidc.as_ref().filter(|_| app_allows_idp(&app, "platform")).map(|p| p.cfg.name.as_str());
+
+    // Explicit method selection from chooser page or return_to callback.
+    if let Some(method) = q.method.as_deref() {
+        if method == "platform" {
+            if platform_name.is_none() {
+                return access_denied_page(
+                    &app.name,
+                    None,
+                    "Platform SSO is not enabled for this application.",
+                );
+            }
+            return continue_platform_access_login(&d, &headers, &app, &q.redirect, &redirect_url).await;
+        }
+        if custom_idps.iter().any(|idp| idp.id == method) {
+            let loc = format!(
+                "/auth/access/idp/login?app={}&idp={}&redirect={}",
+                pct(&app.id),
+                pct(method),
+                pct(&q.redirect)
+            );
+            return Redirect::to(&loc).into_response();
+        }
+        return access_denied_page(&app.name, None, "Selected identity provider is not allowed.");
+    }
+
+    let total = custom_idps.len() + usize::from(platform_name.is_some());
+    if total == 0 {
+        return access_denied_page(
+            &app.name,
+            None,
+            "No identity provider is configured or allowed for this application.",
+        );
+    }
+    if custom_idps.is_empty() {
+        return continue_platform_access_login(&d, &headers, &app, &q.redirect, &redirect_url).await;
+    }
+    if total == 1 && app.auto_redirect_to_identity {
+        let idp = &custom_idps[0];
+        let loc = format!(
+            "/auth/access/idp/login?app={}&idp={}&redirect={}",
+            pct(&app.id),
+            pct(&idp.id),
+            pct(&q.redirect)
+        );
+        return Redirect::to(&loc).into_response();
+    }
+    access_idp_chooser_page(&app, &q.redirect, &custom_idps, platform_name)
+}
+
+async fn continue_platform_access_login(
+    d: &Dash,
+    headers: &HeaderMap,
+    app: &selvedge_store::access::AccessApp,
+    raw_redirect: &str,
+    redirect_url: &url::Url,
+) -> Response {
+    let user = match d.caller(headers).await {
+        Ok(Some(caller)) => caller.user,
+        Ok(None) => None,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let Some(user) = user else {
+        let return_to = format!(
+            "/auth/access/authorize?app={}&redirect={}&method=platform",
+            pct(&app.id),
+            pct(raw_redirect)
+        );
+        if d.oidc.is_some() {
+            return Redirect::to(&format!("/auth/login?return_to={}", pct(&return_to))).into_response();
+        }
+        return access_denied_page(
+            &app.name,
+            None,
+            "OpenID Connect single sign-on is not configured on this platform.",
+        );
+    };
+    issue_access_redirect(
+        d,
+        app,
+        redirect_url,
+        &user.id,
+        user.email.as_deref(),
+        &user.groups,
+        Some("platform"),
+    )
+    .await
+}
+
+/// Starts an authorization code flow against a tenant-managed custom OAuth/OIDC IdP.
+async fn access_idp_login(AxState(d): AxState<State>, Query(q): Query<AccessIdpLoginQuery>) -> Response {
+    let app = match d.api.db.get_access_app_by_id(&q.app).await {
+        Ok(Some(a)) if a.enabled => a,
+        Ok(_) => return (StatusCode::NOT_FOUND, "Access application not found").into_response(),
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let Ok(redirect_url) = url::Url::parse(&q.redirect) else {
+        return (StatusCode::BAD_REQUEST, "Invalid redirect URL").into_response();
+    };
+    if !crate::access::url_matches_app(&app, &redirect_url) {
+        return (StatusCode::BAD_REQUEST, "Redirect URL does not match application domain").into_response();
+    }
+    if !app_allows_idp(&app, &q.idp) {
+        return access_denied_page(&app.name, None, "Identity provider is not allowed for this application.");
+    }
+    let idp = match d.api.db.get_access_idp_secret_by_id(&q.idp).await {
+        Ok(Some(p)) if p.provider.enabled && p.provider.account_id == app.account_id => p,
+        Ok(_) => return access_denied_page(&app.name, None, "Identity provider not found or disabled."),
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+
+    let pending = PendingAccessIdp {
+        app_id: app.id.clone(),
+        idp_id: idp.provider.id.clone(),
+        redirect: q.redirect,
+        state: oidc::random_token(),
+        nonce: oidc::random_token(),
+        verifier: oidc::random_token(),
+        expires: unix_now() + LOGIN_TTL.as_secs() as i64,
+    };
+    let auth_url = match crate::access::idp_authorization_url(
+        &idp,
+        &d.api.secrets,
+        &d.access_idp_redirect_uri(),
+        &pending.state,
+        &pending.nonce,
+        &pending.verifier,
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::error!(idp = %idp.provider.id, error = %format!("{e:#}"), "custom Access IdP unavailable");
+            return access_denied_page(
+                &app.name,
+                None,
+                "Identity provider is currently unavailable. Please contact your administrator.",
+            );
+        }
+    };
+    let sealed =
+        match d.api.secrets.seal(&serde_json::to_vec(&pending).expect("serializable"), ACCESS_IDP_AAD) {
+            Ok(s) => s,
+            Err(e) => return ApiError::from(e).into_response(),
+        };
+    let cookie = d.set_cookie("access-idp", &base64url(&sealed), LOGIN_TTL);
+    ([(header::SET_COOKIE, cookie)], Redirect::to(&auth_url)).into_response()
+}
+
+/// Unified OAuth 2.0 / OIDC callback for tenant-managed custom Access Identity Providers.
+async fn access_idp_callback(
+    AxState(d): AxState<State>,
+    headers: HeaderMap,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    let clear = d.set_cookie("access-idp", "", Duration::ZERO);
+    let mut resp = finish_access_idp_callback(&d, &headers, &q).await;
+    resp.headers_mut().append(header::SET_COOKIE, clear);
+    resp
+}
+
+async fn finish_access_idp_callback(d: &Dash, headers: &HeaderMap, q: &CallbackQuery) -> Response {
+    if let Some(err) = &q.error {
+        let desc = q.error_description.as_deref().unwrap_or(err.as_str());
+        tracing::warn!(error = %err, description = %desc, "custom Access IdP refused login");
+        return access_denied_page("Selvedge Access", None, desc);
+    }
+    let Some(pending) = d
+        .cookie(headers, "access-idp")
+        .and_then(unbase64url)
+        .and_then(|sealed| d.api.secrets.open(&sealed, ACCESS_IDP_AAD).ok())
+        .and_then(|plain| serde_json::from_slice::<PendingAccessIdp>(&plain).ok())
+    else {
+        return access_denied_page("Selvedge Access", None, "Login session expired. Please try again.");
+    };
+    if pending.expires < unix_now() || q.state.as_deref() != Some(pending.state.as_str()) {
+        return access_denied_page(
+            "Selvedge Access",
+            None,
+            "Login state mismatch or expired. Please try again.",
+        );
+    }
+    let Some(code) = q.code.as_deref() else {
+        return access_denied_page(
+            "Selvedge Access",
+            None,
+            "Missing authorization code from identity provider.",
+        );
+    };
+    let app = match d.api.db.get_access_app_by_id(&pending.app_id).await {
+        Ok(Some(a)) if a.enabled => a,
+        Ok(_) => return access_denied_page("Selvedge Access", None, "Access application not found."),
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let Ok(redirect_url) = url::Url::parse(&pending.redirect) else {
+        return access_denied_page(&app.name, None, "Invalid redirect URL.");
+    };
+    if !crate::access::url_matches_app(&app, &redirect_url) {
+        return access_denied_page(&app.name, None, "Redirect URL no longer matches application domain.");
+    }
+    let idp = match d.api.db.get_access_idp_secret_by_id(&pending.idp_id).await {
+        Ok(Some(p)) if p.provider.enabled && p.provider.account_id == app.account_id => p,
+        Ok(_) => return access_denied_page(&app.name, None, "Identity provider not found or disabled."),
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let idp_user = match crate::access::idp_exchange_code(
+        &idp,
+        &d.api.secrets,
+        code,
+        &d.access_idp_redirect_uri(),
+        &pending.verifier,
+        &pending.nonce,
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::error!(
+                app = %app.id,
+                idp = %idp.provider.id,
+                error = %format!("{e:#}"),
+                "custom Access IdP code exchange failed"
+            );
+            return access_denied_page(
+                &app.name,
+                None,
+                "Failed to verify identity with the configured OAuth/OIDC provider.",
+            );
+        }
+    };
+    let sub = format!("{}:{}", idp.provider.id, idp_user.subject);
+    issue_access_redirect(
+        d,
+        &app,
+        &redirect_url,
+        &sub,
+        idp_user.email.as_deref(),
+        &idp_user.groups,
+        Some(&idp.provider.id),
+    )
+    .await
 }
 
 #[derive(Deserialize)]

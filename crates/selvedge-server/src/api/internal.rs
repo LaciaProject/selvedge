@@ -35,19 +35,21 @@ async fn routes_table(
     routes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
     // Zone route patterns; custom domains and workers.dev hostnames win.
     let patterns = state.db.pattern_routes().await?;
-    // Access apps, service tokens and public JWKS (RFC 0005).
+    // Access apps, reusable access groups, service tokens and public JWKS (RFC 0005, RFC 0009).
     let access_apps = state.db.list_all_enabled_access_apps().await?;
-    let (access_tokens, access_jwks) = if access_apps.is_empty() {
-        (Vec::new(), Vec::new())
+    let (access_groups, access_tokens, access_jwks) = if access_apps.is_empty() {
+        (Vec::new(), Vec::new(), Vec::new())
     } else {
+        let groups = state.db.list_all_access_groups().await?;
         let tokens = state.db.list_all_gateway_service_tokens().await?;
         let jwks = crate::access::public_jwks(&state.db, &state.secrets).await?;
-        (tokens, jwks)
+        (groups, tokens, jwks)
     };
     let access = crate::access::GatewayAccessTable {
         dash_url: state.dash_url.clone(),
         jwks: access_jwks,
         apps: access_apps,
+        groups: access_groups,
         service_tokens: access_tokens,
     };
     let governance = state.db.gateway_governance(&state.default_quotas).await?;
@@ -108,6 +110,7 @@ async fn access_service_jwt(
         sub: body.token_id,
         email: None,
         groups: Vec::new(),
+        idp_id: None,
         common_name: Some(body.client_id),
         iss: state.dash_url.clone().unwrap_or_else(|| "selvedge".into()),
         iat: now,

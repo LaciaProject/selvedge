@@ -935,7 +935,10 @@ fn handle_access_builtin(
     let host_apps: Vec<_> = access
         .apps
         .iter()
-        .filter(|a| a.enabled && selvedge_store::access::split_domain(&a.domain).0 == host)
+        .filter(|a| {
+            a.enabled
+                && a.all_domains().into_iter().any(|d| selvedge_store::access::split_domain(d).0 == host)
+        })
         .collect();
     if host_apps.is_empty() {
         return None;
@@ -981,8 +984,9 @@ fn handle_access_builtin(
                 crate::access::verify_jwt(&token, &access.jwks, &app.aud, now)
                     .ok()
                     .filter(|c| now - c.iat <= 120)
+                    .map(|c| (*app, c))
             });
-            let Some(claims) = verified else {
+            let Some((matched_app, claims)) = verified else {
                 return Some(json_response(
                     StatusCode::FORBIDDEN,
                     serde_json::json!({ "error": "invalid_callback_token" }),
@@ -1001,8 +1005,14 @@ fn handle_access_builtin(
                 _ => "/",
             };
             let max_age = (claims.exp - now).max(1);
+            let http_only = if matched_app.http_only_cookie_attribute { "; HttpOnly" } else { "" };
+            let same_site = match matched_app.same_site_cookie_attribute.as_str() {
+                "strict" => "Strict",
+                "none" if secure => "None",
+                _ => "Lax",
+            };
             let cookie = format!(
-                "CF_Authorization={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}"
+                "CF_Authorization={token}; Path=/{http_only}; SameSite={same_site}; Max-Age={max_age}{secure_attr}"
             );
             Some(redirect_response(target, Some(cookie)))
         }
@@ -1034,6 +1044,7 @@ async fn enforce_access(
             country: req.country,
             identity: None,
             service_token_id: None,
+            groups_table: &access.groups,
         },
     ) {
         return AccessDecision::Allow(InjectedAccessHeaders::default());
@@ -1059,6 +1070,7 @@ async fn enforce_access(
                 country: req.country,
                 identity: None,
                 service_token_id: Some(&tok.id),
+                groups_table: &access.groups,
             },
         ) {
             crate::access::EvalOutcome::AllowServiceToken { .. } => {
@@ -1092,8 +1104,10 @@ async fn enforce_access(
                 identity: Some(crate::access::UserIdentity {
                     email: claims.email.as_deref(),
                     groups: &claims.groups,
+                    idp_id: claims.idp_id.as_deref(),
                 }),
                 service_token_id: None,
+                groups_table: &access.groups,
             },
         ) {
             crate::access::EvalOutcome::AllowUser { .. } => AccessDecision::Allow(InjectedAccessHeaders {

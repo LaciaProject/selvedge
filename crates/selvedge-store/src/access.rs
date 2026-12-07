@@ -1,6 +1,8 @@
-//! Selvedge Access persistence: signing keys, protected applications, policies
-//! and service tokens (RFC 0005).
+//! Selvedge Access v2 persistence: signing keys, multi-domain applications,
+//! decoupled reusable policies, access groups, tenant-managed OAuth/OIDC
+//! identity providers, and service tokens (RFC 0005, RFC 0009).
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail, ensure};
@@ -11,18 +13,51 @@ use sha2::{Digest, Sha256};
 use crate::Db;
 use crate::repo::rfc3339;
 
-/// A single matcher inside a policy's `include`, `exclude` or `require` list.
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_app_type() -> String {
+    "self_hosted".into()
+}
+
+fn default_same_site() -> String {
+    "lax".into()
+}
+
+/// A single matcher inside a policy or Access Group's `include`, `exclude` or `require` list.
 /// Follows Cloudflare Access's tagged JSON object format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessRule {
     Everyone {},
-    Email { email: String },
-    EmailDomain { domain: String },
-    Group { name: String },
-    Ip { ip: String },
-    Country { country_code: String },
-    ServiceToken { token_id: String },
+    Email {
+        email: String,
+    },
+    EmailDomain {
+        domain: String,
+    },
+    /// OIDC / IdP group claim matcher.
+    Group {
+        name: String,
+    },
+    /// Reusable Selvedge Access Group reference by ID (RFC 0009).
+    AccessGroup {
+        id: String,
+    },
+    /// Specific Identity Provider ID matcher (`"platform"` or custom IdP ID, RFC 0009).
+    LoginMethod {
+        id: String,
+    },
+    Ip {
+        ip: String,
+    },
+    Country {
+        country_code: String,
+    },
+    ServiceToken {
+        token_id: String,
+    },
     AnyValidServiceToken {},
 }
 
@@ -56,16 +91,127 @@ impl PolicyDecision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdpType {
+    Oidc,
+    Oauth2,
+    Github,
+    Google,
+}
+
+impl IdpType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Oidc => "oidc",
+            Self::Oauth2 => "oauth2",
+            Self::Github => "github",
+            Self::Google => "google",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "oidc" => Ok(Self::Oidc),
+            "oauth2" => Ok(Self::Oauth2),
+            "github" => Ok(Self::Github),
+            "google" => Ok(Self::Google),
+            other => {
+                bail!("invalid identity provider type '{other}'; expected oidc, oauth2, github or google")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccessPolicy {
+pub struct IdpConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo_url: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_claim: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_claim: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub pkce_enabled: bool,
+    #[serde(default)]
+    pub trust_unverified_email: bool,
+}
+
+impl Default for IdpConfig {
+    fn default() -> Self {
+        Self {
+            issuer_url: None,
+            authorization_url: None,
+            token_url: None,
+            userinfo_url: None,
+            scopes: Vec::new(),
+            groups_claim: None,
+            email_claim: None,
+            pkce_enabled: true,
+            trust_unverified_email: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityProvider {
     pub id: String,
-    pub app_id: String,
+    pub account_id: String,
     pub name: String,
-    pub decision: PolicyDecision,
-    pub precedence: i32,
+    #[serde(rename = "type")]
+    pub provider_type: IdpType,
+    pub client_id: String,
+    pub has_client_secret: bool,
+    pub config: IdpConfig,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Internal IdP row carrying the sealed client secret (never serialized to public API).
+#[derive(Debug, Clone)]
+pub struct IdentityProviderSecret {
+    pub provider: IdentityProvider,
+    pub client_secret_sealed: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessGroup {
+    pub id: String,
+    pub account_id: String,
+    pub name: String,
     pub include: Vec<AccessRule>,
     pub exclude: Vec<AccessRule>,
     pub require: Vec<AccessRule>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessPolicy {
+    pub id: String,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    pub name: String,
+    pub decision: PolicyDecision,
+    pub precedence: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_duration: Option<i32>,
+    pub include: Vec<AccessRule>,
+    pub exclude: Vec<AccessRule>,
+    pub require: Vec<AccessRule>,
+    #[serde(default)]
+    pub app_count: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -75,13 +221,41 @@ pub struct AccessApp {
     pub id: String,
     pub account_id: String,
     pub name: String,
+    #[serde(rename = "type", default = "default_app_type")]
+    pub app_type: String,
     pub domain: String,
+    #[serde(default)]
+    pub self_hosted_domains: Vec<String>,
     pub aud: String,
     pub session_duration: i32,
     pub enabled: bool,
+    #[serde(default)]
+    pub allowed_idps: Vec<String>,
+    #[serde(default)]
+    pub auto_redirect_to_identity: bool,
+    #[serde(default = "default_true_bool")]
+    pub http_only_cookie_attribute: bool,
+    #[serde(default = "default_same_site")]
+    pub same_site_cookie_attribute: String,
+    #[serde(default = "default_true_bool")]
+    pub app_launcher_visible: bool,
     pub policies: Vec<AccessPolicy>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl AccessApp {
+    /// Returns every protected `host` or `host/path` covered by this application
+    /// (primary `domain` plus any additional `self_hosted_domains`).
+    pub fn all_domains(&self) -> Vec<&str> {
+        let mut out = vec![self.domain.as_str()];
+        for d in &self.self_hosted_domains {
+            if !out.contains(&d.as_str()) {
+                out.push(d.as_str());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,28 +356,69 @@ fn random_hex(bytes: usize) -> String {
     hex::encode(buf)
 }
 
-pub struct CreateApp<'a> {
-    pub name: &'a str,
-    pub domain: &'a str,
-    pub session_duration: i32,
-    pub enabled: bool,
+fn normalize_domains_list(primary: &str, extras: &[String]) -> Result<(String, Vec<String>)> {
+    let primary = normalize_domain(primary)?;
+    let mut out = Vec::new();
+    for raw in extras {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = normalize_domain(trimmed)?;
+        if norm != primary && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok((primary, out))
 }
 
-pub struct UpdateApp<'a> {
+pub struct AppInput<'a> {
     pub name: &'a str,
     pub domain: &'a str,
+    pub self_hosted_domains: &'a [String],
     pub session_duration: i32,
     pub enabled: bool,
+    pub allowed_idps: &'a [String],
+    pub auto_redirect_to_identity: bool,
+    pub http_only_cookie_attribute: bool,
+    pub same_site_cookie_attribute: &'a str,
+    pub app_launcher_visible: bool,
+    /// Optional ordered list of `(policy_id, precedence)` to attach atomically.
+    pub policies: Option<&'a [(String, i32)]>,
 }
 
 pub struct PolicyInput<'a> {
     pub name: &'a str,
     pub decision: PolicyDecision,
     pub precedence: i32,
+    pub session_duration: Option<i32>,
     pub include: &'a [AccessRule],
     pub exclude: &'a [AccessRule],
     pub require: &'a [AccessRule],
 }
+
+pub struct GroupInput<'a> {
+    pub name: &'a str,
+    pub include: &'a [AccessRule],
+    pub exclude: &'a [AccessRule],
+    pub require: &'a [AccessRule],
+}
+
+pub struct IdpInput<'a> {
+    pub name: &'a str,
+    pub provider_type: IdpType,
+    pub client_id: &'a str,
+    /// On create: `Some(sealed)` or `None`. On update: `Some(Some(sealed))` replaces,
+    /// `Some(None)` clears, `None` keeps existing secret untouched.
+    pub client_secret_sealed: Option<Option<&'a [u8]>>,
+    pub config: &'a IdpConfig,
+    pub enabled: bool,
+}
+
+const APP_SELECT: &str = "id, account_id, name, app_type, domain, self_hosted_domains, aud, \
+    session_duration, enabled, allowed_idps, auto_redirect_to_identity, \
+    http_only_cookie_attribute, same_site_cookie_attribute, app_launcher_visible, \
+    created_at, updated_at";
 
 impl Db {
     // ---- Signing keys ----
@@ -244,27 +459,53 @@ impl Db {
         Ok(())
     }
 
+    /// Inserts a new active signing key and keeps at most the 2 newest active keys
+    /// so existing sessions continue verifying seamlessly during rotation overlap.
+    pub async fn rotate_access_key(&self, kid: &str, pkcs8_sealed: &[u8], public_key: &[u8]) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "INSERT INTO access_signing_keys (kid, pkcs8_sealed, public_key, active)
+             VALUES ($1, $2, $3, TRUE)
+             ON CONFLICT (kid) DO NOTHING",
+            &[&kid, &pkcs8_sealed, &public_key],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE access_signing_keys
+             SET active = FALSE
+             WHERE active = TRUE
+               AND kid NOT IN (
+                   SELECT kid FROM access_signing_keys WHERE active = TRUE ORDER BY created_at DESC LIMIT 2
+               )",
+            &[],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     // ---- Applications ----
 
     pub async fn list_access_apps(&self, account: &AccountId) -> Result<Vec<AccessApp>> {
         let client = self.client().await?;
         let app_rows = client
             .query(
-                "SELECT id, account_id, name, domain, aud, session_duration, enabled, created_at, updated_at
-                 FROM access_apps
-                 WHERE account_id = $1
-                 ORDER BY created_at DESC",
+                &format!(
+                    "SELECT {APP_SELECT} FROM access_apps WHERE account_id = $1 ORDER BY created_at DESC"
+                ),
                 &[&account.as_str()],
             )
             .await?;
         let policy_rows = client
             .query(
-                "SELECT p.id, p.app_id, p.name, p.decision, p.precedence,
-                        p.include, p.exclude, p.require, p.created_at, p.updated_at
-                 FROM access_policies p
-                 JOIN access_apps a ON a.id = p.app_id
+                "SELECT p.id, p.account_id, ap.app_id, p.name, p.decision, ap.precedence,
+                        p.session_duration, p.include, p.exclude, p.require, p.created_at, p.updated_at
+                 FROM access_app_policies ap
+                 JOIN access_policies p ON p.id = ap.policy_id
+                 JOIN access_apps a ON a.id = ap.app_id
                  WHERE a.account_id = $1
-                 ORDER BY p.precedence ASC, p.created_at ASC",
+                 ORDER BY ap.precedence ASC, p.created_at ASC",
                 &[&account.as_str()],
             )
             .await?;
@@ -275,21 +516,21 @@ impl Db {
         let client = self.client().await?;
         let app_rows = client
             .query(
-                "SELECT id, account_id, name, domain, aud, session_duration, enabled, created_at, updated_at
-                 FROM access_apps
-                 WHERE enabled = TRUE
-                 ORDER BY domain ASC, id ASC",
+                &format!(
+                    "SELECT {APP_SELECT} FROM access_apps WHERE enabled = TRUE ORDER BY domain ASC, id ASC"
+                ),
                 &[],
             )
             .await?;
         let policy_rows = client
             .query(
-                "SELECT p.id, p.app_id, p.name, p.decision, p.precedence,
-                        p.include, p.exclude, p.require, p.created_at, p.updated_at
-                 FROM access_policies p
-                 JOIN access_apps a ON a.id = p.app_id
+                "SELECT p.id, p.account_id, ap.app_id, p.name, p.decision, ap.precedence,
+                        p.session_duration, p.include, p.exclude, p.require, p.created_at, p.updated_at
+                 FROM access_app_policies ap
+                 JOIN access_policies p ON p.id = ap.policy_id
+                 JOIN access_apps a ON a.id = ap.app_id
                  WHERE a.enabled = TRUE
-                 ORDER BY p.precedence ASC, p.created_at ASC",
+                 ORDER BY ap.precedence ASC, p.created_at ASC",
                 &[],
             )
             .await?;
@@ -300,9 +541,7 @@ impl Db {
         let client = self.client().await?;
         let app_rows = client
             .query(
-                "SELECT id, account_id, name, domain, aud, session_duration, enabled, created_at, updated_at
-                 FROM access_apps
-                 WHERE account_id = $1 AND id = $2",
+                &format!("SELECT {APP_SELECT} FROM access_apps WHERE account_id = $1 AND id = $2"),
                 &[&account.as_str(), &app_id],
             )
             .await?;
@@ -311,81 +550,122 @@ impl Db {
         }
         let policy_rows = client
             .query(
-                "SELECT id, app_id, name, decision, precedence,
-                        include, exclude, require, created_at, updated_at
-                 FROM access_policies
-                 WHERE app_id = $1
-                 ORDER BY precedence ASC, created_at ASC",
+                "SELECT p.id, p.account_id, ap.app_id, p.name, p.decision, ap.precedence,
+                        p.session_duration, p.include, p.exclude, p.require, p.created_at, p.updated_at
+                 FROM access_app_policies ap
+                 JOIN access_policies p ON p.id = ap.policy_id
+                 WHERE ap.app_id = $1
+                 ORDER BY ap.precedence ASC, p.created_at ASC",
                 &[&app_id],
             )
             .await?;
         Ok(assemble_apps(app_rows, policy_rows)?.into_iter().next())
     }
 
-    /// Loads an enabled Access application by its global ID (for the login flow).
+    /// Loads an Access application by its global ID (for the login flow).
     pub async fn get_access_app_by_id(&self, app_id: &str) -> Result<Option<AccessApp>> {
         let client = self.client().await?;
-        let app_rows = client
-            .query(
-                "SELECT id, account_id, name, domain, aud, session_duration, enabled, created_at, updated_at
-                 FROM access_apps
-                 WHERE id = $1",
-                &[&app_id],
-            )
-            .await?;
+        let app_rows =
+            client.query(&format!("SELECT {APP_SELECT} FROM access_apps WHERE id = $1"), &[&app_id]).await?;
         if app_rows.is_empty() {
             return Ok(None);
         }
         let policy_rows = client
             .query(
-                "SELECT id, app_id, name, decision, precedence,
-                        include, exclude, require, created_at, updated_at
-                 FROM access_policies
-                 WHERE app_id = $1
-                 ORDER BY precedence ASC, created_at ASC",
+                "SELECT p.id, p.account_id, ap.app_id, p.name, p.decision, ap.precedence,
+                        p.session_duration, p.include, p.exclude, p.require, p.created_at, p.updated_at
+                 FROM access_app_policies ap
+                 JOIN access_policies p ON p.id = ap.policy_id
+                 WHERE ap.app_id = $1
+                 ORDER BY ap.precedence ASC, p.created_at ASC",
                 &[&app_id],
             )
             .await?;
         Ok(assemble_apps(app_rows, policy_rows)?.into_iter().next())
     }
 
-    pub async fn create_access_app(&self, account: &AccountId, input: CreateApp<'_>) -> Result<AccessApp> {
-        let domain = normalize_domain(input.domain)?;
+    pub async fn create_access_app(&self, account: &AccountId, input: AppInput<'_>) -> Result<AccessApp> {
+        let (domain, extras) = normalize_domains_list(input.domain, input.self_hosted_domains)?;
         let id = HexId::random().as_str().to_owned();
         let aud = random_hex(32);
         let duration = input.session_duration.clamp(60, 30 * 86_400);
-        let client = self.client().await?;
-        let row = client
-            .query_one(
-                "INSERT INTO access_apps (id, account_id, name, domain, aud, session_duration, enabled)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 RETURNING id, account_id, name, domain, aud, session_duration, enabled, created_at, updated_at",
-                &[&id, &account.as_str(), &input.name, &domain, &aud, &duration, &input.enabled],
-            )
-            .await?;
-        Ok(assemble_apps(vec![row], vec![])?.remove(0))
+        let extras_json = serde_json::to_value(&extras)?;
+        let idps_json = serde_json::to_value(input.allowed_idps)?;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "INSERT INTO access_apps (
+                id, account_id, name, domain, self_hosted_domains, aud, session_duration, enabled,
+                allowed_idps, auto_redirect_to_identity, http_only_cookie_attribute,
+                same_site_cookie_attribute, app_launcher_visible
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            &[
+                &id,
+                &account.as_str(),
+                &input.name,
+                &domain,
+                &extras_json,
+                &aud,
+                &duration,
+                &input.enabled,
+                &idps_json,
+                &input.auto_redirect_to_identity,
+                &input.http_only_cookie_attribute,
+                &input.same_site_cookie_attribute,
+                &input.app_launcher_visible,
+            ],
+        )
+        .await?;
+        if let Some(refs) = input.policies {
+            replace_app_policies_tx(&tx, account, &id, refs).await?;
+        }
+        tx.commit().await?;
+        Ok(self.get_access_app(account, &id).await?.expect("just created"))
     }
 
     pub async fn update_access_app(
         &self,
         account: &AccountId,
         app_id: &str,
-        input: UpdateApp<'_>,
+        input: AppInput<'_>,
     ) -> Result<Option<AccessApp>> {
-        let domain = normalize_domain(input.domain)?;
+        let (domain, extras) = normalize_domains_list(input.domain, input.self_hosted_domains)?;
         let duration = input.session_duration.clamp(60, 30 * 86_400);
-        let client = self.client().await?;
-        let n = client
+        let extras_json = serde_json::to_value(&extras)?;
+        let idps_json = serde_json::to_value(input.allowed_idps)?;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let n = tx
             .execute(
                 "UPDATE access_apps
-                 SET name = $3, domain = $4, session_duration = $5, enabled = $6, updated_at = now()
+                 SET name = $3, domain = $4, self_hosted_domains = $5, session_duration = $6,
+                     enabled = $7, allowed_idps = $8, auto_redirect_to_identity = $9,
+                     http_only_cookie_attribute = $10, same_site_cookie_attribute = $11,
+                     app_launcher_visible = $12, updated_at = now()
                  WHERE account_id = $1 AND id = $2",
-                &[&account.as_str(), &app_id, &input.name, &domain, &duration, &input.enabled],
+                &[
+                    &account.as_str(),
+                    &app_id,
+                    &input.name,
+                    &domain,
+                    &extras_json,
+                    &duration,
+                    &input.enabled,
+                    &idps_json,
+                    &input.auto_redirect_to_identity,
+                    &input.http_only_cookie_attribute,
+                    &input.same_site_cookie_attribute,
+                    &input.app_launcher_visible,
+                ],
             )
             .await?;
         if n == 0 {
             return Ok(None);
         }
+        if let Some(refs) = input.policies {
+            replace_app_policies_tx(&tx, account, app_id, refs).await?;
+        }
+        tx.commit().await?;
         self.get_access_app(account, app_id).await
     }
 
@@ -400,16 +680,159 @@ impl Db {
         Ok(n > 0)
     }
 
-    // ---- Policies ----
+    // ---- Reusable Account-Level Policies (RFC 0009) ----
 
+    pub async fn list_reusable_policies(&self, account: &AccountId) -> Result<Vec<AccessPolicy>> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT p.id, p.account_id, NULL::text, p.name, p.decision, p.precedence,
+                        p.session_duration, p.include, p.exclude, p.require, p.created_at, p.updated_at,
+                        (SELECT COUNT(*) FROM access_app_policies ap WHERE ap.policy_id = p.id)
+                 FROM access_policies p
+                 WHERE p.account_id = $1
+                 ORDER BY p.created_at DESC",
+                &[&account.as_str()],
+            )
+            .await?;
+        rows.into_iter().map(row_to_reusable_policy).collect()
+    }
+
+    pub async fn get_reusable_policy(
+        &self,
+        account: &AccountId,
+        policy_id: &str,
+    ) -> Result<Option<AccessPolicy>> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT p.id, p.account_id, NULL::text, p.name, p.decision, p.precedence,
+                        p.session_duration, p.include, p.exclude, p.require, p.created_at, p.updated_at,
+                        (SELECT COUNT(*) FROM access_app_policies ap WHERE ap.policy_id = p.id)
+                 FROM access_policies p
+                 WHERE p.account_id = $1 AND p.id = $2",
+                &[&account.as_str(), &policy_id],
+            )
+            .await?;
+        row.map(row_to_reusable_policy).transpose()
+    }
+
+    pub async fn create_reusable_policy(
+        &self,
+        account: &AccountId,
+        input: PolicyInput<'_>,
+    ) -> Result<AccessPolicy> {
+        let id = HexId::random().as_str().to_owned();
+        let include = serde_json::to_value(input.include)?;
+        let exclude = serde_json::to_value(input.exclude)?;
+        let require = serde_json::to_value(input.require)?;
+        let duration = input.session_duration.map(|d| d.clamp(60, 30 * 86_400));
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "INSERT INTO access_policies (
+                    id, account_id, name, decision, precedence, session_duration, include, exclude, require
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 RETURNING id, account_id, NULL::text, name, decision, precedence,
+                           session_duration, include, exclude, require, created_at, updated_at, 0::bigint",
+                &[
+                    &id,
+                    &account.as_str(),
+                    &input.name,
+                    &input.decision.as_str(),
+                    &input.precedence,
+                    &duration,
+                    &include,
+                    &exclude,
+                    &require,
+                ],
+            )
+            .await?;
+        row_to_reusable_policy(row)
+    }
+
+    pub async fn update_reusable_policy(
+        &self,
+        account: &AccountId,
+        policy_id: &str,
+        input: PolicyInput<'_>,
+    ) -> Result<Option<AccessPolicy>> {
+        let include = serde_json::to_value(input.include)?;
+        let exclude = serde_json::to_value(input.exclude)?;
+        let require = serde_json::to_value(input.require)?;
+        let duration = input.session_duration.map(|d| d.clamp(60, 30 * 86_400));
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "UPDATE access_policies
+                 SET name = $3, decision = $4, precedence = $5, session_duration = $6,
+                     include = $7, exclude = $8, require = $9, updated_at = now()
+                 WHERE account_id = $1 AND id = $2
+                 RETURNING id, account_id, NULL::text, name, decision, precedence,
+                           session_duration, include, exclude, require, created_at, updated_at,
+                           (SELECT COUNT(*) FROM access_app_policies ap WHERE ap.policy_id = access_policies.id)",
+                &[
+                    &account.as_str(),
+                    &policy_id,
+                    &input.name,
+                    &input.decision.as_str(),
+                    &input.precedence,
+                    &duration,
+                    &include,
+                    &exclude,
+                    &require,
+                ],
+            )
+            .await?;
+        row.map(row_to_reusable_policy).transpose()
+    }
+
+    pub async fn delete_reusable_policy(&self, account: &AccountId, policy_id: &str) -> Result<bool> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM access_policies WHERE account_id = $1 AND id = $2",
+                &[&account.as_str(), &policy_id],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Replaces the ordered set of policies attached to an application.
+    pub async fn set_app_policies(
+        &self,
+        account: &AccountId,
+        app_id: &str,
+        policy_refs: &[(String, i32)],
+    ) -> Result<Option<Vec<AccessPolicy>>> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let exists = tx
+            .query_opt(
+                "SELECT 1 FROM access_apps WHERE account_id = $1 AND id = $2",
+                &[&account.as_str(), &app_id],
+            )
+            .await?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        replace_app_policies_tx(&tx, account, app_id, policy_refs).await?;
+        tx.commit().await?;
+        Ok(self.get_access_app(account, app_id).await?.map(|a| a.policies))
+    }
+
+    // ---- Legacy / Convenience App-Scoped Policy Endpoints ----
+
+    /// Creates a reusable policy and immediately attaches it to `app_id`.
     pub async fn create_access_policy(
         &self,
         account: &AccountId,
         app_id: &str,
         input: PolicyInput<'_>,
     ) -> Result<Option<AccessPolicy>> {
-        let client = self.client().await?;
-        let exists = client
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let exists = tx
             .query_opt(
                 "SELECT 1 FROM access_apps WHERE account_id = $1 AND id = $2",
                 &[&account.as_str(), &app_id],
@@ -422,24 +845,36 @@ impl Db {
         let include = serde_json::to_value(input.include)?;
         let exclude = serde_json::to_value(input.exclude)?;
         let require = serde_json::to_value(input.require)?;
-        let row = client
+        let duration = input.session_duration.map(|d| d.clamp(60, 30 * 86_400));
+        let row = tx
             .query_one(
-                "INSERT INTO access_policies (id, app_id, name, decision, precedence, include, exclude, require)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                 RETURNING id, app_id, name, decision, precedence, include, exclude, require, created_at, updated_at",
+                "INSERT INTO access_policies (
+                    id, account_id, name, decision, precedence, session_duration, include, exclude, require
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 RETURNING id, account_id, $10::text, name, decision, precedence,
+                           session_duration, include, exclude, require, created_at, updated_at",
                 &[
                     &id,
-                    &app_id,
+                    &account.as_str(),
                     &input.name,
                     &input.decision.as_str(),
                     &input.precedence,
+                    &duration,
                     &include,
                     &exclude,
                     &require,
+                    &app_id,
                 ],
             )
             .await?;
-        Ok(Some(row_to_policy(row)?))
+        tx.execute(
+            "INSERT INTO access_app_policies (app_id, policy_id, precedence) VALUES ($1, $2, $3)
+             ON CONFLICT (app_id, policy_id) DO UPDATE SET precedence = EXCLUDED.precedence",
+            &[&app_id, &id, &input.precedence],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(row_to_attached_policy(row)?))
     }
 
     pub async fn update_access_policy(
@@ -449,36 +884,56 @@ impl Db {
         policy_id: &str,
         input: PolicyInput<'_>,
     ) -> Result<Option<AccessPolicy>> {
-        let client = self.client().await?;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let attached = tx
+            .query_opt(
+                "SELECT 1 FROM access_app_policies ap
+                 JOIN access_apps a ON a.id = ap.app_id
+                 WHERE a.account_id = $1 AND ap.app_id = $2 AND ap.policy_id = $3",
+                &[&account.as_str(), &app_id, &policy_id],
+            )
+            .await?;
+        if attached.is_none() {
+            return Ok(None);
+        }
         let include = serde_json::to_value(input.include)?;
         let exclude = serde_json::to_value(input.exclude)?;
         let require = serde_json::to_value(input.require)?;
-        let row = client
-            .query_opt(
-                "UPDATE access_policies p
-                 SET name = $4, decision = $5, precedence = $6,
+        let duration = input.session_duration.map(|d| d.clamp(60, 30 * 86_400));
+        let row = tx
+            .query_one(
+                "UPDATE access_policies
+                 SET name = $3, decision = $4, precedence = $5, session_duration = $6,
                      include = $7, exclude = $8, require = $9, updated_at = now()
-                 FROM access_apps a
-                 WHERE p.app_id = a.id AND a.account_id = $1 AND p.app_id = $2 AND p.id = $3
-                 RETURNING p.id, p.app_id, p.name, p.decision, p.precedence,
-                           p.include, p.exclude, p.require, p.created_at, p.updated_at",
+                 WHERE account_id = $1 AND id = $2
+                 RETURNING id, account_id, $10::text, name, decision, precedence,
+                           session_duration, include, exclude, require, created_at, updated_at",
                 &[
                     &account.as_str(),
-                    &app_id,
                     &policy_id,
                     &input.name,
                     &input.decision.as_str(),
                     &input.precedence,
+                    &duration,
                     &include,
                     &exclude,
                     &require,
+                    &app_id,
                 ],
             )
             .await?;
-        row.map(row_to_policy).transpose()
+        tx.execute(
+            "UPDATE access_app_policies SET precedence = $3 WHERE app_id = $1 AND policy_id = $2",
+            &[&app_id, &policy_id, &input.precedence],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(row_to_attached_policy(row)?))
     }
 
-    pub async fn delete_access_policy(
+    /// Detaches `policy_id` from `app_id`. The reusable policy remains in the account library.
+    pub async fn detach_access_policy(
         &self,
         account: &AccountId,
         app_id: &str,
@@ -487,10 +942,278 @@ impl Db {
         let client = self.client().await?;
         let n = client
             .execute(
-                "DELETE FROM access_policies p
+                "DELETE FROM access_app_policies ap
                  USING access_apps a
-                 WHERE p.app_id = a.id AND a.account_id = $1 AND p.app_id = $2 AND p.id = $3",
+                 WHERE ap.app_id = a.id AND a.account_id = $1 AND ap.app_id = $2 AND ap.policy_id = $3",
                 &[&account.as_str(), &app_id, &policy_id],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    // ---- Access Groups (RFC 0009) ----
+
+    pub async fn list_access_groups(&self, account: &AccountId) -> Result<Vec<AccessGroup>> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, account_id, name, include, exclude, require, created_at, updated_at
+                 FROM access_groups
+                 WHERE account_id = $1
+                 ORDER BY created_at DESC",
+                &[&account.as_str()],
+            )
+            .await?;
+        rows.into_iter().map(row_to_group).collect()
+    }
+
+    pub async fn list_all_access_groups(&self) -> Result<Vec<AccessGroup>> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, account_id, name, include, exclude, require, created_at, updated_at
+                 FROM access_groups
+                 ORDER BY id ASC",
+                &[],
+            )
+            .await?;
+        rows.into_iter().map(row_to_group).collect()
+    }
+
+    pub async fn get_access_group(&self, account: &AccountId, group_id: &str) -> Result<Option<AccessGroup>> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT id, account_id, name, include, exclude, require, created_at, updated_at
+                 FROM access_groups
+                 WHERE account_id = $1 AND id = $2",
+                &[&account.as_str(), &group_id],
+            )
+            .await?;
+        row.map(row_to_group).transpose()
+    }
+
+    pub async fn create_access_group(
+        &self,
+        account: &AccountId,
+        input: GroupInput<'_>,
+    ) -> Result<AccessGroup> {
+        let id = HexId::random().as_str().to_owned();
+        let include = serde_json::to_value(input.include)?;
+        let exclude = serde_json::to_value(input.exclude)?;
+        let require = serde_json::to_value(input.require)?;
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "INSERT INTO access_groups (id, account_id, name, include, exclude, require)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 RETURNING id, account_id, name, include, exclude, require, created_at, updated_at",
+                &[&id, &account.as_str(), &input.name, &include, &exclude, &require],
+            )
+            .await?;
+        row_to_group(row)
+    }
+
+    pub async fn update_access_group(
+        &self,
+        account: &AccountId,
+        group_id: &str,
+        input: GroupInput<'_>,
+    ) -> Result<Option<AccessGroup>> {
+        let include = serde_json::to_value(input.include)?;
+        let exclude = serde_json::to_value(input.exclude)?;
+        let require = serde_json::to_value(input.require)?;
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "UPDATE access_groups
+                 SET name = $3, include = $4, exclude = $5, require = $6, updated_at = now()
+                 WHERE account_id = $1 AND id = $2
+                 RETURNING id, account_id, name, include, exclude, require, created_at, updated_at",
+                &[&account.as_str(), &group_id, &input.name, &include, &exclude, &require],
+            )
+            .await?;
+        row.map(row_to_group).transpose()
+    }
+
+    pub async fn delete_access_group(&self, account: &AccountId, group_id: &str) -> Result<bool> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM access_groups WHERE account_id = $1 AND id = $2",
+                &[&account.as_str(), &group_id],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    // ---- Identity Providers (Custom OAuth / OIDC Clients, RFC 0009) ----
+
+    pub async fn list_access_idps(&self, account: &AccountId) -> Result<Vec<IdentityProvider>> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, account_id, name, provider_type, client_id, client_secret_sealed IS NOT NULL,
+                        config, enabled, created_at, updated_at
+                 FROM access_identity_providers
+                 WHERE account_id = $1
+                 ORDER BY created_at DESC",
+                &[&account.as_str()],
+            )
+            .await?;
+        rows.into_iter().map(row_to_idp).collect()
+    }
+
+    pub async fn list_enabled_access_idps_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<IdentityProvider>> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, account_id, name, provider_type, client_id, client_secret_sealed IS NOT NULL,
+                        config, enabled, created_at, updated_at
+                 FROM access_identity_providers
+                 WHERE account_id = $1 AND enabled = TRUE
+                 ORDER BY created_at ASC",
+                &[&account_id],
+            )
+            .await?;
+        rows.into_iter().map(row_to_idp).collect()
+    }
+
+    pub async fn get_access_idp(
+        &self,
+        account: &AccountId,
+        idp_id: &str,
+    ) -> Result<Option<IdentityProvider>> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT id, account_id, name, provider_type, client_id, client_secret_sealed IS NOT NULL,
+                        config, enabled, created_at, updated_at
+                 FROM access_identity_providers
+                 WHERE account_id = $1 AND id = $2",
+                &[&account.as_str(), &idp_id],
+            )
+            .await?;
+        row.map(row_to_idp).transpose()
+    }
+
+    pub async fn get_access_idp_secret_by_id(&self, idp_id: &str) -> Result<Option<IdentityProviderSecret>> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT id, account_id, name, provider_type, client_id, client_secret_sealed IS NOT NULL,
+                        config, enabled, created_at, updated_at, client_secret_sealed
+                 FROM access_identity_providers
+                 WHERE id = $1",
+                &[&idp_id],
+            )
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(r) => {
+                let sealed: Option<Vec<u8>> = r.get(10);
+                let provider = row_to_idp(r)?;
+                Ok(Some(IdentityProviderSecret { provider, client_secret_sealed: sealed }))
+            }
+        }
+    }
+
+    pub async fn create_access_idp(
+        &self,
+        account: &AccountId,
+        id: &str,
+        input: IdpInput<'_>,
+    ) -> Result<IdentityProvider> {
+        let cfg_json = serde_json::to_value(input.config)?;
+        let secret: Option<&[u8]> = input.client_secret_sealed.flatten();
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "INSERT INTO access_identity_providers (
+                    id, account_id, name, provider_type, client_id, client_secret_sealed, config, enabled
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 RETURNING id, account_id, name, provider_type, client_id, client_secret_sealed IS NOT NULL,
+                           config, enabled, created_at, updated_at",
+                &[
+                    &id,
+                    &account.as_str(),
+                    &input.name,
+                    &input.provider_type.as_str(),
+                    &input.client_id,
+                    &secret,
+                    &cfg_json,
+                    &input.enabled,
+                ],
+            )
+            .await?;
+        row_to_idp(row)
+    }
+
+    pub async fn update_access_idp(
+        &self,
+        account: &AccountId,
+        idp_id: &str,
+        input: IdpInput<'_>,
+    ) -> Result<Option<IdentityProvider>> {
+        let cfg_json = serde_json::to_value(input.config)?;
+        let client = self.client().await?;
+        let row = match input.client_secret_sealed {
+            None => {
+                client
+                    .query_opt(
+                        "UPDATE access_identity_providers
+                         SET name = $3, provider_type = $4, client_id = $5, config = $6,
+                             enabled = $7, updated_at = now()
+                         WHERE account_id = $1 AND id = $2
+                         RETURNING id, account_id, name, provider_type, client_id, client_secret_sealed IS NOT NULL,
+                                   config, enabled, created_at, updated_at",
+                        &[
+                            &account.as_str(),
+                            &idp_id,
+                            &input.name,
+                            &input.provider_type.as_str(),
+                            &input.client_id,
+                            &cfg_json,
+                            &input.enabled,
+                        ],
+                    )
+                    .await?
+            }
+            Some(secret) => {
+                client
+                    .query_opt(
+                        "UPDATE access_identity_providers
+                         SET name = $3, provider_type = $4, client_id = $5, client_secret_sealed = $6,
+                             config = $7, enabled = $8, updated_at = now()
+                         WHERE account_id = $1 AND id = $2
+                         RETURNING id, account_id, name, provider_type, client_id, client_secret_sealed IS NOT NULL,
+                                   config, enabled, created_at, updated_at",
+                        &[
+                            &account.as_str(),
+                            &idp_id,
+                            &input.name,
+                            &input.provider_type.as_str(),
+                            &input.client_id,
+                            &secret,
+                            &cfg_json,
+                            &input.enabled,
+                        ],
+                    )
+                    .await?
+            }
+        };
+        row.map(row_to_idp).transpose()
+    }
+
+    pub async fn delete_access_idp(&self, account: &AccountId, idp_id: &str) -> Result<bool> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM access_identity_providers WHERE account_id = $1 AND id = $2",
+                &[&account.as_str(), &idp_id],
             )
             .await?;
         Ok(n > 0)
@@ -583,20 +1306,86 @@ impl Db {
     }
 }
 
-fn row_to_policy(r: tokio_postgres::Row) -> Result<AccessPolicy> {
-    let decision: String = r.get(3);
-    let include: serde_json::Value = r.get(5);
-    let exclude: serde_json::Value = r.get(6);
-    let require: serde_json::Value = r.get(7);
+async fn replace_app_policies_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    account: &AccountId,
+    app_id: &str,
+    refs: &[(String, i32)],
+) -> Result<()> {
+    tx.execute("DELETE FROM access_app_policies WHERE app_id = $1", &[&app_id]).await?;
+    for (policy_id, precedence) in refs {
+        let owned = tx
+            .query_opt(
+                "SELECT 1 FROM access_policies WHERE account_id = $1 AND id = $2",
+                &[&account.as_str(), policy_id],
+            )
+            .await?;
+        ensure!(owned.is_some(), "policy '{policy_id}' does not belong to this account");
+        tx.execute(
+            "INSERT INTO access_app_policies (app_id, policy_id, precedence)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (app_id, policy_id) DO UPDATE SET precedence = EXCLUDED.precedence",
+            &[&app_id, policy_id, precedence],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn row_to_attached_policy(r: tokio_postgres::Row) -> Result<AccessPolicy> {
+    let decision: String = r.get(4);
+    let include: serde_json::Value = r.get(7);
+    let exclude: serde_json::Value = r.get(8);
+    let require: serde_json::Value = r.get(9);
     Ok(AccessPolicy {
         id: r.get(0),
-        app_id: r.get(1),
-        name: r.get(2),
+        account_id: r.get(1),
+        app_id: r.get(2),
+        name: r.get(3),
         decision: PolicyDecision::parse(&decision)?,
-        precedence: r.get(4),
+        precedence: r.get(5),
+        session_duration: r.get(6),
         include: serde_json::from_value(include)?,
         exclude: serde_json::from_value(exclude)?,
         require: serde_json::from_value(require)?,
+        app_count: 0,
+        created_at: rfc3339(r.get(10)),
+        updated_at: rfc3339(r.get(11)),
+    })
+}
+
+fn row_to_reusable_policy(r: tokio_postgres::Row) -> Result<AccessPolicy> {
+    let app_count: i64 = r.get(12);
+    let mut p = row_to_attached_policy(r)?;
+    p.app_count = app_count;
+    Ok(p)
+}
+
+fn row_to_group(r: tokio_postgres::Row) -> Result<AccessGroup> {
+    Ok(AccessGroup {
+        id: r.get(0),
+        account_id: r.get(1),
+        name: r.get(2),
+        include: serde_json::from_value(r.get(3))?,
+        exclude: serde_json::from_value(r.get(4))?,
+        require: serde_json::from_value(r.get(5))?,
+        created_at: rfc3339(r.get(6)),
+        updated_at: rfc3339(r.get(7)),
+    })
+}
+
+fn row_to_idp(r: tokio_postgres::Row) -> Result<IdentityProvider> {
+    let kind: String = r.get(3);
+    let cfg: serde_json::Value = r.get(6);
+    Ok(IdentityProvider {
+        id: r.get(0),
+        account_id: r.get(1),
+        name: r.get(2),
+        provider_type: IdpType::parse(&kind)?,
+        client_id: r.get(4),
+        has_client_secret: r.get(5),
+        config: serde_json::from_value(cfg)?,
+        enabled: r.get(7),
         created_at: rfc3339(r.get(8)),
         updated_at: rfc3339(r.get(9)),
     })
@@ -620,26 +1409,37 @@ fn assemble_apps(
     app_rows: Vec<tokio_postgres::Row>,
     policy_rows: Vec<tokio_postgres::Row>,
 ) -> Result<Vec<AccessApp>> {
-    let mut by_app: std::collections::HashMap<String, Vec<AccessPolicy>> = std::collections::HashMap::new();
+    let mut by_app: HashMap<String, Vec<AccessPolicy>> = HashMap::new();
     for r in policy_rows {
-        let p = row_to_policy(r)?;
-        by_app.entry(p.app_id.clone()).or_default().push(p);
+        let p = row_to_attached_policy(r)?;
+        if let Some(app_id) = p.app_id.clone() {
+            by_app.entry(app_id).or_default().push(p);
+        }
     }
     let mut out = Vec::with_capacity(app_rows.len());
     for r in app_rows {
         let id: String = r.get(0);
         let policies = by_app.remove(&id).unwrap_or_default();
+        let self_hosted_domains: Vec<String> = serde_json::from_value(r.get(5))?;
+        let allowed_idps: Vec<String> = serde_json::from_value(r.get(9))?;
         out.push(AccessApp {
             id,
             account_id: r.get(1),
             name: r.get(2),
-            domain: r.get(3),
-            aud: r.get(4),
-            session_duration: r.get(5),
-            enabled: r.get(6),
+            app_type: r.get(3),
+            domain: r.get(4),
+            self_hosted_domains,
+            aud: r.get(6),
+            session_duration: r.get(7),
+            enabled: r.get(8),
+            allowed_idps,
+            auto_redirect_to_identity: r.get(10),
+            http_only_cookie_attribute: r.get(11),
+            same_site_cookie_attribute: r.get(12),
+            app_launcher_visible: r.get(13),
             policies,
-            created_at: rfc3339(r.get(7)),
-            updated_at: rfc3339(r.get(8)),
+            created_at: rfc3339(r.get(14)),
+            updated_at: rfc3339(r.get(15)),
         });
     }
     Ok(out)
@@ -661,5 +1461,13 @@ mod tests {
         assert!(normalize_domain("bad host.com").is_err());
         assert!(normalize_domain("example.com:8080").is_err());
         assert!(normalize_domain("example.com/../etc").is_err());
+    }
+
+    #[test]
+    fn idp_type_round_trip() {
+        for t in [IdpType::Oidc, IdpType::Oauth2, IdpType::Github, IdpType::Google] {
+            assert_eq!(IdpType::parse(t.as_str()).unwrap(), t);
+        }
+        assert!(IdpType::parse("unknown").is_err());
     }
 }

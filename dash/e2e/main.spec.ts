@@ -204,6 +204,7 @@ test("Access protects a Worker path at the gateway with Service Tokens", async (
     },
   });
   expect(polRes.status).toBe(200);
+  const pol = (await polRes.json()).result as { id: string };
 
   // Gateway refreshes routes & Access rules every 2s: verify 401 -> 403 -> 200 -> certs 200.
   await expect(async () => {
@@ -234,7 +235,150 @@ test("Access protects a Worker path at the gateway with Service Tokens", async (
 
   // Clean up so other tests see the original state.
   await apiCall(`/accounts/${env.account}/access/apps/${app.id}`, { method: "DELETE", token: env.token });
+  await apiCall(`/accounts/${env.account}/access/policies/${pol.id}`, { method: "DELETE", token: env.token });
   await apiCall(`/accounts/${env.account}/access/service_tokens/${tok.id}`, { method: "DELETE", token: env.token });
+});
+
+test("Access v2 supports decoupled policies, Access Groups, custom IdPs and key rotation", async ({ page }, info) => {
+  const tag = suffix(info.project.name);
+  let appId: string | undefined;
+  let policyId: string | undefined;
+  let groupId: string | undefined;
+  let idpId: string | undefined;
+  try {
+    // 1. Create a tenant-managed custom GitHub OAuth Identity Provider (secret must never leak).
+    const idpRes = await apiCall(`/accounts/${env.account}/access/identity_providers`, {
+      method: "POST",
+      token: env.token,
+      body: {
+        name: `GitHub ${tag}`,
+        type: "github",
+        client_id: `gh-client-${tag}`,
+        client_secret: `gh-secret-${tag}`,
+        config: { scopes: ["read:user", "user:email"], pkce_enabled: true },
+        enabled: true,
+      },
+    });
+    expect(idpRes.status).toBe(200);
+    const idp = (await idpRes.json()).result as {
+      id: string;
+      name: string;
+      has_client_secret: boolean;
+      client_secret?: string;
+    };
+    idpId = idp.id;
+    expect(idp.has_client_secret).toBe(true);
+    expect(idp.client_secret).toBeUndefined();
+
+    // 2. Create a reusable Access Group.
+    const grpRes = await apiCall(`/accounts/${env.account}/access/groups`, {
+      method: "POST",
+      token: env.token,
+      body: {
+        name: `Staff ${tag}`,
+        include: [{ email_domain: { domain: "acme.test" } }],
+        exclude: [{ email: { email: "blocked@acme.test" } }],
+        require: [],
+      },
+    });
+    expect(grpRes.status).toBe(200);
+    const grp = (await grpRes.json()).result as { id: string; name: string };
+    groupId = grp.id;
+
+    // 3. Create a decoupled reusable policy referencing the Access Group and custom IdP.
+    const polRes = await apiCall(`/accounts/${env.account}/access/policies`, {
+      method: "POST",
+      token: env.token,
+      body: {
+        name: `Reusable Staff ${tag}`,
+        decision: "allow",
+        session_duration: 1800,
+        include: [{ access_group: { id: grp.id } }],
+        require: [{ login_method: { id: idp.id } }],
+        exclude: [],
+      },
+    });
+    expect(polRes.status).toBe(200);
+    const pol = (await polRes.json()).result as { id: string; name: string; app_count: number };
+    policyId = pol.id;
+    expect(pol.app_count).toBe(0);
+
+    // 4. Create a multi-domain application attached to the reusable policy and custom IdP.
+    const appRes = await apiCall(`/accounts/${env.account}/access/apps`, {
+      method: "POST",
+      token: env.token,
+      body: {
+        name: `Portal ${tag}`,
+        domain: `${workerHost()}/portal-${tag}`,
+        self_hosted_domains: [`${workerHost()}/portal-v2-${tag}`],
+        allowed_idps: [idp.id],
+        auto_redirect_to_identity: true,
+        same_site_cookie_attribute: "strict",
+        policies: [{ id: pol.id, precedence: 1 }],
+      },
+    });
+    expect(appRes.status).toBe(200);
+    const app = (await appRes.json()).result as {
+      id: string;
+      self_hosted_domains: string[];
+      allowed_idps: string[];
+      policies: { id: string }[];
+    };
+    appId = app.id;
+    expect(app.self_hosted_domains).toContain(`${workerHost()}/portal-v2-${tag}`);
+    expect(app.allowed_idps).toEqual([idp.id]);
+    expect(app.policies.map((p) => p.id)).toEqual([pol.id]);
+
+    // Reusable policy app_count now reflects the attachment.
+    const polCheck = await apiCall(`/accounts/${env.account}/access/policies/${pol.id}`, { token: env.token });
+    expect(((await polCheck.json()).result as { app_count: number }).app_count).toBe(1);
+
+    // 5. Policy Simulator validates Access Group + Login Method rules accurately.
+    const allowSim = await apiCall(`/accounts/${env.account}/access/apps/${app.id}/test`, {
+      method: "POST",
+      token: env.token,
+      body: { email: "alice@acme.test", idp_id: idp.id },
+    });
+    expect(((await allowSim.json()).result as { outcome: string }).outcome).toBe("allow_user");
+
+    const wrongIdpSim = await apiCall(`/accounts/${env.account}/access/apps/${app.id}/test`, {
+      method: "POST",
+      token: env.token,
+      body: { email: "alice@acme.test", idp_id: "platform" },
+    });
+    expect(((await wrongIdpSim.json()).result as { outcome: string }).outcome).toBe("deny");
+
+    const excludedSim = await apiCall(`/accounts/${env.account}/access/apps/${app.id}/test`, {
+      method: "POST",
+      token: env.token,
+      body: { email: "blocked@acme.test", idp_id: idp.id },
+    });
+    expect(((await excludedSim.json()).result as { outcome: string }).outcome).toBe("deny");
+
+    // 6. Signing key rotation succeeds and keeps active overlap keys in JWKS.
+    const rotRes = await apiCall(`/accounts/${env.account}/access/keys/rotate`, {
+      method: "POST",
+      token: env.token,
+    });
+    expect(rotRes.status).toBe(200);
+    const rot = (await rotRes.json()).result as { rotated_kid: string; keys: { kid: string }[] };
+    expect(rot.rotated_kid).toBeTruthy();
+    expect(rot.keys.some((k) => k.kid === rot.rotated_kid)).toBe(true);
+
+    // 7. Verify all new Access v2 tabs render cleanly in the Dashboard.
+    await page.goto(`${base()}/access?tab=policies`);
+    await expect(page.getByText(`Reusable Staff ${tag}`)).toBeVisible();
+    await page.goto(`${base()}/access?tab=groups`);
+    await expect(page.getByText(`Staff ${tag}`)).toBeVisible();
+    await page.goto(`${base()}/access?tab=idps`);
+    await expect(page.getByText("/auth/access/idp/callback")).toBeVisible();
+    await expect(page.getByText(`GitHub ${tag}`)).toBeVisible();
+  } finally {
+    if (appId) await apiCall(`/accounts/${env.account}/access/apps/${appId}`, { method: "DELETE", token: env.token });
+    if (policyId) await apiCall(`/accounts/${env.account}/access/policies/${policyId}`, { method: "DELETE", token: env.token });
+    if (groupId) await apiCall(`/accounts/${env.account}/access/groups/${groupId}`, { method: "DELETE", token: env.token });
+    if (idpId) await apiCall(`/accounts/${env.account}/access/identity_providers/${idpId}`, { method: "DELETE", token: env.token });
+  }
 });
 
 test("quotas, gateway rate limits and account suspension are enforced", async ({ page }, info) => {

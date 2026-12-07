@@ -136,10 +136,13 @@ can call them too.
 | `GET /accounts/{id}/selvedge/workers-tls` | Per-account automatic `workers.dev` wildcard TLS status (`disabled`, `idle`, `pending`, `ready`, `failed`) |
 | `GET/PUT /accounts/{id}/selvedge/quotas` | Account resource usage, effective quotas and per-account overrides (`PUT`: admins, RFC 0006) |
 | `PUT /accounts/{id}/selvedge/suspend` | Suspend or restore an account (`{"suspended": true, "reason": "..."}`, admins, RFC 0006) |
-| `GET/POST /accounts/{id}/access/apps`, `GET/PUT/DELETE …/apps/{app}` | Manage Selvedge Access protected applications (RFC 0005) |
-| `GET/POST /accounts/{id}/access/apps/{app}/policies`, `PUT/DELETE …/policies/{policy}`, `POST …/test` | Manage ordered Access policies and run the live policy simulator |
+| `GET/POST /accounts/{id}/access/apps`, `GET/PUT/DELETE …/apps/{app}` | Manage Selvedge Access multi-domain protected applications (`self_hosted_domains`, `allowed_idps`, `auto_redirect_to_identity`, cookie attributes, RFC 0005 / RFC 0009) |
+| `GET/POST /accounts/{id}/access/policies`, `GET/PUT/DELETE …/policies/{policy}` | Manage decoupled reusable account-level Access policies (`session_duration`, `app_count`, RFC 0009) |
+| `GET/POST/PUT /accounts/{id}/access/apps/{app}/policies`, `PUT/DELETE …/policies/{policy}`, `POST …/test` | Attach, reorder, detach or test ordered Access policies on an application |
+| `GET/POST /accounts/{id}/access/groups`, `GET/PUT/DELETE …/groups/{group}` | Manage reusable Access Groups referenceable from policies (`access_group`, RFC 0009) |
+| `GET/POST /accounts/{id}/access/identity_providers`, `GET/PUT/DELETE …/identity_providers/{idp}` | Manage tenant-owned OIDC, OAuth 2.0, GitHub and Google OAuth clients with encrypted secrets (RFC 0009) |
 | `GET/POST /accounts/{id}/access/service_tokens`, `DELETE …/{token}` | Manage Access Service Tokens (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) |
-| `GET /accounts/{id}/access/certs` | Public EdDSA (Ed25519) JWKS for verifying `Cf-Access-Jwt-Assertion` |
+| `GET /accounts/{id}/access/certs`, `POST /accounts/{id}/access/keys/rotate` | Public EdDSA (Ed25519) JWKS and zero-downtime signing key rotation |
 | `GET /selvedge/users`, `DELETE /selvedge/users/{user}` | People who have logged in (admins) |
 | `DELETE /accounts/{id}` | Delete an account and everything recorded for it (admins) |
 | `GET /accounts/{id}/r2/buckets/{bucket}/objects` | List objects, with `prefix`, `delimiter`, `cursor` and `per_page`, as Cloudflare does |
@@ -166,7 +169,7 @@ workersIngress:
 
 ## Application Access Control (Selvedge Access)
 
-Under **Manage Account → Access**, accounts can protect any Worker (`workers.dev` or custom domain, with optional path prefix) at the gateway without modifying Worker code. Policies support `Allow`, `Deny`, `Bypass` and `Service Auth` (`non_identity`) decisions across OIDC emails, email domains, OIDC groups, IP/CIDR ranges, country codes and Service Tokens, and inject standard `Cf-Access-Jwt-Assertion` (EdDSA) and `Cf-Access-Authenticated-User-Email` headers. Public keys are served at `/cdn-cgi/access/certs` on protected domains. See [RFC 0005](rfcs/0005-access.md).
+Under **Manage Account → Access**, accounts can protect any Worker (`workers.dev` or custom domains, including multiple `self_hosted_domains` and path prefixes) at the gateway without modifying Worker code. Aligned with Cloudflare Access, policies are decoupled reusable account-level resources attached to one or more applications in priority order, and can reference reusable **Access Groups** (`access_group`) and specific **Identity Providers** (`login_method`). Tenants can bring their own OIDC, OAuth 2.0, GitHub or Google OAuth clients (with encrypted secrets and unified callback `<dash.url>/auth/access/idp/callback`), configure per-app `allowed_idps`, `auto_redirect_to_identity` and `CF_Authorization` cookie attributes, and rotate EdDSA signing keys with zero-downtime JWKS overlap. Public keys are served at `/cdn-cgi/access/certs` on protected domains. See [RFC 0005](rfcs/0005-access.md) and [RFC 0009](rfcs/0009-access-v2.md).
 
 ## Tenant Quotas, Gateway Rate Limiting and Suspension
 

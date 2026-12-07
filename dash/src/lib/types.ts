@@ -87,6 +87,7 @@ export type AuthConfig = {
   token_login: boolean;
   auto_create_account?: boolean;
   workers_dev_zone: string | null;
+  dash_url?: string | null;
 };
 
 export type Script = {
@@ -247,6 +248,8 @@ export type AccessRule =
   | { email: { email: string } }
   | { email_domain: { domain: string } }
   | { group: { name: string } }
+  | { access_group: { id: string } }
+  | { login_method: { id: string } }
   | { ip: { ip: string } }
   | { country: { country_code: string } }
   | { service_token: { token_id: string } }
@@ -254,15 +257,56 @@ export type AccessRule =
 
 export type AccessDecision = "allow" | "deny" | "bypass" | "non_identity";
 
-export type AccessPolicy = {
+export type AccessGroup = {
   id: string;
-  app_id: string;
+  account_id: string;
   name: string;
-  decision: AccessDecision;
-  precedence: number;
   include: AccessRule[];
   exclude: AccessRule[];
   require: AccessRule[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type AccessIdpType = "oidc" | "oauth2" | "github" | "google";
+
+export type AccessIdpConfig = {
+  issuer_url?: string | null;
+  authorization_url?: string | null;
+  token_url?: string | null;
+  userinfo_url?: string | null;
+  scopes?: string[];
+  groups_claim?: string | null;
+  email_claim?: string | null;
+  pkce_enabled?: boolean;
+  trust_unverified_email?: boolean;
+};
+
+export type AccessIdentityProvider = {
+  id: string;
+  account_id: string;
+  name: string;
+  type: AccessIdpType;
+  client_id: string;
+  has_client_secret: boolean;
+  config: AccessIdpConfig;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AccessPolicy = {
+  id: string;
+  account_id: string;
+  app_id?: string | null;
+  name: string;
+  decision: AccessDecision;
+  precedence: number;
+  session_duration?: number | null;
+  include: AccessRule[];
+  exclude: AccessRule[];
+  require: AccessRule[];
+  app_count?: number;
   created_at: string;
   updated_at: string;
 };
@@ -271,10 +315,17 @@ export type AccessApp = {
   id: string;
   account_id: string;
   name: string;
+  type?: string;
   domain: string;
+  self_hosted_domains?: string[];
   aud: string;
   session_duration: number;
   enabled: boolean;
+  allowed_idps?: string[];
+  auto_redirect_to_identity?: boolean;
+  http_only_cookie_attribute?: boolean;
+  same_site_cookie_attribute?: "lax" | "strict" | "none";
+  app_launcher_visible?: boolean;
   policies: AccessPolicy[];
   created_at: string;
   updated_at: string;

@@ -170,12 +170,47 @@ export type R2NotificationQueue = {
   rules: { ruleId: string; prefix?: string; suffix?: string; actions: string[]; description?: string; createdAt?: string }[];
 };
 
+export type R2LifecycleRule = {
+  id: string;
+  enabled: boolean;
+  conditions?: {
+    prefix?: string;
+  };
+  deleteObjectsTransition?: {
+    condition: {
+      type: "Age" | "Date";
+      maxAge?: number;
+      date?: string;
+    };
+  };
+  abortMultipartUploadsTransition?: {
+    condition: {
+      type: "Age";
+      maxAge: number;
+    };
+  };
+};
+
 export type Consumer = {
   consumer_id: string;
   script_name?: string;
   type: string;
-  settings: { batch_size?: number; max_retries?: number; max_wait_time_ms?: number; retry_delay?: number };
+  settings: {
+    batch_size?: number;
+    max_retries?: number;
+    max_wait_time_ms?: number;
+    retry_delay?: number;
+    visibility_timeout_ms?: number;
+  };
   dead_letter_queue?: string | null;
+};
+export type PulledQueueMessage = {
+  id: string;
+  timestamp_ms: number;
+  body: unknown;
+  attempts: number;
+  lease_id: string;
+  metadata?: Record<string, unknown>;
 };
 export type Queue = {
   queue_id: string;

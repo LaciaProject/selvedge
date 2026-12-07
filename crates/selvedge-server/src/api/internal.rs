@@ -18,6 +18,7 @@ pub fn routes() -> Router<State> {
         .route("/internal/v1/routes", get(routes_table))
         .route("/internal/v1/analytics", post(ingest_analytics))
         .route("/internal/v1/access/logs", post(ingest_access_logs))
+        .route("/internal/v1/logpush/http", post(ingest_http_logpush))
         .route("/internal/v1/access/service-jwt", post(access_service_jwt))
         .route("/internal/v1/accounts/{account}/generation", get(generation))
         .route("/internal/v1/generations", get(generations))
@@ -54,11 +55,13 @@ async fn routes_table(
         service_tokens: access_tokens,
     };
     let governance = state.db.gateway_governance(&state.default_quotas).await?;
+    let edge = state.db.gateway_edge_table().await?;
     let body = serde_json::to_vec(&json!({
         "routes": routes,
         "patterns": patterns,
         "access": access,
         "governance": governance,
+        "edge": edge,
     }))
     .map_err(anyhow::Error::from)?;
     let etag = format!("\"{}\"", &selvedge_core::sha256_hex(&body)[..32]);
@@ -91,6 +94,36 @@ async fn ingest_access_logs(
         return Err(ApiError::bad_request("access log batch exceeds maximum size"));
     }
     state.db.insert_access_auth_logs(&batch).await?;
+    if !batch.is_empty() {
+        let db = state.db.clone();
+        let blobs = state.blobs.clone();
+        let secrets = state.secrets.clone();
+        let http = state.http.clone();
+        tokio::spawn(async move {
+            crate::observability::dispatch_access_logpush_batch(db, blobs, secrets, http, batch).await;
+        });
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Receives periodic sampled HTTP request log batches from gateways for Logpush (RFC 0011).
+async fn ingest_http_logpush(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Json(batch): Json<Vec<crate::observability::HttpRequestLog>>,
+) -> ApiResult<Response> {
+    if batch.len() > 2_000 {
+        return Err(ApiError::bad_request("http logpush batch exceeds maximum size"));
+    }
+    if !batch.is_empty() {
+        let db = state.db.clone();
+        let blobs = state.blobs.clone();
+        let secrets = state.secrets.clone();
+        let http = state.http.clone();
+        tokio::spawn(async move {
+            crate::observability::dispatch_http_logpush_batch(db, blobs, secrets, http, batch).await;
+        });
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

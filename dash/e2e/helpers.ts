@@ -18,20 +18,35 @@ export const env = {
 
 export const workerHost = () => `dash-app.${env.subdomain}.workers.test`;
 
-/** A request to the Worker through the gateway. (fetch() cannot set Host.) */
-export function workerGet(path: string, extraHeaders: Record<string, string> = {}): Promise<number> {
+/** A request to the Worker through the gateway, returning status and headers. */
+export function workerFetch(
+  path: string,
+  extraHeaders: Record<string, string> = {},
+): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }> {
   const gw = new URL(env.gateway);
   return new Promise((resolve, reject) => {
     const req = request(
       { host: gw.hostname, port: gw.port, path, headers: { host: workerHost(), ...extraHeaders } },
       (res) => {
-        res.resume();
-        res.on("end", () => resolve(res.statusCode ?? 0));
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(Buffer.from(c)));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          }),
+        );
       },
     );
     req.on("error", reject);
     req.end();
   });
+}
+
+/** A request to the Worker through the gateway. (fetch() cannot set Host.) */
+export async function workerGet(path: string, extraHeaders: Record<string, string> = {}): Promise<number> {
+  return (await workerFetch(path, extraHeaders)).status;
 }
 
 type Messages = Record<string, unknown>;

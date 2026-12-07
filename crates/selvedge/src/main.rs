@@ -556,6 +556,9 @@ struct GatewayArgs {
     /// Optional MaxMind `.mmdb` databases (City/Country/ASN) for built-in GeoIP enrichment.
     #[arg(long = "geoip-db", env = "SELVEDGE_GEOIP_DB", value_delimiter = ',')]
     geoip_dbs: Vec<PathBuf>,
+    /// In-memory HTTP edge cache budget in MiB (`0` disables gateway edge caching).
+    #[arg(long, env = "SELVEDGE_EDGE_CACHE_MB", default_value_t = 64)]
+    edge_cache_mb: usize,
     /// Seconds to keep serving, unhealthy, after SIGTERM before draining.
     #[arg(long, env = "SELVEDGE_DRAIN_DELAY", default_value_t = 5)]
     drain_delay: u64,
@@ -580,6 +583,9 @@ struct AllArgs {
     /// Optional MaxMind `.mmdb` databases (City/Country/ASN) for built-in GeoIP enrichment.
     #[arg(long = "geoip-db", env = "SELVEDGE_GEOIP_DB", value_delimiter = ',')]
     geoip_dbs: Vec<PathBuf>,
+    /// In-memory HTTP edge cache budget in MiB (`0` disables gateway edge caching).
+    #[arg(long, env = "SELVEDGE_EDGE_CACHE_MB", default_value_t = 64)]
+    edge_cache_mb: usize,
     /// request.cf.colo: a name for this site.
     #[arg(long, env = "SELVEDGE_COLO")]
     colo: Option<String>,
@@ -974,6 +980,11 @@ async fn main() -> Result<()> {
         Command::Api(args) => {
             let drain = Duration::from_secs(args.drain.drain_delay);
             let state = api_state(&args).await?;
+            tokio::spawn(selvedge_server::observability::run_alert_evaluator(
+                state.db.clone(),
+                state.secrets.clone(),
+                state.http.clone(),
+            ));
             if let Some((addr, dash)) = dash_router(&args.dash, &state)? {
                 tokio::spawn(async move {
                     if let Err(e) = serve_axum(addr, dash, shutdown_after(drain)).await {
@@ -1091,6 +1102,7 @@ async fn main() -> Result<()> {
                     },
                     colo: args.colo.filter(|c| !c.is_empty()),
                     geoip_dbs: args.geoip_dbs.into_iter().filter(|p| !p.as_os_str().is_empty()).collect(),
+                    edge_cache_mb: args.edge_cache_mb,
                     drain_delay: std::time::Duration::from_secs(args.drain_delay),
                 },
                 shutdown_signal(),
@@ -1255,6 +1267,11 @@ async fn run_all(mut args: AllArgs) -> Result<()> {
     });
     tokio::spawn(purge_expired(state.db.clone()));
     tokio::spawn(collect_garbage(state.db.clone(), state.blobs.clone()));
+    tokio::spawn(selvedge_server::observability::run_alert_evaluator(
+        state.db.clone(),
+        state.secrets.clone(),
+        state.http.clone(),
+    ));
     let dispatcher = selvedge_server::dispatch::Dispatcher::new(
         state.db.clone(),
         args.api.gateway_url.clone().expect("set above"),
@@ -1346,6 +1363,7 @@ async fn run_all(mut args: AllArgs) -> Result<()> {
             cf_headers: vec![],
             colo: args.colo.filter(|c| !c.is_empty()),
             geoip_dbs: args.geoip_dbs.into_iter().filter(|p| !p.as_os_str().is_empty()).collect(),
+            edge_cache_mb: args.edge_cache_mb,
             // One process: nothing in front of it to move away first.
             drain_delay: std::time::Duration::ZERO,
         },

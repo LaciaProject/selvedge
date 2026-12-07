@@ -1,11 +1,13 @@
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
 import {
+  BellRingingIcon,
   BuildingsIcon,
   CodeIcon,
   CubeIcon,
   DatabaseIcon,
   FlowArrowIcon,
+  FunnelIcon,
   GearIcon,
   GlobeIcon,
   HouseIcon,
@@ -108,7 +110,9 @@ export function CommandSearch({
         { id: "nav-r2", group: navGroup, label: t("nav.r2"), to: `${base}/r2`, icon: PackageIcon },
         { id: "nav-queues", group: navGroup, label: t("nav.queues"), to: `${base}/queues`, icon: QueueIcon },
         { id: "nav-domains", group: navGroup, label: t("nav.domains"), to: `${base}/domains`, icon: GlobeIcon },
+        { id: "nav-edge", group: navGroup, label: t("nav.edge"), to: `${base}/edge`, icon: FunnelIcon },
         { id: "nav-access", group: navGroup, label: t("nav.access"), to: `${base}/access`, icon: LockKeyIcon },
+        { id: "nav-observability", group: navGroup, label: t("nav.observability"), to: `${base}/observability`, icon: BellRingingIcon },
         { id: "nav-settings", group: navGroup, label: t("nav.settings"), to: `${base}/settings`, icon: GearIcon },
       );
     }

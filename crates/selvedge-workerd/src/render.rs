@@ -47,6 +47,10 @@ pub const CF_HEADER: &str = "x-selvedge-cf";
 
 /// The header marking trace events on the binding socket.
 pub const TAIL_HEADER: &str = "x-selvedge-tail";
+/// The header marking `caches.default` / `caches.open()` requests on the binding socket.
+pub const CACHE_HEADER: &str = "x-selvedge-cache";
+/// The workerd external service name backing `cacheApiOutbound`.
+pub const CACHE_SERVICE: &str = "selvedge-cache";
 /// The tail worker every script with code reports to (`wrangler tail`).
 pub const TAIL_SERVICE: &str = "selvedge-tail";
 const TAIL_WORKER: &str = include_str!("tail.js");
@@ -495,6 +499,13 @@ pub fn render(bundle: &AccountBundle, opts: &RenderOptions, modules: &dyn Module
             quote(&format!("unix:{}", opts.binding_socket.display())),
             quote(TAIL_HEADER),
         ));
+        services.push(format!(
+            "(name = {}, external = (address = {}, http = (injectRequestHeaders = \
+             [(name = {}, value = \"1\")])))",
+            quote(CACHE_SERVICE),
+            quote(&format!("unix:{}", opts.binding_socket.display())),
+            quote(CACHE_HEADER),
+        ));
     }
     let wfs = workflows(bundle);
     if !wfs.is_empty() {
@@ -783,6 +794,7 @@ fn render_worker(
         ),
         format!("bindings = [{}]", bindings.join(", ")),
         "globalOutbound = \"internet\"".to_owned(),
+        format!("cacheApiOutbound = {}", quote(CACHE_SERVICE)),
         format!(
             "tails = [(name = {}, props = (json = {}))]",
             quote(TAIL_SERVICE),

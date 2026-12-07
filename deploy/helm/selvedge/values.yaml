@@ -183,6 +183,8 @@ gateway:
   # Optional MaxMind `.mmdb` file paths inside the gateway container
   # (YAML list, e.g. ["/etc/geoip/GeoLite2-City.mmdb", "/etc/geoip/GeoLite2-ASN.mmdb"]).
   geoipDb: []
+  # In-memory HTTP edge cache budget per gateway pod in MiB (0 disables).
+  edgeCacheMb: 64
   service:
     type: LoadBalancer
     port: 80

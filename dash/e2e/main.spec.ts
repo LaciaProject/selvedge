@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import { apiCall, env, tokenLogin, tr, workerGet, workerHost } from "./helpers";
+import { apiCall, env, tokenLogin, tr, workerFetch, workerGet, workerHost } from "./helpers";
 
 // The main flows, logged in with the seeded account's token. Each language's
 // project runs them; what they create carries the language in its name.
@@ -608,5 +608,174 @@ test("R2 bucket CORS rules can be configured and viewed in Settings", async ({ p
     await expect(page.getByText(origin)).toBeVisible();
   } finally {
     await apiCall(`/accounts/${env.account}/r2/buckets/dash-bucket/cors`, { method: "DELETE", token: env.token });
+  }
+});
+
+test("Edge Rules (WAF, redirect, transform) and Edge Cache purge work at the gateway", async ({ page }, info) => {
+  const tag = suffix(info.project.name);
+  const createdRuleIds: string[] = [];
+  try {
+    const wafRes = await apiCall(`/accounts/${env.account}/selvedge/edge-rules`, {
+      method: "POST",
+      token: env.token,
+      body: {
+        name: `WAF ${tag}`,
+        phase: "waf",
+        priority: 10,
+        matcher: { path_prefix: `/waf-blocked-${tag}` },
+        action: { type: "block", status: 403, body: "blocked-by-e2e-waf" },
+      },
+    });
+    expect(wafRes.status).toBe(200);
+    createdRuleIds.push(((await wafRes.json()).result as { id: string }).id);
+
+    const redirRes = await apiCall(`/accounts/${env.account}/selvedge/edge-rules`, {
+      method: "POST",
+      token: env.token,
+      body: {
+        name: `Redir ${tag}`,
+        phase: "redirect",
+        priority: 20,
+        matcher: { path_prefix: `/old-${tag}` },
+        action: { type: "redirect", target_url: "https://example.com/new", status_code: 301, preserve_query: true },
+      },
+    });
+    expect(redirRes.status).toBe(200);
+    createdRuleIds.push(((await redirRes.json()).result as { id: string }).id);
+
+    const txRes = await apiCall(`/accounts/${env.account}/selvedge/edge-rules`, {
+      method: "POST",
+      token: env.token,
+      body: {
+        name: `Tx ${tag}`,
+        phase: "transform",
+        priority: 30,
+        matcher: { path_prefix: `/tx-${tag}` },
+        action: {
+          type: "transform",
+          set_response_headers: { "x-edge-transformed": `ok-${tag}` },
+        },
+      },
+    });
+    expect(txRes.status).toBe(200);
+    createdRuleIds.push(((await txRes.json()).result as { id: string }).id);
+
+    // Gateway refreshes routes & edge rules every 2s.
+    await expect(async () => {
+      const r = await workerFetch(`/waf-blocked-${tag}/secret`);
+      expect(r.status).toBe(403);
+      expect(r.headers["x-selvedge-waf-rule"]).toBe(`WAF ${tag}`);
+      expect(r.body).toContain("blocked-by-e2e-waf");
+    }).toPass({ timeout: 15_000 });
+
+    const redir = await workerFetch(`/old-${tag}?a=1`);
+    expect(redir.status).toBe(301);
+    expect(redir.headers.location).toBe("https://example.com/new?a=1");
+
+    const tx = await workerFetch(`/tx-${tag}`);
+    expect(tx.status).toBe(200);
+    expect(tx.headers["x-edge-transformed"]).toBe(`ok-${tag}`);
+    expect(tx.headers["cf-cache-status"]).toBeTruthy();
+
+    // Cache purge increments purge_epoch.
+    const purgeRes = await apiCall(`/accounts/${env.account}/selvedge/cache/purge`, {
+      method: "POST",
+      token: env.token,
+      body: { purge_everything: true },
+    });
+    expect(purgeRes.status).toBe(200);
+    const epoch = ((await purgeRes.json()).result as { purge_epoch: number }).purge_epoch;
+    expect(epoch).toBeGreaterThanOrEqual(1);
+
+    // Dashboard Edge Rules & Cache tabs render cleanly.
+    await page.goto(`${base()}/edge?tab=rules`);
+    await expect(page.getByText(`WAF ${tag}`)).toBeVisible();
+    await page.goto(`${base()}/edge?tab=cache`);
+    await expect(page.getByText(tr(info, "edge.epochBadge", { epoch }))).toBeVisible();
+  } finally {
+    for (const id of createdRuleIds) {
+      await apiCall(`/accounts/${env.account}/selvedge/edge-rules/${id}`, { method: "DELETE", token: env.token });
+    }
+  }
+});
+
+test("Observability Logpush to R2 and Alert Webhooks/Rules work end-to-end", async ({ page }, info) => {
+  const tag = suffix(info.project.name);
+  let jobId: string | undefined;
+  let whId: string | undefined;
+  let alertRuleId: string | undefined;
+  try {
+    // 1. Create an R2 Logpush job and deliver a test NDJSON batch directly into dash-bucket.
+    const jobRes = await apiCall(`/accounts/${env.account}/logpush/jobs`, {
+      method: "POST",
+      token: env.token,
+      body: {
+        name: `R2 Logs ${tag}`,
+        dataset: "http_requests",
+        destination_type: "r2",
+        destination_conf: { bucket: "dash-bucket", prefix: `e2e-lp-${tag}/` },
+        sample_rate: 1.0,
+        enabled: true,
+      },
+    });
+    expect(jobRes.status).toBe(200);
+    jobId = ((await jobRes.json()).result as { id: string }).id;
+
+    const testRes = await apiCall(`/accounts/${env.account}/logpush/jobs/${jobId}/test`, {
+      method: "POST",
+      token: env.token,
+    });
+    expect(testRes.status).toBe(200);
+    expect(((await testRes.json()).result as { ok: boolean }).ok).toBe(true);
+
+    // 2. Create an HMAC-signed Alert Webhook and an Alert Rule.
+    const whRes = await apiCall(`/accounts/${env.account}/selvedge/alerts/webhooks`, {
+      method: "POST",
+      token: env.token,
+      body: {
+        name: `Ops Hook ${tag}`,
+        url: "https://hooks.example.com/selvedge-e2e",
+        secret: `wh-secret-${tag}`,
+      },
+    });
+    expect(whRes.status).toBe(200);
+    const wh = (await whRes.json()).result as { id: string; has_secret: boolean; secret?: string };
+    whId = wh.id;
+    expect(wh.has_secret).toBe(true);
+    expect(wh.secret).toBeUndefined();
+
+    const ruleRes = await apiCall(`/accounts/${env.account}/selvedge/alerts/rules`, {
+      method: "POST",
+      token: env.token,
+      body: {
+        name: `High 5xx ${tag}`,
+        metric: "error_5xx_count",
+        threshold: 50,
+        window_minutes: 60,
+        cooldown_minutes: 15,
+        webhook_id: whId,
+        enabled: true,
+      },
+    });
+    expect(ruleRes.status).toBe(200);
+    alertRuleId = ((await ruleRes.json()).result as { id: string }).id;
+
+    // 3. Verify all Observability tabs render cleanly in the Dashboard.
+    await page.goto(`${base()}/observability?tab=logpush`);
+    await expect(page.getByText(`R2 Logs ${tag}`)).toBeVisible();
+    await page.goto(`${base()}/observability?tab=alerts`);
+    await expect(page.getByText(`High 5xx ${tag}`)).toBeVisible();
+    await page.goto(`${base()}/observability?tab=webhooks`);
+    await expect(page.getByText(`Ops Hook ${tag}`)).toBeVisible();
+  } finally {
+    if (alertRuleId) {
+      await apiCall(`/accounts/${env.account}/selvedge/alerts/rules/${alertRuleId}`, { method: "DELETE", token: env.token });
+    }
+    if (whId) {
+      await apiCall(`/accounts/${env.account}/selvedge/alerts/webhooks/${whId}`, { method: "DELETE", token: env.token });
+    }
+    if (jobId) {
+      await apiCall(`/accounts/${env.account}/logpush/jobs/${jobId}`, { method: "DELETE", token: env.token });
+    }
   }
 });

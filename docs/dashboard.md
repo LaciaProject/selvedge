@@ -9,6 +9,8 @@ components ([Kumo](https://github.com/cloudflare/kumo)). It shows and manages wh
   with public access, custom domains, CORS rules, lifecycle rules and event notifications;
 - Zero Trust Access: multi-domain applications, reusable policies, Access Groups, custom OAuth/OIDC
   Identity Providers, Service Tokens, Authentication Logs and the `/auth/access/launcher` App Launcher;
+- Edge Network & Observability: gateway Edge Rules (WAF, route rate limits, redirects, header transforms),
+  HTTP Edge Cache purge & `caches.default`, Logpush (HTTP NDJSON & R2 archive) and HMAC-signed Webhook alerts;
 - Queues, Workflows, Durable Objects and Containers;
 - an account's members and API tokens.
 
@@ -144,6 +146,11 @@ can call them too.
 | `GET/POST /accounts/{id}/access/groups`, `GET/PUT/DELETE …/groups/{group}` | Manage reusable Access Groups referenceable from policies (`access_group`, RFC 0009) |
 | `GET/POST /accounts/{id}/access/identity_providers`, `GET/PUT/DELETE …/identity_providers/{idp}` | Manage tenant-owned OIDC, OAuth 2.0, GitHub and Google OAuth clients with encrypted secrets (RFC 0009) |
 | `GET/POST /accounts/{id}/access/service_tokens`, `DELETE …/{token}` | Manage Access Service Tokens (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) |
+| `GET/POST /accounts/{id}/selvedge/edge-rules`, `PUT/DELETE …/{rule}` | Manage gateway Edge Rules (`waf`, `rate_limit`, `redirect`, `transform`, RFC 0011) |
+| `GET /accounts/{id}/selvedge/cache/status`, `POST …/cache/purge`, `POST /zones/{zone}/purge_cache` | Inspect cache purge epoch and purge account/zone edge cache (full or prefix, RFC 0011) |
+| `GET/POST /accounts/{id}/logpush/jobs`, `PUT/DELETE …/{job}`, `POST …/{job}/test` | Manage Logpush jobs pushing `http_requests` / `access_events` NDJSON to HTTP or R2 (RFC 0011) |
+| `GET/POST /accounts/{id}/selvedge/alerts/webhooks`, `DELETE …/{wh}`, `POST …/{wh}/test` | Manage reusable HMAC-SHA256 signed alert webhooks (RFC 0011) |
+| `GET/POST /accounts/{id}/selvedge/alerts/rules`, `PUT/DELETE …/{rule}`, `GET …/deliveries` | Manage metric threshold alert rules and 30-day delivery history (RFC 0011) |
 | `GET /accounts/{id}/access/logs` | Query persisted Access gateway and login authentication logs (`app_id`, `outcome`, `limit`, RFC 0010) |
 | `GET /auth/access/launcher` | App Launcher HTML portal listing all visible, enabled Access applications for the signed-in user (RFC 0010) |
 | `GET /accounts/{id}/access/certs`, `POST /accounts/{id}/access/keys/rotate` | Public EdDSA (Ed25519) JWKS and zero-downtime signing key rotation |

@@ -50,7 +50,12 @@ pub fn routes() -> Router<State> {
         .route(&format!("{base}/me"), get(me))
         .route(&format!("{base}/applications"), get(list).post(create))
         .route(&format!("{base}/applications/{{id}}"), get(describe).patch(modify).delete(remove))
+        .route(&format!("{base}/applications/{{id}}/status"), get(app_status))
+        .route(&format!("{base}/applications/{{id}}/instances"), get(app_instances))
+        .route(&format!("{base}/applications/{{id}}/deployments"), get(app_deployments))
         .route(&format!("{base}/applications/{{id}}/rollouts"), get(rollouts).post(rollout))
+        .route(&format!("{base}/applications/{{id}}/rollouts/{{rollout}}"), get(describe_rollout))
+        .route(&format!("{base}/registries"), get(list_registries))
         .route(&format!("{base}/registries/{{domain}}/credentials"), post(credentials))
         .route("/registry/token", get(registry_token))
 }
@@ -408,6 +413,83 @@ async fn rollouts(
             }))
             .collect::<Vec<_>>()
     )))
+}
+
+async fn describe_rollout(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, app, rollout_id)): Path<(String, String, String)>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let app = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
+    let list = state.db.container_rollouts(&app.id).await?;
+    let (rid, created, req) = list
+        .into_iter()
+        .find(|(r, _, _)| *r == rollout_id)
+        .ok_or_else(|| ApiError::not_found("Rollout not found"))?;
+    Ok(ok(json!({
+        "id": rid,
+        "created_at": created,
+        "last_updated_at": created,
+        "description": req.get("description").cloned().unwrap_or(json!("")),
+        "status": "completed",
+        "kind": req.get("kind").cloned().unwrap_or(json!("full_auto")),
+        "strategy": req.get("strategy").cloned().unwrap_or(json!("rolling")),
+        "current_version": app.version,
+        "target_version": app.version,
+        "target_configuration": req.get("target_configuration").cloned().unwrap_or_else(|| app.spec["configuration"].clone()),
+        "health": { "instances": { "healthy": 0, "failed": 0, "starting": 0, "scheduling": 0 } },
+        "steps": [],
+        "progress": { "total_steps": 0, "current_step": 0, "updated_instances": 0, "total_instances": 0 },
+    })))
+}
+
+async fn app_status(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, app)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let app = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
+    Ok(ok(json!({
+        "id": app.id,
+        "name": app.name,
+        "version": app.version,
+        "instances": { "healthy": 0, "failed": 0, "starting": 0, "scheduling": 0, "max": app.max_instances },
+    })))
+}
+
+async fn app_instances(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, app)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let _ = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
+    Ok(ok(json!([])))
+}
+
+async fn app_deployments(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, app)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let id = account_access(&state, &caller, &account).await?;
+    let _ = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
+    Ok(ok(json!([])))
+}
+
+async fn list_registries(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+) -> ApiResult<Response> {
+    let _ = account_access(&state, &caller, &account).await?;
+    let list = match &state.containers {
+        Some(cfg) => vec![json!({ "domain": cfg.registry_host, "public_key": Value::Null })],
+        None => Vec::new(),
+    };
+    Ok(ok(json!(list)))
 }
 
 #[derive(Deserialize)]

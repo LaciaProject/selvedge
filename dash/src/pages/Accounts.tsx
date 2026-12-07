@@ -10,7 +10,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { FormDialog } from "../components/dialogs";
-import { EmptyState, Mono, Page, SearchField } from "../components/ui";
+import { CopyChip, EmptyState, Mono, Page, SearchField } from "../components/ui";
 import { api } from "../lib/api";
 import { useChange } from "../lib/hooks";
 import { authConfigQuery, meQuery, queryClient } from "../lib/session";
@@ -36,6 +36,7 @@ export function Accounts() {
   return (
     <Page
       title={t("accounts.title")}
+      meta={accounts.length > 0 ? <Badge variant="neutral">{accounts.length}</Badge> : undefined}
       description={t("accounts.description")}
       actions={
         me?.admin ? (
@@ -66,17 +67,26 @@ export function Accounts() {
           {shown.map((a) => {
             const base = `/accounts/${a.id}`;
             return (
-              <LayerCard key={a.id} className="transition-colors hover:border-kumo-brand/50">
+              <LayerCard key={a.id} className="group transition-all hover:border-kumo-brand/60">
                 <LayerCard.Primary className="flex flex-col gap-3">
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 flex-col gap-1">
-                      <Link href={base} className="truncate text-base font-semibold">
-                        {a.name}
-                      </Link>
-                      <Mono className="text-xs text-kumo-subtle">{a.id}</Mono>
+                    <div className="flex min-w-0 flex-col gap-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Link href={base} className="truncate text-base font-semibold">
+                          {a.name}
+                        </Link>
+                        {a.role && <Badge variant="neutral">{t(`governance.roles.${a.role}`)}</Badge>}
+                        {a.suspended && <Badge variant="error">{t("quotas.suspended")}</Badge>}
+                      </div>
+                      <CopyChip value={a.id} className="w-fit" />
                     </div>
-                    <Link href={base} variant="plain" aria-label={t("accounts.open", { name: a.name })}>
-                      <ArrowRightIcon size={18} className="text-kumo-subtle" />
+                    <Link
+                      href={base}
+                      variant="plain"
+                      aria-label={t("accounts.open", { name: a.name })}
+                      className="rounded-md p-1 text-kumo-subtle transition-all group-hover:translate-x-0.5 group-hover:text-kumo-brand"
+                    >
+                      <ArrowRightIcon size={18} />
                     </Link>
                   </div>
                   {a.subdomain && config?.workers_dev_zone && (
@@ -84,7 +94,7 @@ export function Accounts() {
                       {`${a.subdomain}.${config.workers_dev_zone}`}
                     </Mono>
                   )}
-                  <div className="flex flex-wrap gap-1.5 pt-1">
+                  <div className="flex flex-wrap gap-1.5 border-t border-kumo-hairline pt-2.5">
                     <Link href={`${base}/workers`} variant="plain">
                       <Badge variant="neutral">{t("nav.workers")}</Badge>
                     </Link>
@@ -96,6 +106,9 @@ export function Accounts() {
                     </Link>
                     <Link href={`${base}/r2`} variant="plain">
                       <Badge variant="neutral">{t("nav.r2")}</Badge>
+                    </Link>
+                    <Link href={`${base}/access`} variant="plain">
+                      <Badge variant="neutral">{t("nav.access")}</Badge>
                     </Link>
                     <Link href={`${base}/settings`} variant="plain">
                       <Badge variant="neutral">{t("nav.settings")}</Badge>

@@ -94,6 +94,7 @@
     "groups": {
       "compute": "计算",
       "manage": "账号管理",
+      "security": "网络与零信任",
       "storage": "存储与数据库"
     },
     "kv": "KV",
@@ -103,6 +104,7 @@
     "platform": "平台",
     "platformAdmin": "平台管理员",
     "profile": "个人资料",
+    "quickAdd": "快捷创建",
     "queues": "Queues",
     "r2": "R2",
     "settings": "账号设置",
@@ -163,6 +165,7 @@
     },
     "appsTitle": "受保护应用",
     "appsHelp": "命中应用主域名或附加域名的流量，必须在网关通过关联的访问策略校验后才会转发给 Worker。",
+    "filterApps": "筛选应用或域名…",
     "addApp": "添加应用",
     "editApp": "编辑应用",
     "appSaved": "应用配置已保存。",
@@ -411,7 +414,8 @@
     "editSubdomain": "修改子域名",
     "quickStart": "使用 Wrangler 部署",
     "quickStartHelp": "使用账号 API Token 将 Wrangler 指向平台 API 即可部署。",
-    "recentDeployments": "最近部署的 Worker"
+    "recentDeployments": "最近部署的 Worker",
+    "viewAll": "查看全部"
   },
   "tls": {
     "ready": "HTTPS 已就绪",
@@ -424,6 +428,12 @@
     "description": "在这里直接在线创建 Worker，或使用 wrangler 部署与管理。",
     "list": "Workers",
     "filter": "筛选 Worker…",
+    "sortLabel": "排序方式",
+    "sort": {
+      "recent": "最近部署",
+      "name": "按名称"
+    },
+    "visit": "访问",
     "url": "默认地址",
     "create": "创建 Worker",
     "createHelp": "选择一个模板，立即在线部署新的 ES Module Worker。",

@@ -1,6 +1,6 @@
 import { Button } from "@cloudflare/kumo/components/button";
 import { Link } from "@cloudflare/kumo/components/link";
-import { CodeIcon, TrashIcon } from "@phosphor-icons/react";
+import { ArrowSquareOutIcon, CodeIcon, TerminalWindowIcon, TrashIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
@@ -11,7 +11,7 @@ import { Crumbs } from "../../components/Crumbs";
 import { ConfirmDelete } from "../../components/dialogs";
 import { UrlTabs } from "../../components/TabbedPage";
 import { WorkersTlsBadge } from "../../components/TlsStatus";
-import { Mono, Page } from "../../components/ui";
+import { CopyChip, Page } from "../../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import { authConfigQuery } from "../../lib/session";
 import { Code } from "./Code";
@@ -48,13 +48,20 @@ export function Worker() {
     <Page
       crumbs={<Crumbs items={[{ label: t("nav.workers"), href: `/accounts/${account}/workers` }]} current={script} />}
       title={script}
+      meta={devUrl ? <WorkersTlsBadge compact /> : undefined}
       description={
         devUrl ? (
-          <span className="inline-flex flex-wrap items-center gap-2">
-            <Link href={devUrl} target="_blank" rel="noreferrer">
-              <Mono>{devUrl}</Mono>
+          <span className="inline-flex flex-wrap items-center gap-2 pt-0.5">
+            <CopyChip value={devUrl} />
+            <Link
+              href={devUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-xs font-medium"
+            >
+              <span>{t("workers.visit")}</span>
+              <ArrowSquareOutIcon size={13} aria-hidden="true" />
             </Link>
-            <WorkersTlsBadge compact />
           </span>
         ) : undefined
       }
@@ -68,6 +75,15 @@ export function Worker() {
             }
           >
             {t("workers.editCode")}
+          </Button>
+          <Button
+            variant="secondary"
+            icon={TerminalWindowIcon}
+            onClick={() =>
+              navigate({ to: "/accounts/$account/workers/$script", params: { account, script }, search: { tab: "logs" } })
+            }
+          >
+            {t("workers.tabs.logs")}
           </Button>
           <Button variant="secondary-destructive" icon={TrashIcon} onClick={() => setDeleting(true)}>
             {t("common.delete")}

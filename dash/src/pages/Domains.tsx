@@ -12,7 +12,7 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
 import { UrlTabs } from "../components/TabbedPage";
-import { Async, EmptyState, Mono, Page, SearchField, Section } from "../components/ui";
+import { Async, CopyChip, EmptyState, Mono, Page, SearchField, Section } from "../components/ui";
 import { api } from "../lib/api";
 import { useAccount, useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import type { Domain, Route, Script, Zone } from "../lib/types";
@@ -64,12 +64,15 @@ function CustomDomainsTab() {
 
   return (
     <div className="flex flex-col gap-4">
-      {(domains.data?.length ?? 0) > 0 && (
-        <SearchField value={filter} onChange={setFilter} placeholder={t("domains.filter")} />
-      )}
       <Section
         title={t("domains.tabs.customDomains")}
         description={t("workers.domainsHelp")}
+        count={domains.data?.length}
+        toolbar={
+          (domains.data?.length ?? 0) > 0 ? (
+            <SearchField value={filter} onChange={setFilter} placeholder={t("domains.filter")} />
+          ) : undefined
+        }
         actions={
           <Button size="sm" icon={PlusIcon} onClick={() => setAdding(true)} disabled={(scripts.data?.length ?? 0) === 0}>
             {t("workers.addDomain")}
@@ -99,7 +102,7 @@ function CustomDomainsTab() {
                   {filtered.map((d) => (
                     <Table.Row key={d.id}>
                       <Table.Cell>
-                        <Mono>{d.hostname}</Mono>
+                        <CopyChip value={`https://${d.hostname}`} label={d.hostname} />
                       </Table.Cell>
                       <Table.Cell>
                         <Link href={`/accounts/${account}/workers/${encodeURIComponent(d.service)}`}>{d.service}</Link>

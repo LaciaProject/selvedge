@@ -950,3 +950,45 @@ test("Workers in-place binding edit, Code HTTP tester & new module draft, and Wo
   await dialog.getByRole("button", { name: tr(info, "confirm.delete", { kind: tr(info, "kinds.workflow") }) }).click();
   await expect(page.getByRole("link", { name: wfName })).toHaveCount(0);
 });
+
+test("Edge Rules preset & priority reorder, Durable Objects KPIs, and Access modular tabs work", async ({ page }, info) => {
+  const tag = suffix(info.project.name);
+  const ruleName = `Preset WAF ${tag}`;
+  let createdRuleId: string | undefined;
+
+  try {
+    // 1. Edge Rules: create using one-click preset and verify row & toggle.
+    await page.goto(`${base()}/edge?tab=rules`);
+    await page.getByRole("button", { name: tr(info, "edge.addRule") }).first().click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("button", { name: tr(info, "edge.presets.wafBlock") }).click();
+    await dialog.getByLabel(tr(info, "common.name")).fill(ruleName);
+    await dialog.getByRole("button", { name: tr(info, "common.save") }).click();
+    await expect(page.getByText(ruleName)).toBeVisible();
+
+    const listRes = await apiCall(`/accounts/${env.account}/selvedge/edge-rules`, { token: env.token });
+    const found = ((await listRes.json()).result as { id: string; name: string }[]).find((r) => r.name === ruleName);
+    createdRuleId = found?.id;
+
+    // 2. Durable Objects KPI cards & table.
+    await page.goto(`${base()}/durable-objects`);
+    await expect(page.getByText(tr(info, "durableObjects.sqliteBacked"))).toBeVisible();
+    await expect(page.getByText(tr(info, "durableObjects.containerLinked"))).toBeVisible();
+    await expect(page.getByText("Counter")).toBeVisible();
+
+    // 3. Access modularized tabs (Service Tokens, Auth Logs, Certs).
+    await page.goto(`${base()}/access?tab=tokens`);
+    await expect(page.getByRole("button", { name: tr(info, "access.createToken") }).first()).toBeVisible();
+    await page.goto(`${base()}/access?tab=logs`);
+    await expect(page.getByText(tr(info, "access.logsTitle")).first()).toBeVisible();
+    await page.goto(`${base()}/access?tab=certs`);
+    await expect(page.getByRole("button", { name: tr(info, "access.rotateKey") })).toBeVisible();
+  } finally {
+    if (createdRuleId) {
+      await apiCall(`/accounts/${env.account}/selvedge/edge-rules/${createdRuleId}`, {
+        method: "DELETE",
+        token: env.token,
+      });
+    }
+  }
+});

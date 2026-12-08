@@ -18,8 +18,9 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
+import { Drawer } from "../components/Drawer";
 import { UrlTabs } from "../components/TabbedPage";
-import { Async, EmptyState, KpiCard, Mono, Page, Section, Time } from "../components/ui";
+import { Async, CopyChip, EmptyState, Facts, KpiCard, Mono, Page, SearchField, Section, Time } from "../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import { notifyDone, notifyFailed } from "../lib/toast";
 import type { AlertDelivery, AlertRule, AlertWebhook, Bucket, LogpushJob, Script } from "../lib/types";
@@ -382,6 +383,7 @@ function AlertsTab() {
   const webhooks = useAccountQuery<AlertWebhook[]>(["alert-webhooks"], "/selvedge/alerts/webhooks");
   const [editing, setEditing] = useState<AlertRule | "new">();
   const [deleting, setDeleting] = useState<AlertRule>();
+  const [filter, setFilter] = useState("");
 
   const remove = useChange((id: string) => call(`/selvedge/alerts/rules/${id}`, { method: "DELETE" }), {
     done: t("obs.alertDeleted"),
@@ -389,13 +391,37 @@ function AlertsTab() {
     silentError: true,
   });
 
+  const toggleRule = useChange(
+    (r: AlertRule) =>
+      call(`/selvedge/alerts/rules/${r.id}`, {
+        method: "PUT",
+        json: {
+          name: r.name,
+          metric: r.metric,
+          threshold: r.threshold,
+          window_minutes: r.window_minutes,
+          cooldown_minutes: r.cooldown_minutes,
+          script_name: r.script_name ?? null,
+          webhook_id: r.webhook_id,
+          enabled: !r.enabled,
+        },
+      }),
+    { invalidate: [["alert-rules"]] },
+  );
+
   const whMap = new Map((webhooks.data ?? []).map((w) => [w.id, w.name]));
+  const q = filter.trim().toLowerCase();
 
   return (
     <Section
       title={t("obs.alertsTitle")}
       description={t("obs.alertsHelp")}
       count={rules.data?.length}
+      toolbar={
+        (rules.data?.length ?? 0) > 0 ? (
+          <SearchField value={filter} onChange={setFilter} placeholder={t("common.search")} />
+        ) : undefined
+      }
       actions={
         <Button size="sm" icon={PlusIcon} onClick={() => setEditing("new")}>
           {t("obs.addAlert")}
@@ -419,62 +445,76 @@ function AlertsTab() {
           />
         }
       >
-        {(list) => (
-          <Table>
-            <Table.Header>
-              <Table.Row>
-                <Table.Head>{t("common.name")}</Table.Head>
-                <Table.Head>{t("obs.metric")}</Table.Head>
-                <Table.Head>{t("obs.scope")}</Table.Head>
-                <Table.Head>{t("obs.webhook")}</Table.Head>
-                <Table.Head>{t("common.status")}</Table.Head>
-                <Table.Head />
-              </Table.Row>
-            </Table.Header>
-            <Table.Body>
-              {list.map((r) => (
-                <Table.Row key={r.id}>
-                  <Table.Cell className="font-medium">{r.name}</Table.Cell>
-                  <Table.Cell className="whitespace-nowrap">
-                    <div className="flex items-center gap-1.5">
-                      <Badge variant="warning">{t(`obs.metrics.${r.metric}`)}</Badge>
-                      <Mono>{`>= ${r.threshold}`}</Mono>
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell className="text-kumo-subtle">{r.script_name ?? t("obs.allWorkers")}</Table.Cell>
-                  <Table.Cell>{whMap.get(r.webhook_id) ?? r.webhook_id}</Table.Cell>
-                  <Table.Cell className="whitespace-nowrap">
-                    <Badge variant={r.enabled ? "success" : "neutral"} appearance="dot">
-                      {r.enabled ? t("edge.enabled") : t("edge.disabled")}
-                    </Badge>
-                  </Table.Cell>
-                  <Table.Cell className="w-px text-right whitespace-nowrap">
-                    <div className="flex items-center justify-end gap-1">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        shape="square"
-                        aria-label={t("common.edit")}
-                        onClick={() => setEditing(r)}
-                      >
-                        <PencilSimpleIcon size={16} />
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        shape="square"
-                        aria-label={t("common.delete")}
-                        onClick={() => setDeleting(r)}
-                      >
-                        <TrashIcon size={16} />
-                      </Button>
-                    </div>
-                  </Table.Cell>
+        {(list) => {
+          const shown = q
+            ? list.filter(
+                (r) =>
+                  r.name.toLowerCase().includes(q) ||
+                  r.metric.toLowerCase().includes(q) ||
+                  (r.script_name ?? "").toLowerCase().includes(q),
+              )
+            : list;
+          if (shown.length === 0) return <EmptyState title={t("common.noMatches")} />;
+          return (
+            <Table>
+              <Table.Header>
+                <Table.Row>
+                  <Table.Head>{t("common.name")}</Table.Head>
+                  <Table.Head>{t("obs.metric")}</Table.Head>
+                  <Table.Head>{t("obs.scope")}</Table.Head>
+                  <Table.Head>{t("obs.webhook")}</Table.Head>
+                  <Table.Head>{t("common.status")}</Table.Head>
+                  <Table.Head />
                 </Table.Row>
-              ))}
-            </Table.Body>
-          </Table>
-        )}
+              </Table.Header>
+              <Table.Body>
+                {shown.map((r) => (
+                  <Table.Row key={r.id}>
+                    <Table.Cell className="font-medium">{r.name}</Table.Cell>
+                    <Table.Cell className="whitespace-nowrap">
+                      <div className="flex items-center gap-1.5">
+                        <Badge variant="warning">{t(`obs.metrics.${r.metric}`)}</Badge>
+                        <Mono>{`>= ${r.threshold}`}</Mono>
+                      </div>
+                    </Table.Cell>
+                    <Table.Cell className="text-kumo-subtle">{r.script_name ?? t("obs.allWorkers")}</Table.Cell>
+                    <Table.Cell>{whMap.get(r.webhook_id) ?? r.webhook_id}</Table.Cell>
+                    <Table.Cell className="whitespace-nowrap">
+                      <Switch
+                        aria-label={r.name}
+                        checked={r.enabled}
+                        transitioning={toggleRule.isPending}
+                        onClick={() => toggleRule.mutate(r)}
+                      />
+                    </Table.Cell>
+                    <Table.Cell className="w-px text-right whitespace-nowrap">
+                      <div className="flex items-center justify-end gap-1">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          shape="square"
+                          aria-label={t("common.edit")}
+                          onClick={() => setEditing(r)}
+                        >
+                          <PencilSimpleIcon size={16} />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          shape="square"
+                          aria-label={t("common.delete")}
+                          onClick={() => setDeleting(r)}
+                        >
+                          <TrashIcon size={16} />
+                        </Button>
+                      </div>
+                    </Table.Cell>
+                  </Table.Row>
+                ))}
+              </Table.Body>
+            </Table>
+          );
+        }}
       </Async>
       {editing && (
         <AlertRuleDialog initial={editing === "new" ? undefined : editing} onClose={() => setEditing(undefined)} />
@@ -620,6 +660,9 @@ function WebhooksTab() {
   const [adding, setAdding] = useState(false);
   const [deleting, setDeleting] = useState<AlertWebhook>();
   const [testingId, setTestingId] = useState<string>();
+  const [deliveryStatus, setDeliveryStatus] = useState<"all" | "ok" | "failed">("all");
+  const [deliveryFilter, setDeliveryFilter] = useState("");
+  const [selectedDelivery, setSelectedDelivery] = useState<AlertDelivery>();
 
   const remove = useChange((id: string) => call(`/selvedge/alerts/webhooks/${id}`, { method: "DELETE" }), {
     done: t("obs.webhookDeleted"),
@@ -729,6 +772,26 @@ function WebhooksTab() {
       <Section
         title={t("obs.deliveriesTitle")}
         description={t("obs.deliveriesHelp")}
+        count={deliveries.data?.length}
+        toolbar={
+          (deliveries.data?.length ?? 0) > 0 ? (
+            <div className="flex w-full flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1">
+                {(["all", "ok", "failed"] as const).map((st) => (
+                  <Button
+                    key={st}
+                    size="sm"
+                    variant={deliveryStatus === st ? "primary" : "ghost"}
+                    onClick={() => setDeliveryStatus(st)}
+                  >
+                    {st === "all" ? t("logs.all") : st === "ok" ? t("logs.ok") : t("obs.failed")}
+                  </Button>
+                ))}
+              </div>
+              <SearchField value={deliveryFilter} onChange={setDeliveryFilter} placeholder={t("common.search")} className="max-w-xs" />
+            </div>
+          ) : undefined
+        }
         actions={
           <Button
             size="sm"
@@ -747,43 +810,110 @@ function WebhooksTab() {
           empty={(list) => list.length === 0}
           emptyState={<EmptyState title={t("obs.noDeliveries")} />}
         >
-          {(list) => (
-            <Table>
-              <Table.Header>
-                <Table.Row>
-                  <Table.Head>{t("obs.time")}</Table.Head>
-                  <Table.Head>{t("obs.alertRule")}</Table.Head>
-                  <Table.Head>{t("obs.webhook")}</Table.Head>
-                  <Table.Head>{t("obs.observed")}</Table.Head>
-                  <Table.Head>{t("common.status")}</Table.Head>
-                </Table.Row>
-              </Table.Header>
-              <Table.Body>
-                {list.map((d) => (
-                  <Table.Row key={d.id}>
-                    <Table.Cell className="whitespace-nowrap">
-                      <Time value={d.created_at} />
-                    </Table.Cell>
-                    <Table.Cell className="font-medium">{d.rule_name}</Table.Cell>
-                    <Table.Cell>{d.webhook_name}</Table.Cell>
-                    <Table.Cell>
-                      <Mono>{`${d.observed_value} / ${d.threshold}`}</Mono>
-                    </Table.Cell>
-                    <Table.Cell>
-                      <div className="flex items-center gap-1.5">
-                        <Badge variant={d.ok ? "success" : "error"}>
-                          {d.status_code ? `HTTP ${d.status_code}` : d.ok ? "OK" : t("obs.failed")}
-                        </Badge>
-                        {d.error && <span className="text-xs text-kumo-danger">{d.error}</span>}
-                      </div>
-                    </Table.Cell>
+          {(list) => {
+            const dq = deliveryFilter.trim().toLowerCase();
+            const shown = list.filter(
+              (d) =>
+                (deliveryStatus === "all" || (deliveryStatus === "ok" ? d.ok : !d.ok)) &&
+                (!dq ||
+                  d.rule_name.toLowerCase().includes(dq) ||
+                  d.webhook_name.toLowerCase().includes(dq) ||
+                  (d.error ?? "").toLowerCase().includes(dq)),
+            );
+            if (shown.length === 0) return <EmptyState title={t("common.noMatches")} />;
+            return (
+              <Table>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.Head>{t("obs.time")}</Table.Head>
+                    <Table.Head>{t("obs.alertRule")}</Table.Head>
+                    <Table.Head>{t("obs.webhook")}</Table.Head>
+                    <Table.Head>{t("obs.observed")}</Table.Head>
+                    <Table.Head>{t("common.status")}</Table.Head>
                   </Table.Row>
-                ))}
-              </Table.Body>
-            </Table>
-          )}
+                </Table.Header>
+                <Table.Body>
+                  {shown.map((d) => (
+                    <Table.Row key={d.id}>
+                      <Table.Cell className="whitespace-nowrap">
+                        <button
+                          type="button"
+                          className="text-left text-kumo-link hover:underline"
+                          onClick={() => setSelectedDelivery(d)}
+                        >
+                          <Time value={d.created_at} />
+                        </button>
+                      </Table.Cell>
+                      <Table.Cell className="font-medium">{d.rule_name}</Table.Cell>
+                      <Table.Cell>{d.webhook_name}</Table.Cell>
+                      <Table.Cell>
+                        <Mono>{`${d.observed_value} / ${d.threshold}`}</Mono>
+                      </Table.Cell>
+                      <Table.Cell>
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant={d.ok ? "success" : "error"}>
+                            {d.status_code ? `HTTP ${d.status_code}` : d.ok ? "OK" : t("obs.failed")}
+                          </Badge>
+                          {d.error && <span className="max-w-xs truncate text-xs text-kumo-danger">{d.error}</span>}
+                        </div>
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                </Table.Body>
+              </Table>
+            );
+          }}
         </Async>
       </Section>
+
+      {selectedDelivery && (
+        <Drawer
+          open
+          onOpenChange={(o) => !o && setSelectedDelivery(undefined)}
+          title={selectedDelivery.rule_name}
+          description={<Time value={selectedDelivery.created_at} absolute />}
+          actions={<CopyChip value={JSON.stringify(selectedDelivery, null, 2)} label={t("common.copy")} />}
+          footer={
+            <>
+              <span />
+              <Button type="button" variant="secondary" onClick={() => setSelectedDelivery(undefined)}>
+                {t("common.close")}
+              </Button>
+            </>
+          }
+        >
+          <div className="flex flex-col gap-5">
+            <Facts
+              items={[
+                [t("common.id"), <Mono key="id">{selectedDelivery.id}</Mono>],
+                [t("obs.alertRule"), selectedDelivery.rule_name],
+                [t("obs.webhook"), selectedDelivery.webhook_name],
+                [t("obs.observed"), <Mono key="obs">{`${selectedDelivery.observed_value} / ${selectedDelivery.threshold}`}</Mono>],
+                [
+                  t("common.status"),
+                  <Badge key="st" variant={selectedDelivery.ok ? "success" : "error"}>
+                    {selectedDelivery.status_code ? `HTTP ${selectedDelivery.status_code}` : selectedDelivery.ok ? "OK" : t("obs.failed")}
+                  </Badge>,
+                ],
+              ]}
+            />
+            {selectedDelivery.error && (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-sm font-medium text-kumo-danger">{t("obs.deliveryError")}</span>
+                <pre className="overflow-auto rounded-lg border border-kumo-danger/40 bg-kumo-danger/5 p-3 font-mono text-xs text-kumo-danger">
+                  {selectedDelivery.error}
+                </pre>
+              </div>
+            )}
+            <div className="flex flex-col gap-1.5">
+              <span className="text-sm font-medium">{t("obs.deliveryPayload")}</span>
+              <pre className="max-h-80 overflow-auto rounded-lg border border-kumo-hairline bg-kumo-canvas p-3 font-mono text-xs">
+                {JSON.stringify(selectedDelivery, null, 2)}
+              </pre>
+            </div>
+          </div>
+        </Drawer>
+      )}
 
       {adding && <AddWebhookDialog onClose={() => setAdding(false)} />}
       <ConfirmDelete

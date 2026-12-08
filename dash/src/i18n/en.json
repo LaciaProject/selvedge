@@ -1039,7 +1039,9 @@
     "emptyHelp": "Deploy a Worker with a Durable Object binding and a migration.",
     "class": "Class",
     "storage": "Storage",
-    "kvStorage": "Key-value"
+    "kvStorage": "Key-value",
+    "sqliteBacked": "SQLite-backed",
+    "containerLinked": "Container-attached"
   },
   "containers": {
     "description": "Container applications that Durable Objects start.",
@@ -1363,7 +1365,17 @@
     "lastPurged": "Last purged",
     "purgePrefixLabel": "Purge URLs or path prefixes",
     "purgePrefixButton": "Purge prefixes",
-    "cacheSnippetTitle": "Using `caches.default` and Gateway Edge Cache in a Worker"
+    "cacheSnippetTitle": "Using `caches.default` and Gateway Edge Cache in a Worker",
+    "filterRules": "Filter rules by name, path, or host…",
+    "moveUp": "Move up (higher priority)",
+    "moveDown": "Move down (lower priority)",
+    "presets": {
+      "label": "Quick presets:",
+      "wafBlock": "WAF block path",
+      "rateLimit": "API rate limit",
+      "redirect": "301 redirect",
+      "securityHeaders": "Security headers"
+    }
   },
   "obs": {
     "title": "Observability",
@@ -1446,7 +1458,9 @@
     "time": "Time",
     "alertRule": "Alert rule",
     "observed": "Observed / Threshold",
-    "failed": "Failed"
+    "failed": "Failed",
+    "deliveryError": "Delivery error",
+    "deliveryPayload": "Raw delivery record"
   },
   "bulk": {
     "selected": "{{count}} selected",

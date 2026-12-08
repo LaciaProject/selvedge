@@ -16,7 +16,7 @@ import { AuditLogSection } from "../../components/AuditLogSection";
 import { ConfirmDelete, FormDialog } from "../../components/dialogs";
 import { UrlTabs } from "../../components/TabbedPage";
 import { WorkersTlsBadge } from "../../components/TlsStatus";
-import { Async, EmptyState, Page, Section, Time } from "../../components/ui";
+import { Async, EmptyState, Page, SearchField, Section, Time } from "../../components/ui";
 import { useAccount, useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import { meQuery, queryClient } from "../../lib/session";
 import type { Account, AccountRole, Member, NewToken, Token, TokenScope, User } from "../../lib/types";
@@ -190,15 +190,23 @@ function Members({ admin, canManage }: { admin: boolean; canManage: boolean }) {
   const [editingGroup, setEditingGroup] = useState(false);
   const [editingRole, setEditingRole] = useState<Member>();
   const [removing, setRemoving] = useState<Member>();
+  const [memberFilter, setMemberFilter] = useState("");
   const remove = useChange((id: string) => call(`/selvedge/members/${id}`, { method: "DELETE" }), {
     invalidate: [["members"]],
     silentError: true,
   });
+  const mq = memberFilter.trim().toLowerCase();
   return (
     <div className="flex flex-col gap-6">
       <Section
         title={t("settings.members")}
         description={t("settings.membersHelp")}
+        count={members.data?.length}
+        toolbar={
+          (members.data?.length ?? 0) > 0 ? (
+            <SearchField value={memberFilter} onChange={setMemberFilter} placeholder={t("common.search")} />
+          ) : undefined
+        }
         actions={
           canManage && (
             <Button size="sm" icon={UserPlusIcon} onClick={() => setInviting(true)}>
@@ -209,19 +217,29 @@ function Members({ admin, canManage }: { admin: boolean; canManage: boolean }) {
         flush
       >
         <Async query={members} empty={(m) => m.length === 0} emptyState={<EmptyState title={t("settings.noMembers")} />}>
-          {(list) => (
-            <Table>
-              <Table.Header>
-                <Table.Row>
-                  <Table.Head>{t("settings.person")}</Table.Head>
-                  <Table.Head>{t("settings.email")}</Table.Head>
-                  <Table.Head>{t("governance.role")}</Table.Head>
-                  <Table.Head>{t("settings.lastLogin")}</Table.Head>
-                  {canManage && <Table.Head />}
-                </Table.Row>
-              </Table.Header>
-              <Table.Body>
-                {list.map((m) => (
+          {(list) => {
+            const shown = mq
+              ? list.filter(
+                  (m) =>
+                    (m.user?.name ?? "").toLowerCase().includes(mq) ||
+                    (m.user?.email ?? m.email ?? "").toLowerCase().includes(mq) ||
+                    m.role.toLowerCase().includes(mq),
+                )
+              : list;
+            if (shown.length === 0) return <EmptyState title={t("common.noMatches")} />;
+            return (
+              <Table>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.Head>{t("settings.person")}</Table.Head>
+                    <Table.Head>{t("settings.email")}</Table.Head>
+                    <Table.Head>{t("governance.role")}</Table.Head>
+                    <Table.Head>{t("settings.lastLogin")}</Table.Head>
+                    {canManage && <Table.Head />}
+                  </Table.Row>
+                </Table.Header>
+                <Table.Body>
+                  {shown.map((m) => (
                   <Table.Row key={m.id}>
                     <Table.Cell>
                       {m.user ? who(m.user) : <Badge variant="warning">{t("settings.invited")}</Badge>}
@@ -259,7 +277,8 @@ function Members({ admin, canManage }: { admin: boolean; canManage: boolean }) {
                 ))}
               </Table.Body>
             </Table>
-          )}
+            );
+          }}
         </Async>
       </Section>
       <Section
@@ -435,10 +454,13 @@ function TokenList({ canCreateFull }: { canCreateFull: boolean }) {
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState<NewToken>();
   const [revoking, setRevoking] = useState<Token>();
+  const [tokenFilter, setTokenFilter] = useState("");
+  const [scopeFilter, setScopeFilter] = useState<"all" | TokenScope>("all");
   const revoke = useChange((id: string) => call(`/selvedge/tokens/${id}`, { method: "DELETE" }), {
     invalidate: [["tokens"]],
     silentError: true,
   });
+  const tq = tokenFilter.trim().toLowerCase();
   return (
     <div className="flex flex-col gap-6">
       {created && (
@@ -470,6 +492,26 @@ function TokenList({ canCreateFull }: { canCreateFull: boolean }) {
       <Section
         title={t("settings.tokens")}
         description={t("settings.tokensHelp")}
+        count={tokens.data?.length}
+        toolbar={
+          (tokens.data?.length ?? 0) > 0 ? (
+            <div className="flex w-full flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1">
+                {(["all", "full", "deploy", "read"] as const).map((sc) => (
+                  <Button
+                    key={sc}
+                    size="sm"
+                    variant={scopeFilter === sc ? "primary" : "ghost"}
+                    onClick={() => setScopeFilter(sc)}
+                  >
+                    {sc === "all" ? t("logs.all") : t(`governance.scopes.${sc}`)}
+                  </Button>
+                ))}
+              </div>
+              <SearchField value={tokenFilter} onChange={setTokenFilter} placeholder={t("common.search")} className="max-w-xs" />
+            </div>
+          ) : undefined
+        }
         actions={
           <Button size="sm" icon={PlusIcon} onClick={() => setCreating(true)}>
             {t("settings.createToken")}
@@ -482,51 +524,59 @@ function TokenList({ canCreateFull }: { canCreateFull: boolean }) {
           empty={(l) => l.length === 0}
           emptyState={<EmptyState icon={<KeyIcon size={32} />} title={t("settings.noTokens")} />}
         >
-          {(list) => (
-            <Table>
-              <Table.Header>
-                <Table.Row>
-                  <Table.Head>{t("common.name")}</Table.Head>
-                  <Table.Head>{t("governance.scope")}</Table.Head>
-                  <Table.Head>{t("settings.createdBy")}</Table.Head>
-                  <Table.Head>{t("governance.expires")}</Table.Head>
-                  <Table.Head>{t("governance.lastUsed")}</Table.Head>
-                  <Table.Head>{t("common.created")}</Table.Head>
-                  <Table.Head />
-                </Table.Row>
-              </Table.Header>
-              <Table.Body>
-                {list.map((tk) => (
-                  <Table.Row key={tk.id}>
-                    <Table.Cell>{tk.name}</Table.Cell>
-                    <Table.Cell>
-                      <Badge variant={scopeVariant(tk.scope)}>{t(`governance.scopes.${tk.scope}`)}</Badge>
-                    </Table.Cell>
-                    <Table.Cell>
-                      <span className="flex flex-wrap items-center gap-2">
-                        {who(tk.created_by, t("settings.byToken"))}
-                        {tk.creator_is_member === false && <Badge variant="warning">{t("settings.creatorLeft")}</Badge>}
-                      </span>
-                    </Table.Cell>
-                    <Table.Cell className="text-kumo-subtle">
-                      {tk.expires_at ? <Time value={tk.expires_at} /> : t("governance.never")}
-                    </Table.Cell>
-                    <Table.Cell className="text-kumo-subtle">
-                      {tk.last_used_at ? <Time value={tk.last_used_at} /> : "—"}
-                    </Table.Cell>
-                    <Table.Cell>
-                      <Time value={tk.created_on} />
-                    </Table.Cell>
-                    <Table.Cell className="w-px text-right whitespace-nowrap">
-                      <Button variant="ghost" size="sm" shape="square" aria-label={t("settings.revoke", { name: tk.name })} onClick={() => setRevoking(tk)}>
-                        <TrashIcon size={16} />
-                      </Button>
-                    </Table.Cell>
+          {(list) => {
+            const shown = list.filter(
+              (tk) =>
+                (scopeFilter === "all" || tk.scope === scopeFilter) &&
+                (!tq || tk.name.toLowerCase().includes(tq) || who(tk.created_by, "").toLowerCase().includes(tq)),
+            );
+            if (shown.length === 0) return <EmptyState title={t("common.noMatches")} />;
+            return (
+              <Table>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.Head>{t("common.name")}</Table.Head>
+                    <Table.Head>{t("governance.scope")}</Table.Head>
+                    <Table.Head>{t("settings.createdBy")}</Table.Head>
+                    <Table.Head>{t("governance.expires")}</Table.Head>
+                    <Table.Head>{t("governance.lastUsed")}</Table.Head>
+                    <Table.Head>{t("common.created")}</Table.Head>
+                    <Table.Head />
                   </Table.Row>
-                ))}
-              </Table.Body>
-            </Table>
-          )}
+                </Table.Header>
+                <Table.Body>
+                  {shown.map((tk) => (
+                    <Table.Row key={tk.id}>
+                      <Table.Cell>{tk.name}</Table.Cell>
+                      <Table.Cell>
+                        <Badge variant={scopeVariant(tk.scope)}>{t(`governance.scopes.${tk.scope}`)}</Badge>
+                      </Table.Cell>
+                      <Table.Cell>
+                        <span className="flex flex-wrap items-center gap-2">
+                          {who(tk.created_by, t("settings.byToken"))}
+                          {tk.creator_is_member === false && <Badge variant="warning">{t("settings.creatorLeft")}</Badge>}
+                        </span>
+                      </Table.Cell>
+                      <Table.Cell className="text-kumo-subtle">
+                        {tk.expires_at ? <Time value={tk.expires_at} /> : t("governance.never")}
+                      </Table.Cell>
+                      <Table.Cell className="text-kumo-subtle">
+                        {tk.last_used_at ? <Time value={tk.last_used_at} /> : "—"}
+                      </Table.Cell>
+                      <Table.Cell>
+                        <Time value={tk.created_on} />
+                      </Table.Cell>
+                      <Table.Cell className="w-px text-right whitespace-nowrap">
+                        <Button variant="ghost" size="sm" shape="square" aria-label={t("settings.revoke", { name: tk.name })} onClick={() => setRevoking(tk)}>
+                          <TrashIcon size={16} />
+                        </Button>
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                </Table.Body>
+              </Table>
+            );
+          }}
         </Async>
       </Section>
       <CreateToken open={creating} onOpenChange={setCreating} onCreated={setCreated} canCreateFull={canCreateFull} />

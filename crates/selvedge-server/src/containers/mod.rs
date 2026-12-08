@@ -327,12 +327,7 @@ impl Controller {
         account: Option<&str>,
         application: Option<&str>,
     ) -> Result<Vec<Instance>> {
-        let stale = || {
-            self.last_refresh
-                .lock()
-                .expect("lock")
-                .is_none_or(|t| t.elapsed() >= LIST_CACHE_TTL)
-        };
+        let stale = || self.last_refresh.lock().expect("lock").is_none_or(|t| t.elapsed() >= LIST_CACHE_TTL);
         if stale() {
             let _guard = self.refresh_lock.lock().await;
             if stale() {
@@ -570,9 +565,7 @@ fn has_role_when(mtls_enabled: bool, extensions: &http::Extensions, role: crate:
     if !mtls_enabled {
         return true;
     }
-    extensions
-        .get::<axum::extract::ConnectInfo<crate::tls::Peer>>()
-        .is_some_and(|c| c.0.roles.contains(role))
+    extensions.get::<axum::extract::ConnectInfo<crate::tls::Peer>>().is_some_and(|c| c.0.roles.contains(role))
 }
 
 #[derive(Deserialize)]
@@ -878,11 +871,8 @@ mod tests {
             mk("slvc-b", "acct1", "other-app", "2026-12-08T07:50:00Z"),
             mk("slvc-c", "acct2", "79cc49f1-8567-4064-8897-fda2c56e69f9", "2026-12-08T07:51:00Z"),
         ];
-        let matched = filter_instances(
-            list.clone(),
-            Some("acct1"),
-            Some("79cc49f1-8567-4064-8897-fda2c56e69f9"),
-        );
+        let matched =
+            filter_instances(list.clone(), Some("acct1"), Some("79cc49f1-8567-4064-8897-fda2c56e69f9"));
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id, "slvc-a");
 

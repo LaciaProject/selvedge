@@ -797,13 +797,11 @@ fn containers_config(
         }
         _ => anyhow::bail!("--registry-token-key and --registry-token-cert go together"),
     };
-    let controller_http = selvedge_server::tls::reqwest(
-        reqwest::Client::builder(),
-        &[selvedge_server::tls::Role::Containers],
-    )
-    .connect_timeout(Duration::from_secs(2))
-    .timeout(Duration::from_secs(5))
-    .build()?;
+    let controller_http =
+        selvedge_server::tls::reqwest(reqwest::Client::builder(), &[selvedge_server::tls::Role::Containers])
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .build()?;
     Ok(Some(selvedge_server::api::containers::ContainersConfig {
         registry_url: a
             .registry_url

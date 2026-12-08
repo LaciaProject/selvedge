@@ -430,8 +430,7 @@ impl Backend for DockerBackend {
             let created_ts = c["Created"].as_i64();
             let created_at =
                 created_ts.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0)).map(|t| t.to_rfc3339());
-            let container_name =
-                Some(label(c, spec::ANNOTATION_CONTAINER_NAME)).filter(|s| !s.is_empty());
+            let container_name = Some(label(c, spec::ANNOTATION_CONTAINER_NAME)).filter(|s| !s.is_empty());
             out.insert(
                 id.clone(),
                 Instance {

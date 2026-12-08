@@ -127,8 +127,7 @@ async fn fetch_instances(
     application: Option<&str>,
 ) -> Vec<crate::containers::Instance> {
     let Some(cfg) = state.containers.as_ref() else { return Vec::new() };
-    let Some(base) =
-        cfg.controller_url.as_deref().map(|u| u.trim_end_matches('/')).filter(|u| !u.is_empty())
+    let Some(base) = cfg.controller_url.as_deref().map(|u| u.trim_end_matches('/')).filter(|u| !u.is_empty())
     else {
         return Vec::new();
     };
@@ -137,14 +136,7 @@ async fn fetch_instances(
         query.push(("application", app));
     }
     let url = format!("{base}/internal/v1/containers");
-    match cfg
-        .controller_http
-        .get(&url)
-        .bearer_auth(&state.internal_token)
-        .query(&query)
-        .send()
-        .await
-    {
+    match cfg.controller_http.get(&url).bearer_auth(&state.internal_token).query(&query).send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<ControllerInstancesResponse>().await {
             Ok(body) => body.instances,
             Err(e) => {
@@ -433,11 +425,7 @@ async fn list(
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
     let stored = state.db.container_apps(&id).await?;
-    let instances = if stored.is_empty() {
-        Vec::new()
-    } else {
-        fetch_instances(&state, &id, None).await
-    };
+    let instances = if stored.is_empty() { Vec::new() } else { fetch_instances(&state, &id, None).await };
     let apps: Vec<Value> = stored
         .iter()
         .filter(|a| q.name.as_ref().is_none_or(|n| *n == a.name))
@@ -719,15 +707,8 @@ async fn list_dash_applications(
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
     let stored = state.db.container_apps(&id).await?;
-    let instances = if stored.is_empty() {
-        Vec::new()
-    } else {
-        fetch_instances(&state, &id, None).await
-    };
-    let apps: Vec<Value> = stored
-        .iter()
-        .map(|a| dash_app_json(a, count_instances(&instances, a)))
-        .collect();
+    let instances = if stored.is_empty() { Vec::new() } else { fetch_instances(&state, &id, None).await };
+    let apps: Vec<Value> = stored.iter().map(|a| dash_app_json(a, count_instances(&instances, a))).collect();
     Ok(axum::Json(json!({
         "success": true,
         "errors": [],
@@ -997,7 +978,7 @@ mod tests {
 
         // 1) Ready pod -> 1 / 1 healthy & live, visible in dash & app instances.
         let running = sample_instance(crate::containers::Phase::Running, false);
-        let counts = count_instances(&[running.clone()], &app);
+        let counts = count_instances(std::slice::from_ref(&running), &app);
         assert_eq!(counts.healthy, 1);
         assert_eq!(counts.live(), 1);
         assert!(is_visible_instance(&running));
@@ -1020,7 +1001,7 @@ mod tests {
 
         // 2) Terminating pod -> no longer healthy or live.
         let stopping = sample_instance(crate::containers::Phase::Running, true);
-        let counts_stopping = count_instances(&[stopping.clone()], &app);
+        let counts_stopping = count_instances(std::slice::from_ref(&stopping), &app);
         assert_eq!(counts_stopping.healthy, 0);
         assert_eq!(counts_stopping.stopping, 1);
         assert_eq!(counts_stopping.live(), 0);

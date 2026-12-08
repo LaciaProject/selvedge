@@ -37,6 +37,10 @@ pub struct ContainersConfig {
     pub credentials: Credentials,
     /// The most one instance may ask for.
     pub max_instance: Resources,
+    /// The containers controller's base URL, for reading live instance state.
+    pub controller_url: Option<String>,
+    /// HTTP client configured with mTLS for [`crate::tls::Role::Containers`].
+    pub controller_http: reqwest::Client,
 }
 
 /// `max_instances` when an application does not say.
@@ -94,17 +98,220 @@ pub(super) async fn do_namespaces(
     Ok(out.into_iter().collect())
 }
 
-fn app_json(a: &ContainerApp) -> Value {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InstanceCounts {
+    healthy: usize,
+    failed: usize,
+    starting: usize,
+    scheduling: usize,
+    stopping: usize,
+}
+
+impl InstanceCounts {
+    /// Non-exited, non-failed, non-stopping instances, reported as `instances`
+    /// on application endpoints.
+    fn live(self) -> usize {
+        self.healthy + self.starting + self.scheduling
+    }
+}
+
+#[derive(Deserialize)]
+struct ControllerInstancesResponse {
+    #[serde(default)]
+    instances: Vec<crate::containers::Instance>,
+}
+
+async fn fetch_instances(
+    state: &State,
+    account: &AccountId,
+    application: Option<&str>,
+) -> Vec<crate::containers::Instance> {
+    let Some(cfg) = state.containers.as_ref() else { return Vec::new() };
+    let Some(base) =
+        cfg.controller_url.as_deref().map(|u| u.trim_end_matches('/')).filter(|u| !u.is_empty())
+    else {
+        return Vec::new();
+    };
+    let mut query: Vec<(&str, &str)> = vec![("account", account.as_str())];
+    if let Some(app) = application {
+        query.push(("application", app));
+    }
+    let url = format!("{base}/internal/v1/containers");
+    match cfg
+        .controller_http
+        .get(&url)
+        .bearer_auth(&state.internal_token)
+        .query(&query)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<ControllerInstancesResponse>().await {
+            Ok(body) => body.instances,
+            Err(e) => {
+                tracing::warn!(%url, error = %e, "decoding container instances from controller failed");
+                Vec::new()
+            }
+        },
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                %url,
+                %status,
+                %body,
+                "containers controller returned an error while listing instances"
+            );
+            Vec::new()
+        }
+        Err(e) => {
+            tracing::warn!(%url, error = %e, "querying containers controller for instances failed");
+            Vec::new()
+        }
+    }
+}
+
+fn matches_app(inst: &crate::containers::Instance, app: &ContainerApp) -> bool {
+    inst.application == app.id || inst.application == crate::containers::spec::label_value(&app.id)
+}
+
+fn is_visible_instance(inst: &crate::containers::Instance) -> bool {
+    !matches!(inst.phase, crate::containers::Phase::Exited | crate::containers::Phase::Gone)
+}
+
+fn count_instances(instances: &[crate::containers::Instance], app: &ContainerApp) -> InstanceCounts {
+    let mut counts = InstanceCounts::default();
+    for i in instances.iter().filter(|i| matches_app(i, app)) {
+        match i.phase {
+            crate::containers::Phase::Running => {
+                if i.terminating {
+                    counts.stopping += 1;
+                } else {
+                    counts.healthy += 1;
+                }
+            }
+            crate::containers::Phase::Pending => {
+                if i.terminating {
+                    counts.stopping += 1;
+                } else if i.message.as_deref().is_some_and(|m| m.starts_with("not scheduled:")) {
+                    counts.scheduling += 1;
+                } else {
+                    counts.starting += 1;
+                }
+            }
+            crate::containers::Phase::Failed => {
+                if !i.terminating {
+                    counts.failed += 1;
+                }
+            }
+            crate::containers::Phase::Exited | crate::containers::Phase::Gone => {}
+        }
+    }
+    counts
+}
+
+fn instance_status(inst: &crate::containers::Instance) -> &'static str {
+    if inst.terminating {
+        return "stopping";
+    }
+    match inst.phase {
+        crate::containers::Phase::Running => "running",
+        crate::containers::Phase::Pending => {
+            if inst.message.as_deref().is_some_and(|m| m.starts_with("not scheduled:")) {
+                "scheduling"
+            } else {
+                "starting"
+            }
+        }
+        crate::containers::Phase::Failed => "failed",
+        crate::containers::Phase::Exited | crate::containers::Phase::Gone => "stopped",
+    }
+}
+
+fn placement_status(inst: &crate::containers::Instance) -> &'static str {
+    if inst.terminating {
+        return "stopping";
+    }
+    match inst.phase {
+        crate::containers::Phase::Running => "running",
+        crate::containers::Phase::Pending => "placed",
+        crate::containers::Phase::Failed => "failed",
+        crate::containers::Phase::Exited | crate::containers::Phase::Gone => "stopped",
+    }
+}
+
+fn created_at_of(inst: &crate::containers::Instance) -> String {
+    if let Some(ts) = inst.created_at.as_deref().filter(|s| !s.is_empty()) {
+        return ts.to_owned();
+    }
+    let ts = crate::registry::now().saturating_sub(inst.age_secs) as i64;
+    chrono::DateTime::from_timestamp(ts, 0).map(|t| t.to_rfc3339()).unwrap_or_default()
+}
+
+fn durable_object_id_of(container_name: Option<&str>) -> Option<String> {
+    let rest = container_name?.strip_prefix("workerd-")?;
+    let object_id = rest.rsplit_once('-')?.1;
+    (!object_id.is_empty() && object_id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| object_id.to_owned())
+}
+
+fn instance_json(inst: &crate::containers::Instance, app: &ContainerApp) -> Value {
+    let status = instance_status(inst);
+    let placement = placement_status(inst);
+    let created_at = created_at_of(inst);
+    let location = (!inst.runner.is_empty()).then_some(inst.runner.as_str());
+    let durable_object_id = durable_object_id_of(inst.container_name.as_deref());
+    let mut v = json!({
+        "id": inst.id,
+        "name": inst.id,
+        "status": status,
+        "app_version": app.version,
+        "created_at": created_at,
+        "location": location,
+        "durable_object_id": durable_object_id,
+        "current_placement": {
+            "id": inst.id,
+            "status": {
+                "container_status": placement,
+                "health": placement,
+            },
+        },
+    });
+    if let Some(ip) = inst.ip {
+        v["ip"] = json!(ip.to_string());
+    }
+    if let Some(message) = &inst.message {
+        v["message"] = json!(message);
+    }
+    v
+}
+
+fn app_json(a: &ContainerApp, counts: InstanceCounts) -> Value {
     let mut v = a.spec.clone();
     v["id"] = json!(a.id);
     v["account_id"] = json!(a.account_id);
     v["name"] = json!(a.name);
     v["created_at"] = json!(a.created_at);
     v["version"] = json!(a.version);
-    v["instances"] = json!(0);
+    v["instances"] = json!(counts.live());
     v["max_instances"] = json!(a.max_instances);
     v["durable_objects"] = json!({ "namespace_id": a.namespace_id });
     v["configuration"]["image"] = json!(a.image);
+    v
+}
+
+fn dash_app_json(a: &ContainerApp, counts: InstanceCounts) -> Value {
+    let mut v = app_json(a, counts);
+    v["image"] = json!(a.image);
+    v["updated_at"] = json!(a.created_at);
+    v["health"] = json!({
+        "instances": {
+            "active": counts.healthy,
+            "healthy": counts.healthy,
+            "failed": counts.failed,
+            "starting": counts.starting,
+            "scheduling": counts.scheduling,
+        }
+    });
     v
 }
 
@@ -225,14 +432,17 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
-    let apps: Vec<Value> = state
-        .db
-        .container_apps(&id)
-        .await?
+    let stored = state.db.container_apps(&id).await?;
+    let instances = if stored.is_empty() {
+        Vec::new()
+    } else {
+        fetch_instances(&state, &id, None).await
+    };
+    let apps: Vec<Value> = stored
         .iter()
         .filter(|a| q.name.as_ref().is_none_or(|n| *n == a.name))
         .filter(|a| q.image.as_ref().is_none_or(|i| *i == a.image))
-        .map(app_json)
+        .map(|a| app_json(a, count_instances(&instances, a)))
         .collect();
     Ok(ok(json!(apps)))
 }
@@ -267,7 +477,7 @@ async fn create(
             "an application with this name, or for this Durable Object class, already exists",
         )
     })?;
-    Ok(ok(app_json(&app)))
+    Ok(ok(app_json(&app, InstanceCounts::default())))
 }
 
 async fn describe(
@@ -277,7 +487,8 @@ async fn describe(
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
     let app = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
-    Ok(ok(app_json(&app)))
+    let instances = fetch_instances(&state, &id, Some(&app.id)).await;
+    Ok(ok(app_json(&app, count_instances(&instances, &app))))
 }
 
 /// Applies `patch` to the stored application under `at` (the whole
@@ -314,7 +525,9 @@ async fn modify(
             o.remove(k);
         }
     }
-    Ok(ok(app_json(&apply(&state, &id, &app, None, &patch).await?)))
+    let updated = apply(&state, &id, &app, None, &patch).await?;
+    let instances = fetch_instances(&state, &id, Some(&updated.id)).await;
+    Ok(ok(app_json(&updated, count_instances(&instances, &updated))))
 }
 
 async fn remove(
@@ -429,6 +642,8 @@ async fn describe_rollout(
         .into_iter()
         .find(|(r, _, _)| *r == rollout_id)
         .ok_or_else(|| ApiError::not_found("Rollout not found"))?;
+    let instances = fetch_instances(&state, &id, Some(&app.id)).await;
+    let counts = count_instances(&instances, &app);
     Ok(ok(json!({
         "id": rid,
         "created_at": created,
@@ -440,9 +655,21 @@ async fn describe_rollout(
         "current_version": app.version,
         "target_version": app.version,
         "target_configuration": req.get("target_configuration").cloned().unwrap_or_else(|| app.spec["configuration"].clone()),
-        "health": { "instances": { "healthy": 0, "failed": 0, "starting": 0, "scheduling": 0 } },
+        "health": {
+            "instances": {
+                "healthy": counts.healthy,
+                "failed": counts.failed,
+                "starting": counts.starting,
+                "scheduling": counts.scheduling,
+            }
+        },
         "steps": [],
-        "progress": { "total_steps": 0, "current_step": 0, "updated_instances": 0, "total_instances": 0 },
+        "progress": {
+            "total_steps": 0,
+            "current_step": 0,
+            "updated_instances": counts.healthy,
+            "total_instances": counts.live(),
+        },
     })))
 }
 
@@ -453,11 +680,19 @@ async fn app_status(
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
     let app = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
+    let instances = fetch_instances(&state, &id, Some(&app.id)).await;
+    let counts = count_instances(&instances, &app);
     Ok(ok(json!({
         "id": app.id,
         "name": app.name,
         "version": app.version,
-        "instances": { "healthy": 0, "failed": 0, "starting": 0, "scheduling": 0, "max": app.max_instances },
+        "instances": {
+            "healthy": counts.healthy,
+            "failed": counts.failed,
+            "starting": counts.starting,
+            "scheduling": counts.scheduling,
+            "max": app.max_instances,
+        },
     })))
 }
 
@@ -467,8 +702,14 @@ async fn app_instances(
     Path((account, app)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
-    let _ = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
-    Ok(ok(json!([])))
+    let app = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
+    let instances: Vec<Value> = fetch_instances(&state, &id, Some(&app.id))
+        .await
+        .iter()
+        .filter(|i| matches_app(i, &app) && is_visible_instance(i))
+        .map(|i| instance_json(i, &app))
+        .collect();
+    Ok(ok(json!(instances)))
 }
 
 async fn list_dash_applications(
@@ -477,7 +718,16 @@ async fn list_dash_applications(
     Path(account): Path<String>,
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
-    let apps: Vec<Value> = state.db.container_apps(&id).await?.iter().map(app_json).collect();
+    let stored = state.db.container_apps(&id).await?;
+    let instances = if stored.is_empty() {
+        Vec::new()
+    } else {
+        fetch_instances(&state, &id, None).await
+    };
+    let apps: Vec<Value> = stored
+        .iter()
+        .map(|a| dash_app_json(a, count_instances(&instances, a)))
+        .collect();
     Ok(axum::Json(json!({
         "success": true,
         "errors": [],
@@ -494,12 +744,33 @@ async fn list_dash_instances(
     Path((account, app)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
-    let _ = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
+    let app = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
+    let visible: Vec<crate::containers::Instance> = fetch_instances(&state, &id, Some(&app.id))
+        .await
+        .into_iter()
+        .filter(|i| matches_app(i, &app) && is_visible_instance(i))
+        .collect();
+    let instances: Vec<Value> = visible.iter().map(|i| instance_json(i, &app)).collect();
+    // Only emit `durable_objects` when every visible instance carries a DO id;
+    // wrangler's `buildInstanceRows` maps exclusively over `durable_objects` when non-empty.
+    let do_entries: Option<Vec<Value>> = visible
+        .iter()
+        .map(|i| {
+            durable_object_id_of(i.container_name.as_deref()).map(|do_id| {
+                json!({
+                    "id": do_id,
+                    "deployment_id": i.id,
+                    "assigned_at": created_at_of(i),
+                })
+            })
+        })
+        .collect();
+    let durable_objects = do_entries.unwrap_or_default();
     Ok(axum::Json(json!({
         "success": true,
         "errors": [],
         "messages": [],
-        "result": { "instances": [], "durable_objects": [] },
+        "result": { "instances": instances, "durable_objects": durable_objects },
         "result_info": { "next_page_token": Value::Null },
     }))
     .into_response())
@@ -511,8 +782,14 @@ async fn app_deployments(
     Path((account, app)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let id = account_access(&state, &caller, &account).await?;
-    let _ = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
-    Ok(ok(json!([])))
+    let app = state.db.container_app(&id, &app).await?.ok_or_else(not_found)?;
+    let instances: Vec<Value> = fetch_instances(&state, &id, Some(&app.id))
+        .await
+        .iter()
+        .filter(|i| matches_app(i, &app) && is_visible_instance(i))
+        .map(|i| instance_json(i, &app))
+        .collect();
+    Ok(ok(json!(instances)))
 }
 
 async fn list_registries(
@@ -622,6 +899,8 @@ mod tests {
             signer: None,
             credentials: Credentials::new("t"),
             max_instance: Resources { vcpu: 1.0, memory_mib: 1024, disk_mb: 4000 },
+            controller_url: None,
+            controller_http: reqwest::Client::new(),
         }
     }
 
@@ -670,5 +949,105 @@ mod tests {
             v,
             json!({ "configuration": { "image": "b", "instance_type": "lite" }, "max_instances": 1, "x": [1] })
         );
+    }
+
+    fn sample_app() -> ContainerApp {
+        ContainerApp {
+            id: "79cc49f1-8567-4064-8897-fda2c56e69f9".into(),
+            account_id: account().to_string(),
+            name: "dsh-node".into(),
+            namespace_id: "ns".into(),
+            script_name: "dsh-node".into(),
+            class_name: "Node".into(),
+            image: format!("registry.test/{}/dsh-node:1", account()),
+            max_instances: 1,
+            resources: Resources { vcpu: 0.5, memory_mib: 4096, disk_mb: 8000 },
+            version: 1,
+            spec: json!({
+                "configuration": {
+                    "image": format!("registry.test/{}/dsh-node:1", account()),
+                    "instance_type": "standard-1",
+                }
+            }),
+            created_at: "2026-12-08T07:00:00Z".into(),
+        }
+    }
+
+    fn sample_instance(phase: crate::containers::Phase, terminating: bool) -> crate::containers::Instance {
+        crate::containers::Instance {
+            id: "slvc-0123456789abcdef0123456789abcdef".into(),
+            account: account().to_string(),
+            application: "79cc49f1-8567-4064-8897-fda2c56e69f9".into(),
+            session: "sess-1".into(),
+            runner: "selvedge-runner-0".into(),
+            phase,
+            ip: Some("10.42.0.18".parse().unwrap()),
+            exit_code: None,
+            message: None,
+            terminating,
+            age_secs: 42,
+            created_at: Some("2026-12-08T07:49:30Z".into()),
+            container_name: Some("workerd-sess-1-do_node-abcdef0123456789".into()),
+        }
+    }
+
+    #[test]
+    fn instance_counts_and_json_reflect_ready_and_reclaimed_lifecycle() {
+        let app = sample_app();
+
+        // 1) Ready pod -> 1 / 1 healthy & live, visible in dash & app instances.
+        let running = sample_instance(crate::containers::Phase::Running, false);
+        let counts = count_instances(&[running.clone()], &app);
+        assert_eq!(counts.healthy, 1);
+        assert_eq!(counts.live(), 1);
+        assert!(is_visible_instance(&running));
+
+        let app_v = app_json(&app, counts);
+        assert_eq!(app_v["instances"], 1);
+        assert_eq!(app_v["max_instances"], 1);
+
+        let dash_v = dash_app_json(&app, counts);
+        assert_eq!(dash_v["health"]["instances"]["active"], 1);
+        assert_eq!(dash_v["health"]["instances"]["healthy"], 1);
+
+        let inst_v = instance_json(&running, &app);
+        assert_eq!(inst_v["id"], "slvc-0123456789abcdef0123456789abcdef");
+        assert_eq!(inst_v["status"], "running");
+        assert_eq!(inst_v["location"], "selvedge-runner-0");
+        assert_eq!(inst_v["durable_object_id"], "abcdef0123456789");
+        assert_eq!(inst_v["created_at"], "2026-12-08T07:49:30Z");
+        assert_eq!(inst_v["current_placement"]["status"]["container_status"], "running");
+
+        // 2) Terminating pod -> no longer healthy or live.
+        let stopping = sample_instance(crate::containers::Phase::Running, true);
+        let counts_stopping = count_instances(&[stopping.clone()], &app);
+        assert_eq!(counts_stopping.healthy, 0);
+        assert_eq!(counts_stopping.stopping, 1);
+        assert_eq!(counts_stopping.live(), 0);
+        assert_eq!(instance_status(&stopping), "stopping");
+
+        // 3) Reclaimed (exited or deleted) -> 0 / 1 and excluded from visible list.
+        let exited = sample_instance(crate::containers::Phase::Exited, false);
+        assert!(!is_visible_instance(&exited));
+        assert_eq!(count_instances(&[exited], &app).live(), 0);
+        assert_eq!(count_instances(&[], &app).healthy, 0);
+
+        // 4) Pending / scheduling / failed breakdown.
+        let mut scheduling = sample_instance(crate::containers::Phase::Pending, false);
+        scheduling.message = Some("not scheduled: 0/3 nodes available".into());
+        let starting = sample_instance(crate::containers::Phase::Pending, false);
+        let failed = sample_instance(crate::containers::Phase::Failed, false);
+        let mixed = count_instances(&[scheduling, starting, failed], &app);
+        assert_eq!((mixed.healthy, mixed.starting, mixed.scheduling, mixed.failed), (0, 1, 1, 1));
+    }
+
+    #[test]
+    fn extracts_durable_object_id_from_workerd_container_name() {
+        assert_eq!(
+            durable_object_id_of(Some("workerd-s1-do_node-abcdef0123456789")).as_deref(),
+            Some("abcdef0123456789")
+        );
+        assert_eq!(durable_object_id_of(Some("custom-container")), None);
+        assert_eq!(durable_object_id_of(None), None);
     }
 }

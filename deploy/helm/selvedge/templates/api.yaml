@@ -175,8 +175,11 @@ spec:
             - name: SELVEDGE_ADMIN_TOKEN
               valueFrom: { secretKeyRef: { name: {{ include "selvedge.secretName" . }}, key: admin-token } }
             {{- if .Values.containers.enabled }}
-            # Containers: the API serves wrangler's endpoints and is the
-            # registry's token service.
+            # Containers: the API serves wrangler's endpoints, is the
+            # registry's token service, and reads live instance state from
+            # the containers controller.
+            - name: SELVEDGE_CONTAINERS_URL
+              value: {{ include "selvedge.containersUrl" . }}
             - name: SELVEDGE_REGISTRY_HOST
               value: {{ include "selvedge.registryHost" . | quote }}
             {{- $registryUrl := .Values.containers.registry.url }}

@@ -978,11 +978,11 @@ test("Edge Rules preset & priority reorder, Durable Objects KPIs, and Access mod
 
     // 3. Access modularized tabs (Service Tokens, Auth Logs, Certs).
     await page.goto(`${base()}/access?tab=tokens`);
-    await expect(page.getByText(tr(info, "access.tokensTitle"))).toBeVisible();
+    await expect(page.getByRole("button", { name: tr(info, "access.createToken") }).first()).toBeVisible();
     await page.goto(`${base()}/access?tab=logs`);
-    await expect(page.getByText(tr(info, "access.logsTitle"))).toBeVisible();
+    await expect(page.getByText(tr(info, "access.logsTitle")).first()).toBeVisible();
     await page.goto(`${base()}/access?tab=certs`);
-    await expect(page.getByText(tr(info, "access.certsTitle"))).toBeVisible();
+    await expect(page.getByRole("button", { name: tr(info, "access.rotateKey") })).toBeVisible();
   } finally {
     if (createdRuleId) {
       await apiCall(`/accounts/${env.account}/selvedge/edge-rules/${createdRuleId}`, {

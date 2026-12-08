@@ -1039,7 +1039,9 @@
     "emptyHelp": "部署一个带 Durable Object 绑定和迁移配置的 Worker。",
     "class": "类",
     "storage": "存储",
-    "kvStorage": "键值"
+    "kvStorage": "键值",
+    "sqliteBacked": "SQLite 存储引擎",
+    "containerLinked": "已关联容器应用"
   },
   "containers": {
     "description": "由 Durable Object 启动的容器应用。",
@@ -1363,7 +1365,17 @@
     "lastPurged": "最近清理时间",
     "purgePrefixLabel": "按 URL 或路径前缀清理",
     "purgePrefixButton": "清理前缀",
-    "cacheSnippetTitle": "在 Worker 中使用 `caches.default` 与网关边缘缓存"
+    "cacheSnippetTitle": "在 Worker 中使用 `caches.default` 与网关边缘缓存",
+    "filterRules": "按名称、路径或域名筛选规则…",
+    "moveUp": "上移（更高优先级）",
+    "moveDown": "下移（更低优先级）",
+    "presets": {
+      "label": "快捷预设：",
+      "wafBlock": "WAF 拦截敏感路径",
+      "rateLimit": "API 限流",
+      "redirect": "301 永久重定向",
+      "securityHeaders": "安全响应头"
+    }
   },
   "obs": {
     "title": "日志与告警",
@@ -1446,7 +1458,9 @@
     "time": "时间",
     "alertRule": "告警规则",
     "observed": "观测值 / 阈值",
-    "failed": "失败"
+    "failed": "失败",
+    "deliveryError": "投递错误信息",
+    "deliveryPayload": "原始投递记录"
   },
   "bulk": {
     "selected": "已选 {{count}} 项",

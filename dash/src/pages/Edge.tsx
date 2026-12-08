@@ -6,7 +6,9 @@ import { Select } from "@cloudflare/kumo/components/select";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Table } from "@cloudflare/kumo/components/table";
 import {
+  ArrowDownIcon,
   ArrowsClockwiseIcon,
+  ArrowUpIcon,
   FunnelIcon,
   LightningIcon,
   PencilSimpleIcon,
@@ -20,7 +22,7 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
 import { UrlTabs } from "../components/TabbedPage";
-import { Async, EmptyState, KpiCard, Mono, Page, Section, Time } from "../components/ui";
+import { Async, EmptyState, KpiCard, Mono, Page, SearchField, Section, Time } from "../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import type { EdgeCachePurgeState, EdgeRule, EdgeRuleAction, EdgeRulePhase } from "../lib/types";
 
@@ -144,6 +146,8 @@ function EdgeRulesTab() {
   const { t } = useTranslation();
   const { call } = useAccountApi();
   const rules = useAccountQuery<EdgeRule[]>(["edge-rules"], "/selvedge/edge-rules");
+  const [phaseFilter, setPhaseFilter] = useState<"all" | EdgeRulePhase>("all");
+  const [filter, setFilter] = useState("");
   const [editing, setEditing] = useState<EdgeRule | "new">();
   const [deleting, setDeleting] = useState<EdgeRule>();
 
@@ -153,11 +157,63 @@ function EdgeRulesTab() {
     silentError: true,
   });
 
+  const updateRule = useChange(
+    (rule: EdgeRule) =>
+      call(`/selvedge/edge-rules/${rule.id}`, {
+        method: "PUT",
+        json: {
+          name: rule.name,
+          phase: rule.phase,
+          priority: rule.priority,
+          enabled: rule.enabled,
+          matcher: rule.matcher,
+          action: rule.action,
+        },
+      }),
+    {
+      invalidate: [["edge-rules"]],
+    },
+  );
+
+  const reorder = async (ordered: EdgeRule[], idx: number, dir: -1 | 1) => {
+    const targetIdx = idx + dir;
+    if (targetIdx < 0 || targetIdx >= ordered.length) return;
+    const a = ordered[idx];
+    const b = ordered[targetIdx];
+    const nextA = a.priority === b.priority ? Math.max(1, a.priority + dir * 10) : b.priority;
+    const nextB = a.priority === b.priority ? b.priority : a.priority;
+    await updateRule.mutateAsync({ ...a, priority: nextA });
+    if (nextB !== b.priority) {
+      await updateRule.mutateAsync({ ...b, priority: nextB });
+    }
+  };
+
+  const q = filter.trim().toLowerCase();
+
   return (
     <Section
       title={t("edge.rulesTitle")}
       description={t("edge.rulesHelp")}
       count={rules.data?.length}
+      toolbar={
+        (rules.data?.length ?? 0) > 0 ? (
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1">
+              {(["all", ...PHASES] as const).map((p) => (
+                <Button
+                  key={p}
+                  size="sm"
+                  variant={phaseFilter === p ? "primary" : "ghost"}
+                  onClick={() => setPhaseFilter(p)}
+                >
+                  {p === "all" ? t("logs.all") : t(`edge.phases.${p}`)}
+                </Button>
+              ))}
+            </div>
+            <SearchField value={filter} onChange={setFilter} placeholder={t("edge.filterRules")} className="max-w-xs" />
+          </div>
+        ) : undefined
+      }
       actions={
         <Button size="sm" icon={PlusIcon} onClick={() => setEditing("new")}>
           {t("edge.addRule")}
@@ -181,104 +237,141 @@ function EdgeRulesTab() {
           />
         }
       >
-        {(list) => (
-          <Table>
-            <Table.Header>
-              <Table.Row>
-                <Table.Head>{t("edge.priority")}</Table.Head>
-                <Table.Head>{t("common.name")}</Table.Head>
-                <Table.Head>{t("edge.phase")}</Table.Head>
-                <Table.Head>{t("edge.matcher")}</Table.Head>
-                <Table.Head>{t("edge.action")}</Table.Head>
-                <Table.Head>{t("common.status")}</Table.Head>
-                <Table.Head />
-              </Table.Row>
-            </Table.Header>
-            <Table.Body>
-              {list.map((rule) => (
-                <Table.Row key={rule.id}>
-                  <Table.Cell className="whitespace-nowrap">
-                    <Mono>{rule.priority}</Mono>
-                  </Table.Cell>
-                  <Table.Cell className="font-medium">{rule.name}</Table.Cell>
-                  <Table.Cell className="whitespace-nowrap">
-                    <Badge variant={phaseVariant(rule.phase)}>{t(`edge.phases.${rule.phase}`)}</Badge>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <div className="flex flex-wrap gap-1">
-                      {(rule.matcher.hosts ?? []).map((h) => (
-                        <Badge key={`h-${h}`} variant="neutral">
-                          {h}
-                        </Badge>
-                      ))}
-                      {rule.matcher.path_prefix && (
-                        <Badge variant="neutral">{rule.matcher.path_prefix}</Badge>
-                      )}
-                      {(rule.matcher.methods ?? []).map((m) => (
-                        <Badge key={`m-${m}`} variant="info">
-                          {m}
-                        </Badge>
-                      ))}
-                      {(rule.matcher.countries ?? []).map((c) => (
-                        <Badge key={`c-${c}`} variant="neutral">
-                          {c}
-                        </Badge>
-                      ))}
-                      {(rule.matcher.ip_cidrs ?? []).map((ip) => (
-                        <Badge key={`ip-${ip}`} variant="neutral">
-                          {ip}
-                        </Badge>
-                      ))}
-                      {(rule.matcher.user_agent_contains ?? []).map((ua) => (
-                        <Badge key={`ua-${ua}`} variant="neutral">
-                          {ua}
-                        </Badge>
-                      ))}
-                      {!rule.matcher.hosts?.length &&
-                        !rule.matcher.path_prefix &&
-                        !rule.matcher.methods?.length &&
-                        !rule.matcher.countries?.length &&
-                        !rule.matcher.ip_cidrs?.length &&
-                        !rule.matcher.user_agent_contains?.length && (
-                          <span className="text-xs text-kumo-subtle">{t("edge.matchAll")}</span>
-                        )}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell className="text-xs text-kumo-subtle">
-                    {summarizeAction(rule.action, (k, opts) => (opts ? t(k, opts) : t(k)))}
-                  </Table.Cell>
-                  <Table.Cell className="whitespace-nowrap">
-                    <Badge variant={rule.enabled ? "success" : "neutral"} appearance="dot">
-                      {rule.enabled ? t("edge.enabled") : t("edge.disabled")}
-                    </Badge>
-                  </Table.Cell>
-                  <Table.Cell className="w-px text-right whitespace-nowrap">
-                    <div className="flex items-center justify-end gap-1">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        shape="square"
-                        aria-label={t("edge.editRule")}
-                        onClick={() => setEditing(rule)}
-                      >
-                        <PencilSimpleIcon size={16} />
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        shape="square"
-                        aria-label={t("common.delete")}
-                        onClick={() => setDeleting(rule)}
-                      >
-                        <TrashIcon size={16} />
-                      </Button>
-                    </div>
-                  </Table.Cell>
+        {(list) => {
+          const sorted = [...list].sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name));
+          const shown = sorted.filter(
+            (r) =>
+              (phaseFilter === "all" || r.phase === phaseFilter) &&
+              (!q ||
+                r.name.toLowerCase().includes(q) ||
+                (r.matcher.path_prefix ?? "").toLowerCase().includes(q) ||
+                (r.matcher.hosts ?? []).some((h) => h.toLowerCase().includes(q))),
+          );
+          if (shown.length === 0) return <EmptyState title={t("common.noMatches")} />;
+          return (
+            <Table>
+              <Table.Header>
+                <Table.Row>
+                  <Table.Head>{t("edge.priority")}</Table.Head>
+                  <Table.Head>{t("common.name")}</Table.Head>
+                  <Table.Head>{t("edge.phase")}</Table.Head>
+                  <Table.Head>{t("edge.matcher")}</Table.Head>
+                  <Table.Head>{t("edge.action")}</Table.Head>
+                  <Table.Head>{t("common.status")}</Table.Head>
+                  <Table.Head />
                 </Table.Row>
-              ))}
-            </Table.Body>
-          </Table>
-        )}
+              </Table.Header>
+              <Table.Body>
+                {shown.map((rule, idx) => (
+                  <Table.Row key={rule.id}>
+                    <Table.Cell className="whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1">
+                        <Mono>{rule.priority}</Mono>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          shape="square"
+                          disabled={idx === 0 || updateRule.isPending}
+                          aria-label={t("edge.moveUp")}
+                          onClick={() => reorder(shown, idx, -1)}
+                        >
+                          <ArrowUpIcon size={13} />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          shape="square"
+                          disabled={idx === shown.length - 1 || updateRule.isPending}
+                          aria-label={t("edge.moveDown")}
+                          onClick={() => reorder(shown, idx, 1)}
+                        >
+                          <ArrowDownIcon size={13} />
+                        </Button>
+                      </div>
+                    </Table.Cell>
+                    <Table.Cell className="font-medium">{rule.name}</Table.Cell>
+                    <Table.Cell className="whitespace-nowrap">
+                      <Badge variant={phaseVariant(rule.phase)}>{t(`edge.phases.${rule.phase}`)}</Badge>
+                    </Table.Cell>
+                    <Table.Cell>
+                      <div className="flex flex-wrap gap-1">
+                        {(rule.matcher.hosts ?? []).map((h) => (
+                          <Badge key={`h-${h}`} variant="neutral">
+                            {h}
+                          </Badge>
+                        ))}
+                        {rule.matcher.path_prefix && (
+                          <Badge variant="neutral">{rule.matcher.path_prefix}</Badge>
+                        )}
+                        {(rule.matcher.methods ?? []).map((m) => (
+                          <Badge key={`m-${m}`} variant="info">
+                            {m}
+                          </Badge>
+                        ))}
+                        {(rule.matcher.countries ?? []).map((c) => (
+                          <Badge key={`c-${c}`} variant="neutral">
+                            {c}
+                          </Badge>
+                        ))}
+                        {(rule.matcher.ip_cidrs ?? []).map((ip) => (
+                          <Badge key={`ip-${ip}`} variant="neutral">
+                            {ip}
+                          </Badge>
+                        ))}
+                        {(rule.matcher.user_agent_contains ?? []).map((ua) => (
+                          <Badge key={`ua-${ua}`} variant="neutral">
+                            {ua}
+                          </Badge>
+                        ))}
+                        {!rule.matcher.hosts?.length &&
+                          !rule.matcher.path_prefix &&
+                          !rule.matcher.methods?.length &&
+                          !rule.matcher.countries?.length &&
+                          !rule.matcher.ip_cidrs?.length &&
+                          !rule.matcher.user_agent_contains?.length && (
+                            <span className="text-xs text-kumo-subtle">{t("edge.matchAll")}</span>
+                          )}
+                      </div>
+                    </Table.Cell>
+                    <Table.Cell className="text-xs text-kumo-subtle">
+                      {summarizeAction(rule.action, (k, opts) => (opts ? t(k, opts) : t(k)))}
+                    </Table.Cell>
+                    <Table.Cell className="whitespace-nowrap">
+                      <Switch
+                        aria-label={rule.name}
+                        checked={rule.enabled}
+                        transitioning={updateRule.isPending}
+                        onClick={() => updateRule.mutate({ ...rule, enabled: !rule.enabled })}
+                      />
+                    </Table.Cell>
+                    <Table.Cell className="w-px text-right whitespace-nowrap">
+                      <div className="flex items-center justify-end gap-1">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          shape="square"
+                          aria-label={t("edge.editRule")}
+                          onClick={() => setEditing(rule)}
+                        >
+                          <PencilSimpleIcon size={16} />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          shape="square"
+                          aria-label={t("common.delete")}
+                          onClick={() => setDeleting(rule)}
+                        >
+                          <TrashIcon size={16} />
+                        </Button>
+                      </div>
+                    </Table.Cell>
+                  </Table.Row>
+                ))}
+              </Table.Body>
+            </Table>
+          );
+        }}
       </Async>
       {editing && (
         <EdgeRuleDialog initial={editing === "new" ? undefined : editing} onClose={() => setEditing(undefined)} />
@@ -417,6 +510,72 @@ function EdgeRuleDialog({ initial, onClose }: { initial?: EdgeRule; onClose: () 
         await save.mutateAsync();
       }}
     >
+      {!initial && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-kumo-hairline bg-kumo-canvas/50 p-2.5">
+          <span className="mr-1 text-xs font-medium text-kumo-subtle">{t("edge.presets.label")}</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              setName("Block admin paths");
+              setPhase("waf");
+              setPriority("10");
+              setPathPrefix("/.env");
+              setWafAction("block");
+              setBlockStatus("403");
+              setBlockBody("Forbidden");
+            }}
+          >
+            {t("edge.presets.wafBlock")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              setName("API rate limit");
+              setPhase("rate_limit");
+              setPriority("20");
+              setPathPrefix("/api/");
+              setRpm("60");
+              setKeyBy("ip");
+            }}
+          >
+            {t("edge.presets.rateLimit")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              setName("Legacy path redirect");
+              setPhase("redirect");
+              setPriority("30");
+              setPathPrefix("/old");
+              setRedirectUrl("https://example.com/new");
+              setRedirectStatus("301");
+              setPreserveQuery(true);
+            }}
+          >
+            {t("edge.presets.redirect")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              setName("Security response headers");
+              setPhase("transform");
+              setPriority("40");
+              setPathPrefix("");
+              setSetRespHeaders("X-Frame-Options: DENY\nX-Content-Type-Options: nosniff\nReferrer-Policy: strict-origin-when-cross-origin");
+            }}
+          >
+            {t("edge.presets.securityHeaders")}
+          </Button>
+        </div>
+      )}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div className="sm:col-span-2">
           <Input label={t("common.name")} value={name} onChange={(e) => setName(e.target.value)} />

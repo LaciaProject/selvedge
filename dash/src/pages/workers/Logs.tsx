@@ -2,11 +2,12 @@ import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Select } from "@cloudflare/kumo/components/select";
-import { PauseIcon, PlayIcon, TrashIcon } from "@phosphor-icons/react";
+import { CaretRightIcon, PauseIcon, PlayIcon, TrashIcon } from "@phosphor-icons/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { EmptyState, Section } from "../../components/ui";
+import { Drawer } from "../../components/Drawer";
+import { CopyChip, EmptyState, Facts, Mono, Section } from "../../components/ui";
 import { errorText } from "../../lib/errors";
 import { useFormat } from "../../lib/format";
 import { useAccountApi } from "../../lib/hooks";
@@ -28,6 +29,7 @@ export function Logs({ script }: { script: string }) {
   const [status, setStatus] = useState<Status>("all");
   const [method, setMethod] = useState("all");
   const [text, setText] = useState("");
+  const [selectedEvent, setSelectedEvent] = useState<TailEvent>();
   const socket = useRef<WebSocket | null>(null);
   const wanted = useRef(false);
   // For connecting again from the socket's close handler.
@@ -161,29 +163,104 @@ export function Logs({ script }: { script: string }) {
         ) : (
           <ol className="flex flex-col divide-y divide-kumo-hairline font-mono text-sm" aria-label={t("logs.title")}>
             {shown.map((e, i) => (
-              <li key={`${e.eventTimestamp}-${i}`} className="flex flex-col gap-1 py-2" data-testid="log-event">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-kumo-subtle" title={f.utc(e.eventTimestamp)}>
-                    {f.time(e.eventTimestamp)}
-                  </span>
-                  <Badge variant={isError(e) ? "error" : "success"}>{e.outcome}</Badge>
-                  <span className="break-all">{summary(e)}</span>
-                </div>
-                {e.logs.map((l, j) => (
-                  <div key={j} className={l.level === "error" ? "pl-4 text-kumo-danger" : "pl-4 text-kumo-strong"}>
-                    {l.message.map((m) => (typeof m === "string" ? m : JSON.stringify(m))).join(" ")}
+              <li key={`${e.eventTimestamp}-${i}`} className="py-1.5" data-testid="log-event">
+                <button
+                  type="button"
+                  onClick={() => setSelectedEvent(e)}
+                  className="flex w-full flex-col gap-1 rounded-md px-2 py-1 text-left transition-colors hover:bg-kumo-tint"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-kumo-subtle" title={f.utc(e.eventTimestamp)}>
+                        {f.time(e.eventTimestamp)}
+                      </span>
+                      <Badge variant={isError(e) ? "error" : "success"}>{e.outcome}</Badge>
+                      <span className="break-all">{summary(e)}</span>
+                    </div>
+                    <CaretRightIcon size={14} className="shrink-0 text-kumo-subtle" />
                   </div>
-                ))}
-                {e.exceptions.map((x, j) => (
-                  <div key={`x${j}`} className="pl-4 text-kumo-danger">
-                    {x.name}: {x.message}
-                  </div>
-                ))}
+                  {e.logs.map((l, j) => (
+                    <div key={j} className={l.level === "error" ? "pl-4 text-kumo-danger" : "pl-4 text-kumo-strong"}>
+                      {l.message.map((m) => (typeof m === "string" ? m : JSON.stringify(m))).join(" ")}
+                    </div>
+                  ))}
+                  {e.exceptions.map((x, j) => (
+                    <div key={`x${j}`} className="pl-4 text-kumo-danger">
+                      {x.name}: {x.message}
+                    </div>
+                  ))}
+                </button>
               </li>
             ))}
           </ol>
         )}
       </div>
+
+      {selectedEvent && (
+        <Drawer
+          open
+          onOpenChange={(o) => !o && setSelectedEvent(undefined)}
+          title={summary(selectedEvent) || selectedEvent.outcome}
+          description={f.utc(selectedEvent.eventTimestamp)}
+          actions={<CopyChip value={JSON.stringify(selectedEvent, null, 2)} label={t("common.copy")} />}
+          footer={
+            <>
+              <span />
+              <Button type="button" variant="secondary" onClick={() => setSelectedEvent(undefined)}>
+                {t("common.close")}
+              </Button>
+            </>
+          }
+        >
+          <div className="flex flex-col gap-5">
+            <Facts
+              items={[
+                [t("common.status"), <Badge key="o" variant={isError(selectedEvent) ? "error" : "success"}>{selectedEvent.outcome}</Badge>],
+                ...(selectedEvent.event?.request
+                  ? [
+                      [t("logs.method"), <Mono key="m">{selectedEvent.event.request.method}</Mono>] as [string, React.ReactNode],
+                      ["URL", <Mono key="u" className="break-all">{selectedEvent.event.request.url}</Mono>] as [string, React.ReactNode],
+                    ]
+                  : []),
+                ...(selectedEvent.event?.response
+                  ? [[t("logs.responseStatus"), String(selectedEvent.event.response.status)] as [string, string]]
+                  : []),
+              ]}
+            />
+            {selectedEvent.logs.length > 0 && (
+              <div className="flex flex-col gap-2">
+                <span className="text-sm font-medium">{t("logs.consoleOutput")}</span>
+                <div className="flex flex-col gap-1.5 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3 font-mono text-xs">
+                  {selectedEvent.logs.map((l, idx) => (
+                    <div key={idx} className="flex items-start gap-2">
+                      <Badge variant={l.level === "error" ? "error" : l.level === "warn" ? "warning" : "neutral"}>
+                        {l.level}
+                      </Badge>
+                      <span className="break-all">
+                        {l.message.map((m) => (typeof m === "string" ? m : JSON.stringify(m))).join(" ")}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {selectedEvent.exceptions.length > 0 && (
+              <div className="flex flex-col gap-2">
+                <span className="text-sm font-medium text-kumo-danger">{t("logs.exceptions")}</span>
+                <pre className="overflow-auto rounded-lg border border-kumo-danger/40 bg-kumo-danger/5 p-3 font-mono text-xs text-kumo-danger">
+                  {selectedEvent.exceptions.map((x) => `${x.name}: ${x.message}`).join("\n\n")}
+                </pre>
+              </div>
+            )}
+            <div className="flex flex-col gap-2">
+              <span className="text-sm font-medium">{t("logs.rawEvent")}</span>
+              <pre className="max-h-80 overflow-auto rounded-lg border border-kumo-hairline bg-kumo-canvas p-3 font-mono text-xs">
+                {JSON.stringify(selectedEvent, null, 2)}
+              </pre>
+            </div>
+          </div>
+        </Drawer>
+      )}
     </Section>
   );
 }

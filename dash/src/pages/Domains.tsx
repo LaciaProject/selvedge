@@ -4,7 +4,7 @@ import { Input } from "@cloudflare/kumo/components/input";
 import { Link } from "@cloudflare/kumo/components/link";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
-import { GlobeIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
+import { GlobeIcon, PencilSimpleIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearch } from "@tanstack/react-router";
 import { useState } from "react";
@@ -211,6 +211,7 @@ function RoutesTab() {
   const zones = useAccountZones();
   const scripts = useAccountQuery<Script[]>(["scripts"], "/workers/scripts");
   const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<ZoneRoute>();
   const [removing, setRemoving] = useState<ZoneRoute>();
 
   const routes = useQuery({
@@ -282,15 +283,26 @@ function RoutesTab() {
                       <Badge variant="neutral">{r.zoneName}</Badge>
                     </Table.Cell>
                     <Table.Cell className="w-px text-right whitespace-nowrap">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        shape="square"
-                        aria-label={t("workers.removeRoute", { pattern: r.pattern })}
-                        onClick={() => setRemoving(r)}
-                      >
-                        <TrashIcon size={16} />
-                      </Button>
+                      <div className="inline-flex items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          shape="square"
+                          aria-label={t("workers.editRoute")}
+                          onClick={() => setEditing(r)}
+                        >
+                          <PencilSimpleIcon size={16} />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          shape="square"
+                          aria-label={t("workers.removeRoute", { pattern: r.pattern })}
+                          onClick={() => setRemoving(r)}
+                        >
+                          <TrashIcon size={16} />
+                        </Button>
+                      </div>
                     </Table.Cell>
                   </Table.Row>
                 ))}
@@ -306,6 +318,14 @@ function RoutesTab() {
         scripts={scripts.data ?? []}
         onAdded={() => qc.invalidateQueries({ queryKey: [account, "zone-routes"] })}
       />
+      {editing && (
+        <EditRouteDialog
+          route={editing}
+          scripts={scripts.data ?? []}
+          onClose={() => setEditing(undefined)}
+          onSaved={() => qc.invalidateQueries({ queryKey: [account, "zone-routes"] })}
+        />
+      )}
       <ConfirmDelete
         open={removing !== undefined}
         onOpenChange={(o) => !o && setRemoving(undefined)}
@@ -402,8 +422,68 @@ function AddRouteDialog({
   );
 }
 
+function EditRouteDialog({
+  route,
+  scripts,
+  onClose,
+  onSaved,
+}: {
+  route: ZoneRoute;
+  scripts: Script[];
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [pattern, setPattern] = useState(route.pattern);
+  const [script, setScript] = useState(route.script ?? "");
+  const chosenScript = script || scripts[0]?.id || "";
+  const save = useChange(
+    () =>
+      api(`/client/v4/zones/${encodeURIComponent(route.zoneId)}/workers/routes/${encodeURIComponent(route.id)}`, {
+        method: "PUT",
+        json: { pattern: pattern.trim(), script: chosenScript },
+      }),
+    { done: t("domains.routeUpdated"), silentError: true },
+  );
+  return (
+    <FormDialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={t("workers.editRoute")}
+      description={route.zoneName}
+      submitLabel={t("common.save")}
+      disabled={!chosenScript || !pattern.trim().includes("/")}
+      onSubmit={async () => {
+        await save.mutateAsync();
+        await onSaved();
+      }}
+    >
+      <Input
+        label={t("workers.routePattern")}
+        placeholder="*.example.com/api/*"
+        value={pattern}
+        onChange={(e) => setPattern(e.target.value)}
+        autoComplete="off"
+      />
+      <Select
+        label={t("domains.worker")}
+        value={chosenScript || null}
+        onValueChange={(v) => v && setScript(String(v))}
+        items={Object.fromEntries(scripts.map((s) => [s.id, s.id]))}
+      >
+        {scripts.map((s) => (
+          <Select.Option key={s.id} value={s.id}>
+            {s.id}
+          </Select.Option>
+        ))}
+      </Select>
+    </FormDialog>
+  );
+}
+
 function ZonesTab() {
   const { t } = useTranslation();
+  const account = useAccount();
   const zones = useAccountZones();
   return (
     <Section title={t("domains.tabs.zones")} description={t("domains.zonesHelp")} flush>
@@ -419,19 +499,26 @@ function ZonesTab() {
                 <Table.Head>{t("admin.zone")}</Table.Head>
                 <Table.Head>{t("common.status")}</Table.Head>
                 <Table.Head>{t("common.id")}</Table.Head>
+                <Table.Head />
               </Table.Row>
             </Table.Header>
             <Table.Body>
               {list.map((z) => (
                 <Table.Row key={z.id}>
-                  <Table.Cell>
+                  <Table.Cell className="font-medium">
                     <Mono>{z.name}</Mono>
                   </Table.Cell>
                   <Table.Cell>
                     <Badge variant="info">{z.status ?? "active"}</Badge>
                   </Table.Cell>
                   <Table.Cell>
-                    <Mono>{z.id}</Mono>
+                    <CopyChip value={z.id} />
+                  </Table.Cell>
+                  <Table.Cell className="w-px text-right whitespace-nowrap">
+                    <div className="inline-flex items-center gap-3 text-xs">
+                      <Link href={`/accounts/${account}/edge?tab=rules`}>{t("nav.edge")}</Link>
+                      <Link href={`/accounts/${account}/edge?tab=cache`}>{t("edge.tabs.cache")}</Link>
+                    </div>
                   </Table.Cell>
                 </Table.Row>
               ))}

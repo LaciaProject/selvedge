@@ -890,3 +890,63 @@ test("KV bulk import/delete, R2 preview drawer & notifications, and Queues consu
     }
   }
 });
+
+test("Workers in-place binding edit, Code HTTP tester & new module draft, and Workflows CRUD work", async ({ page }, info) => {
+  const tag = suffix(info.project.name);
+  const bindingName = `E2E_BIND_${tag.toUpperCase()}`;
+  const wfName = `e2e-wf-${tag}`;
+
+  // 1. Workers in-place Binding add -> edit -> delete.
+  await page.goto(`${base()}/workers/dash-app?tab=settings`);
+  await page.getByRole("button", { name: tr(info, "workers.addBinding") }).click();
+  let dialog = page.getByRole("dialog");
+  await dialog.getByLabel(tr(info, "workers.bindingName")).fill(bindingName);
+  await dialog.getByLabel(tr(info, "workers.bindingValue")).fill("initial-val");
+  await dialog.getByRole("button", { name: tr(info, "common.save") }).click();
+  await expect(page.getByText("initial-val")).toBeVisible();
+
+  await page.getByRole("button", { name: tr(info, "workers.editBinding", { name: bindingName }) }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByLabel(tr(info, "workers.bindingValue")).fill("updated-val");
+  await dialog.getByRole("button", { name: tr(info, "common.save") }).click();
+  await expect(page.getByText("updated-val")).toBeVisible();
+
+  await page.getByRole("button", { name: tr(info, "workers.deleteBinding", { name: bindingName }) }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox").fill(bindingName);
+  await dialog.getByRole("button", { name: tr(info, "confirm.delete", { kind: tr(info, "kinds.binding") }) }).click();
+  await expect(page.getByRole("cell", { name: bindingName, exact: true })).toHaveCount(0);
+
+  // 2. Workers Code: toggle HTTP tester & draft a new module file.
+  await page.goto(`${base()}/workers/dash-app?tab=code`);
+  await page.getByRole("button", { name: tr(info, "workers.httpTester") }).click();
+  await expect(page.getByRole("button", { name: tr(info, "workers.sendRequest") })).toBeVisible();
+  await page.getByRole("button", { name: tr(info, "workers.newModule") }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByLabel(tr(info, "workers.moduleName")).fill("helper.js");
+  await dialog.getByRole("button", { name: tr(info, "common.add") }).click();
+  await expect(page.getByRole("button", { name: /^helper\.js/ })).toBeVisible();
+  await page.getByRole("button", { name: tr(info, "workers.reset") }).click();
+
+  // 3. Workflows Create -> Edit -> Delete.
+  await page.goto(`${base()}/workflows`);
+  await page.getByRole("button", { name: tr(info, "workflows.create") }).first().click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByLabel(tr(info, "common.name")).fill(wfName);
+  await dialog.getByLabel(tr(info, "workflows.class")).fill("DemoWorkflow");
+  await dialog.getByRole("button", { name: tr(info, "common.save") }).click();
+  await expect(page.getByRole("link", { name: wfName })).toBeVisible();
+
+  const wfRow = page.getByRole("row", { name: new RegExp(wfName) });
+  await wfRow.getByRole("button", { name: tr(info, "workflows.edit") }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByLabel(tr(info, "workflows.class")).fill("DemoWorkflowV2");
+  await dialog.getByRole("button", { name: tr(info, "common.save") }).click();
+  await expect(page.getByText("DemoWorkflowV2")).toBeVisible();
+
+  await wfRow.getByRole("button", { name: tr(info, "common.delete") }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox").fill(wfName);
+  await dialog.getByRole("button", { name: tr(info, "confirm.delete", { kind: tr(info, "kinds.workflow") }) }).click();
+  await expect(page.getByRole("link", { name: wfName })).toHaveCount(0);
+});

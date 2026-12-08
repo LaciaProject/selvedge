@@ -90,7 +90,9 @@
     "token": "token",
     "user": "user",
     "worker": "Worker",
-    "zone": "zone"
+    "zone": "zone",
+    "workflow": "workflow",
+    "container": "container application"
   },
   "nav": {
     "access": "Access",
@@ -414,7 +416,8 @@
     },
     "title": "Domains & Routes",
     "worker": "Worker",
-    "zonesHelp": "Domains assigned to this account by a platform administrator."
+    "zonesHelp": "Domains assigned to this account by a platform administrator.",
+    "routeUpdated": "Route updated."
   },
   "notFound": {
     "title": "Page not found",
@@ -580,7 +583,23 @@
     "addCronHelp": "A cron expression with five fields, such as */15 * * * *.",
     "cronExpression": "Cron expression",
     "removeCron": "Remove Cron Trigger {{cron}}",
-    "removeTriggerConsequence": "The Worker stops running for it. You can add it again later."
+    "removeTriggerConsequence": "The Worker stops running for it. You can add it again later.",
+    "editBinding": "Edit binding {{name}}",
+    "editBindingTitle": "Edit binding {{name}}",
+    "updateSecret": "Update secret {{name}}",
+    "updateSecretTitle": "Update secret {{name}}",
+    "editRoute": "Edit route",
+    "editCron": "Edit cron schedule",
+    "newModule": "New file",
+    "newModuleHelp": "Add a module file to this Worker draft. Save and deploy to publish.",
+    "moduleName": "Module path",
+    "deleteModule": "Remove module {{name}}",
+    "httpTester": "HTTP tester",
+    "httpTesterHelp": "Send a live HTTP request directly from your browser to inspect the Worker response.",
+    "testerHeaders": "Headers (JSON)",
+    "testerBody": "Request body",
+    "sendRequest": "Send request",
+    "testerCorsHint": "Cross-origin browser requests require Access-Control-Allow-Origin from the Worker."
   },
   "bindingTypes": {
     "plain_text": "Variable",
@@ -618,7 +637,11 @@
       "error": "Error"
     },
     "method": "Method",
-    "allMethods": "All methods"
+    "allMethods": "All methods",
+    "responseStatus": "Response status",
+    "consoleOutput": "Console output",
+    "exceptions": "Exceptions",
+    "rawEvent": "Raw trace event"
   },
   "kv": {
     "description": "Key-value namespaces Workers read and write.",
@@ -986,7 +1009,28 @@
       "errored": "Errored",
       "terminated": "Terminated",
       "unknown": "Unknown"
-    }
+    },
+    "create": "Create workflow",
+    "createHelp": "Register a Workflow backed by a Worker script and exported WorkflowEntrypoint class.",
+    "edit": "Edit workflow",
+    "saved": "Saved workflow {{name}}.",
+    "deleted": "Deleted workflow {{name}}.",
+    "filterInstance": "Filter by instance ID…",
+    "batchDeleteTitle": "Delete {{count}} selected instance(s)?",
+    "batchDeleteHelp": "This permanently removes {{count}} workflow instance record(s).",
+    "batchDeleted": "Deleted {{count}} instance(s).",
+    "views": {
+      "timeline": "Step timeline",
+      "json": "Raw JSON"
+    },
+    "startedAt": "Started",
+    "endedAt": "Ended",
+    "duration": "Duration",
+    "steps": "Steps",
+    "noSteps": "No steps recorded yet.",
+    "attemptsCount": "{{count}} attempts",
+    "output": "Output",
+    "error": "Error"
   },
   "durableObjects": {
     "description": "Durable Object classes of the account's Workers.",
@@ -1012,7 +1056,29 @@
     "rolloutsHelp": "Each deploy that changes the application is a rollout, applied at once.",
     "configuration": "Configuration",
     "kind": "Kind",
-    "strategy": "Strategy"
+    "strategy": "Strategy",
+    "registry": "Registry",
+    "create": "Create application",
+    "createHelp": "Attach a container image from this account registry to an existing Durable Object namespace.",
+    "created": "Created container application {{name}}.",
+    "edit": "Edit application",
+    "updated": "Container application updated.",
+    "deleted": "Container application deleted.",
+    "doNamespace": "Durable Object namespace",
+    "noDoNamespaces": "Deploy a Worker with a Durable Object binding first.",
+    "triggerRollout": "Trigger rollout",
+    "rolloutButton": "Start rollout",
+    "rolloutNote": "Description",
+    "rolloutTriggered": "Rollout applied.",
+    "details": "Application details",
+    "version": "Version",
+    "healthyInstances": "Healthy instances",
+    "tabs": {
+      "overview": "Overview",
+      "instances": "Instances"
+    },
+    "noInstances": "No active instances",
+    "noInstancesHelp": "Container instances start on demand when their Durable Object receives traffic."
   },
   "settings": {
     "tabs": {

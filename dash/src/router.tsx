@@ -139,6 +139,12 @@ const accountRoutes = [
   }),
   createRoute({
     getParentRoute: () => account,
+    path: "/containers/$container",
+    validateSearch: tabSearch,
+    component: lazyRouteComponent(() => import("./pages/ContainerDetail"), "ContainerDetail"),
+  }),
+  createRoute({
+    getParentRoute: () => account,
     path: "/durable-objects",
     component: lazyRouteComponent(() => import("./pages/DurableObjects"), "DurableObjects"),
   }),

@@ -90,7 +90,9 @@
     "token": "Token",
     "user": "用户",
     "worker": "Worker",
-    "zone": "Zone"
+    "zone": "Zone",
+    "workflow": "工作流",
+    "container": "容器应用"
   },
   "nav": {
     "access": "应用访问控制",
@@ -414,7 +416,8 @@
     },
     "title": "域名与路由",
     "worker": "Worker",
-    "zonesHelp": "由平台管理员分配给当前账号的域名。"
+    "zonesHelp": "由平台管理员分配给当前账号的域名。",
+    "routeUpdated": "路由已更新。"
   },
   "notFound": {
     "title": "页面不存在",
@@ -580,7 +583,23 @@
     "addCronHelp": "五个字段的 cron 表达式，例如 */15 * * * *。",
     "cronExpression": "Cron 表达式",
     "removeCron": "移除 Cron 触发器 {{cron}}",
-    "removeTriggerConsequence": "Worker 将不再因它运行。之后可以重新添加。"
+    "removeTriggerConsequence": "Worker 将不再因它运行。之后可以重新添加。",
+    "editBinding": "编辑绑定 {{name}}",
+    "editBindingTitle": "编辑绑定 {{name}}",
+    "updateSecret": "更新密钥 {{name}}",
+    "updateSecretTitle": "更新密钥 {{name}}",
+    "editRoute": "编辑路由",
+    "editCron": "编辑定时任务",
+    "newModule": "新建文件",
+    "newModuleHelp": "向当前 Worker 草稿添加模块文件，点击“保存并部署”后生效。",
+    "moduleName": "模块路径",
+    "deleteModule": "移除模块 {{name}}",
+    "httpTester": "HTTP 调试",
+    "httpTesterHelp": "直接从浏览器发送实时 HTTP 请求并查看 Worker 响应状态与内容。",
+    "testerHeaders": "请求头（JSON）",
+    "testerBody": "请求体",
+    "sendRequest": "发送请求",
+    "testerCorsHint": "浏览器跨域调试需要 Worker 响应包含 Access-Control-Allow-Origin。"
   },
   "bindingTypes": {
     "plain_text": "变量",
@@ -618,7 +637,11 @@
       "error": "出错"
     },
     "method": "方法",
-    "allMethods": "全部方法"
+    "allMethods": "全部方法",
+    "responseStatus": "响应状态码",
+    "consoleOutput": "控制台输出",
+    "exceptions": "异常信息",
+    "rawEvent": "原始日志 JSON"
   },
   "kv": {
     "description": "供 Worker 读写的键值命名空间。",
@@ -986,7 +1009,28 @@
       "errored": "出错",
       "terminated": "已终止",
       "unknown": "未知"
-    }
+    },
+    "create": "新建工作流",
+    "createHelp": "注册一个由 Worker 脚本及导出的 WorkflowEntrypoint 类驱动的工作流。",
+    "edit": "编辑工作流",
+    "saved": "已保存工作流 {{name}}。",
+    "deleted": "已删除工作流 {{name}}。",
+    "filterInstance": "按实例 ID 筛选…",
+    "batchDeleteTitle": "确认删除所选的 {{count}} 个实例？",
+    "batchDeleteHelp": "将永久删除所选的 {{count}} 条工作流实例记录。",
+    "batchDeleted": "已删除 {{count}} 个实例。",
+    "views": {
+      "timeline": "步骤时间线",
+      "json": "原始 JSON"
+    },
+    "startedAt": "开始时间",
+    "endedAt": "结束时间",
+    "duration": "耗时",
+    "steps": "执行步骤",
+    "noSteps": "暂无已记录的执行步骤。",
+    "attemptsCount": "重试 {{count}} 次",
+    "output": "输出结果",
+    "error": "错误信息"
   },
   "durableObjects": {
     "description": "账号中各 Worker 定义的 Durable Object 类。",
@@ -1012,7 +1056,29 @@
     "rolloutsHelp": "每次修改应用的部署都是一次 rollout，立即生效。",
     "configuration": "配置",
     "kind": "类型",
-    "strategy": "策略"
+    "strategy": "策略",
+    "registry": "镜像仓库",
+    "create": "新建容器应用",
+    "createHelp": "将当前账号镜像仓库中的镜像绑定到一个已有的 Durable Object 命名空间。",
+    "created": "已创建容器应用 {{name}}。",
+    "edit": "编辑应用配置",
+    "updated": "容器应用配置已更新。",
+    "deleted": "容器应用已删除。",
+    "doNamespace": "Durable Object 命名空间",
+    "noDoNamespaces": "请先部署包含 Durable Object 绑定的 Worker。",
+    "triggerRollout": "触发发布",
+    "rolloutButton": "立即发布",
+    "rolloutNote": "发布说明",
+    "rolloutTriggered": "发布已生效。",
+    "details": "应用详情",
+    "version": "版本",
+    "healthyInstances": "健康实例",
+    "tabs": {
+      "overview": "概览",
+      "instances": "运行实例"
+    },
+    "noInstances": "暂无活跃实例",
+    "noInstancesHelp": "当绑定的 Durable Object 收到请求时，容器实例会按需自动启动。"
   },
   "settings": {
     "tabs": {

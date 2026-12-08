@@ -22,6 +22,13 @@ import type {
   Version,
 } from "../../lib/types";
 
+const EDITABLE_KINDS = ["plain_text", "json", "kv_namespace", "d1", "r2_bucket", "queue", "service"] as const;
+type NewBindingKind = (typeof EDITABLE_KINDS)[number];
+
+function isEditableBinding(b: Binding): boolean {
+  return (EDITABLE_KINDS as readonly string[]).includes(b.type);
+}
+
 /** What a binding points at, linked where the dashboard has a page for it. */
 function BindingTarget({ b }: { b: Binding }) {
   const { t } = useTranslation();
@@ -67,8 +74,8 @@ export function Settings({ script }: { script: string }) {
   const path = `/workers/scripts/${encodeURIComponent(script)}`;
   const settings = useAccountQuery<ScriptSettings>(["settings", script], `${path}/settings`);
   const versions = useAccountQuery<{ items: Version[] }>(["versions", script], `${path}/versions`);
-  const [addingSecret, setAddingSecret] = useState(false);
-  const [addingBinding, setAddingBinding] = useState(false);
+  const [secretDialog, setSecretDialog] = useState<{ mode: "add" } | { mode: "edit"; name: string }>();
+  const [bindingDialog, setBindingDialog] = useState<{ mode: "add" } | { mode: "edit"; binding: Binding }>();
   const [editingRuntime, setEditingRuntime] = useState(false);
   const [removingSecret, setRemovingSecret] = useState<string>();
   const [removingBinding, setRemovingBinding] = useState<string>();
@@ -105,7 +112,7 @@ export function Settings({ script }: { script: string }) {
         title={t("workers.bindings")}
         description={t("workers.bindingsHelp")}
         actions={
-          <Button size="sm" icon={PlusIcon} onClick={() => setAddingBinding(true)}>
+          <Button size="sm" icon={PlusIcon} onClick={() => setBindingDialog({ mode: "add" })}>
             {t("workers.addBinding")}
           </Button>
         }
@@ -139,15 +146,28 @@ export function Settings({ script }: { script: string }) {
                       <BindingTarget b={b} />
                     </Table.Cell>
                     <Table.Cell className="w-px text-right whitespace-nowrap">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        shape="square"
-                        aria-label={t("workers.deleteBinding", { name: b.name })}
-                        onClick={() => setRemovingBinding(b.name)}
-                      >
-                        <TrashIcon size={16} />
-                      </Button>
+                      <div className="inline-flex items-center gap-1">
+                        {isEditableBinding(b) && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            shape="square"
+                            aria-label={t("workers.editBinding", { name: b.name })}
+                            onClick={() => setBindingDialog({ mode: "edit", binding: b })}
+                          >
+                            <PencilSimpleIcon size={16} />
+                          </Button>
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          shape="square"
+                          aria-label={t("workers.deleteBinding", { name: b.name })}
+                          onClick={() => setRemovingBinding(b.name)}
+                        >
+                          <TrashIcon size={16} />
+                        </Button>
+                      </div>
                     </Table.Cell>
                   </Table.Row>
                 ))}
@@ -161,7 +181,7 @@ export function Settings({ script }: { script: string }) {
         title={t("workers.secrets")}
         description={t("workers.secretsHelp")}
         actions={
-          <Button size="sm" icon={PlusIcon} onClick={() => setAddingSecret(true)}>
+          <Button size="sm" icon={PlusIcon} onClick={() => setSecretDialog({ mode: "add" })}>
             {t("workers.addSecret")}
           </Button>
         }
@@ -183,15 +203,26 @@ export function Settings({ script }: { script: string }) {
                         <Mono>{b.name}</Mono>
                       </Table.Cell>
                       <Table.Cell className="w-px text-right whitespace-nowrap">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          shape="square"
-                          aria-label={t("workers.deleteSecret", { name: b.name })}
-                          onClick={() => setRemovingSecret(b.name)}
-                        >
-                          <TrashIcon size={16} />
-                        </Button>
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            shape="square"
+                            aria-label={t("workers.updateSecret", { name: b.name })}
+                            onClick={() => setSecretDialog({ mode: "edit", name: b.name })}
+                          >
+                            <PencilSimpleIcon size={16} />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            shape="square"
+                            aria-label={t("workers.deleteSecret", { name: b.name })}
+                            onClick={() => setRemovingSecret(b.name)}
+                          >
+                            <TrashIcon size={16} />
+                          </Button>
+                        </div>
                       </Table.Cell>
                     </Table.Row>
                   ))}
@@ -234,15 +265,23 @@ export function Settings({ script }: { script: string }) {
         </Async>
       </Section>
 
-      <AddBindingDialog
-        open={addingBinding}
-        onOpenChange={setAddingBinding}
-        existing={nonSecretBindings}
-        onSave={async (next) => {
-          await patchSettings.mutateAsync({ bindings: next });
-        }}
-      />
-      <AddSecret script={script} open={addingSecret} onOpenChange={setAddingSecret} />
+      {bindingDialog && (
+        <BindingEditorDialog
+          initial={bindingDialog.mode === "edit" ? bindingDialog.binding : undefined}
+          existing={nonSecretBindings}
+          onClose={() => setBindingDialog(undefined)}
+          onSave={async (next) => {
+            await patchSettings.mutateAsync({ bindings: next });
+          }}
+        />
+      )}
+      {secretDialog && (
+        <SecretDialog
+          script={script}
+          initialName={secretDialog.mode === "edit" ? secretDialog.name : undefined}
+          onClose={() => setSecretDialog(undefined)}
+        />
+      )}
       {editingRuntime && latest && (
         <EditRuntimeDialog
           date={latest.resources.script_runtime.compatibility_date}
@@ -275,30 +314,54 @@ export function Settings({ script }: { script: string }) {
   );
 }
 
-type NewBindingKind = "plain_text" | "json" | "kv_namespace" | "d1" | "r2_bucket" | "queue" | "service";
+function initialBindingTarget(b?: Binding): string {
+  if (!b) return "";
+  const s = (k: string) => (typeof b[k] === "string" ? (b[k] as string) : "");
+  switch (b.type) {
+    case "kv_namespace":
+      return s("namespace_id");
+    case "d1":
+      return s("id") || s("database_id");
+    case "r2_bucket":
+      return s("bucket_name");
+    case "queue":
+      return s("queue_name");
+    case "service":
+      return s("service");
+    default:
+      return "";
+  }
+}
 
-function AddBindingDialog({
-  open,
-  onOpenChange,
+function BindingEditorDialog({
+  initial,
   existing,
+  onClose,
   onSave,
 }: {
-  open: boolean;
-  onOpenChange: (o: boolean) => void;
+  initial?: Binding;
   existing: Binding[];
+  onClose: () => void;
   onSave: (bindings: Binding[]) => Promise<void>;
 }) {
   const { t } = useTranslation();
-  const kv = useAccountQuery<KvNamespace[]>(["kv"], "/storage/kv/namespaces?per_page=100", { enabled: open });
-  const d1 = useAccountQuery<D1Database[]>(["d1"], "/d1/database", { enabled: open });
-  const r2 = useAccountQuery<{ buckets: Bucket[] }>(["r2"], "/r2/buckets", { enabled: open });
-  const queues = useAccountQuery<Queue[]>(["queues"], "/queues", { enabled: open });
-  const scripts = useAccountQuery<Script[]>(["scripts"], "/workers/scripts", { enabled: open });
+  const kv = useAccountQuery<KvNamespace[]>(["kv"], "/storage/kv/namespaces?per_page=100");
+  const d1 = useAccountQuery<D1Database[]>(["d1"], "/d1/database");
+  const r2 = useAccountQuery<{ buckets: Bucket[] }>(["r2"], "/r2/buckets");
+  const queues = useAccountQuery<Queue[]>(["queues"], "/queues");
+  const scripts = useAccountQuery<Script[]>(["scripts"], "/workers/scripts");
 
-  const [kind, setKind] = useState<NewBindingKind>("plain_text");
-  const [name, setName] = useState("");
-  const [text, setText] = useState("");
-  const [target, setTarget] = useState("");
+  const [kind, setKind] = useState<NewBindingKind>(
+    initial && isEditableBinding(initial) ? (initial.type as NewBindingKind) : "plain_text",
+  );
+  const [name, setName] = useState(initial?.name ?? "");
+  const [text, setText] = useState(() => {
+    if (!initial) return "";
+    if (initial.type === "plain_text") return typeof initial.text === "string" ? initial.text : "";
+    if (initial.type === "json") return JSON.stringify(initial.json ?? {}, null, 2);
+    return "";
+  });
+  const [target, setTarget] = useState(() => initialBindingTarget(initial));
 
   const kindItems: Record<NewBindingKind, string> = {
     plain_text: t("bindingTypes.plain_text"),
@@ -341,17 +404,9 @@ function AddBindingDialog({
 
   return (
     <FormDialog
-      open={open}
-      onOpenChange={(o) => {
-        onOpenChange(o);
-        if (!o) {
-          setKind("plain_text");
-          setName("");
-          setText("");
-          setTarget("");
-        }
-      }}
-      title={t("workers.addBinding")}
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={initial ? t("workers.editBindingTitle", { name: initial.name }) : t("workers.addBinding")}
       description={t("workers.addBindingHelp")}
       submitLabel={t("common.save")}
       disabled={!validName || !validValue}
@@ -373,8 +428,8 @@ function AddBindingDialog({
         } else {
           entry = { name: cleanName, type: "service", service: chosenTarget };
         }
-        const next = [...existing.filter((b) => b.name !== cleanName), entry];
-        await onSave(next);
+        const filtered = existing.filter((b) => b.name !== cleanName && (!initial || b.name !== initial.name));
+        await onSave([...filtered, entry]);
       }}
     >
       <Select
@@ -483,10 +538,18 @@ function EditRuntimeDialog({
   );
 }
 
-function AddSecret({ script, open, onOpenChange }: { script: string; open: boolean; onOpenChange: (o: boolean) => void }) {
+function SecretDialog({
+  script,
+  initialName,
+  onClose,
+}: {
+  script: string;
+  initialName?: string;
+  onClose: () => void;
+}) {
   const { t } = useTranslation();
   const { call } = useAccountApi();
-  const [name, setName] = useState("");
+  const [name, setName] = useState(initialName ?? "");
   const [value, setValue] = useState("");
   const put = useChange(
     () =>
@@ -505,15 +568,9 @@ function AddSecret({ script, open, onOpenChange }: { script: string; open: boole
   );
   return (
     <FormDialog
-      open={open}
-      onOpenChange={(o) => {
-        onOpenChange(o);
-        if (!o) {
-          setName("");
-          setValue("");
-        }
-      }}
-      title={t("workers.addSecret")}
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={initialName ? t("workers.updateSecretTitle", { name: initialName }) : t("workers.addSecret")}
       description={t("workers.addSecretHelp")}
       submitLabel={t("common.save")}
       disabled={!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name.trim()) || value === ""}
@@ -521,7 +578,13 @@ function AddSecret({ script, open, onOpenChange }: { script: string; open: boole
         await put.mutateAsync();
       }}
     >
-      <Input label={t("common.name")} value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" />
+      <Input
+        label={t("common.name")}
+        value={name}
+        disabled={Boolean(initialName)}
+        onChange={(e) => setName(e.target.value)}
+        autoComplete="off"
+      />
       <InputArea label={t("workers.secretValue")} value={value} onValueChange={setValue} rows={3} autoComplete="off" spellCheck={false} />
     </FormDialog>
   );

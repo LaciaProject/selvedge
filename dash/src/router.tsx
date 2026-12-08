@@ -119,6 +119,7 @@ const accountRoutes = [
   createRoute({
     getParentRoute: () => account,
     path: "/queues/$queue",
+    validateSearch: tabSearch,
     component: lazyRouteComponent(() => import("./pages/queues/Queue"), "Queue"),
   }),
   createRoute({

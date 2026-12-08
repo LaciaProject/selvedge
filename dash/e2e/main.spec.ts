@@ -90,7 +90,8 @@ test("SQL runs against a D1 database", async ({ page }, info) => {
   await expect(page.getByRole("cell", { name: "first" })).toBeVisible();
   await expect(page.getByRole("cell", { name: "second" })).toBeVisible();
   await page.getByRole("tab", { name: tr(info, "d1.tabs.tables") }).click();
-  await expect(page.getByRole("cell", { name: "notes", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "notes", exact: true })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "first" })).toBeVisible();
 });
 
 test("files are uploaded to R2, listed and deleted", async ({ page }, info) => {
@@ -776,6 +777,116 @@ test("Observability Logpush to R2 and Alert Webhooks/Rules work end-to-end", asy
     }
     if (jobId) {
       await apiCall(`/accounts/${env.account}/logpush/jobs/${jobId}`, { method: "DELETE", token: env.token });
+    }
+  }
+});
+
+test("D1 Visual Studio creates a table, inserts a row, and drops the table", async ({ page }, info) => {
+  const tag = suffix(info.project.name);
+  const tableName = `studio_${tag}`;
+  const rowTitle = `Row ${tag}`;
+
+  await page.goto(`${base()}/d1`);
+  await page.getByRole("link", { name: "dash-db" }).click();
+  await page.getByRole("tab", { name: tr(info, "d1.tabs.tables") }).click();
+
+  // Visually create a new table using the default schema template (id, name, created_at).
+  await page.getByRole("button", { name: tr(info, "d1.studio.createTable") }).first().click();
+  const createDialog = page.getByRole("dialog");
+  await createDialog.getByLabel(tr(info, "d1.studio.tableName")).fill(tableName);
+  await createDialog.getByRole("button", { name: tr(info, "common.create") }).click();
+  await expect(page.getByText(tr(info, "d1.studio.tableCreated", { name: tableName }))).toBeVisible();
+  await expect(page.getByRole("button", { name: tableName, exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: tr(info, "d1.studio.addRow") })).toBeEnabled();
+
+  // Visually insert a row via the right-hand Drawer.
+  await page.getByRole("button", { name: tr(info, "d1.studio.addRow") }).click();
+  const drawer = page.getByRole("dialog");
+  await drawer.getByLabel("name", { exact: true }).fill(rowTitle);
+  await drawer.getByRole("button", { name: tr(info, "d1.studio.insertRow") }).click();
+  await expect(page.getByText(rowTitle)).toBeVisible();
+
+  // Clean up by dropping the table visually.
+  await page.getByRole("button", { name: tr(info, "d1.studio.dropTable") }).click();
+  const confirm = page.getByRole("dialog");
+  await confirm.getByRole("textbox").fill(tableName);
+  await confirm.getByRole("button", { name: tr(info, "confirm.delete", { kind: tr(info, "d1.studio.table") }) }).click();
+  await expect(page.getByText(tr(info, "d1.studio.dropped", { name: tableName }))).toBeVisible();
+});
+
+test("KV bulk import/delete, R2 preview drawer & notifications, and Queues consumer/pull inspector work", async ({ page }, info) => {
+  const tag = suffix(info.project.name);
+  const bulkKey = `bulk-${tag}`;
+  const r2Key = `preview-${tag}.txt`;
+  const testQueueName = `e2e-pull-${tag}`;
+  let testQueueId: string | undefined;
+
+  try {
+    // 1. KV Bulk Import & Bulk Delete via BulkBar.
+    await page.goto(`${base()}/kv`);
+    await page.getByRole("link", { name: "dash-kv" }).click();
+    await page.getByRole("button", { name: tr(info, "kv.bulkImport") }).click();
+    const importDialog = page.getByRole("dialog");
+    await importDialog
+      .getByLabel(tr(info, "kv.bulkImport"))
+      .fill(JSON.stringify([{ key: bulkKey, value: `val-${tag}`, metadata: { tag } }]));
+    await importDialog.getByRole("button", { name: tr(info, "kv.bulkImportButton") }).click();
+    await expect(page.getByRole("button", { name: bulkKey })).toBeVisible();
+
+    await page.getByLabel(bulkKey, { exact: true }).check();
+    await page.getByRole("button", { name: tr(info, "bulk.deleteSelected") }).click();
+    await page.getByRole("dialog").getByRole("button", { name: tr(info, "bulk.deleteSelected") }).click();
+    await expect(page.getByRole("button", { name: bulkKey })).toHaveCount(0);
+
+    // 2. R2 Object Preview Drawer.
+    await page.goto(`${base()}/r2/dash-bucket`);
+    await page.locator('input[type="file"]').setInputFiles({
+      name: r2Key,
+      mimeType: "text/plain",
+      buffer: Buffer.from(`hello-preview-${tag}`),
+    });
+    const objBtn = page.getByRole("button", { name: r2Key, exact: true });
+    await expect(objBtn).toBeVisible();
+    await objBtn.click();
+    const previewDrawer = page.getByRole("dialog");
+    await expect(previewDrawer.getByText(`hello-preview-${tag}`)).toBeVisible();
+    await previewDrawer.getByRole("button", { name: tr(info, "common.close") }).first().click();
+
+    // Clean up R2 object via API.
+    await apiCall(`/accounts/${env.account}/r2/buckets/dash-bucket/objects/${encodeURIComponent(r2Key)}`, {
+      method: "DELETE",
+      token: env.token,
+    });
+
+    // 3. Isolated Queue: HTTP Pull Consumer CRUD + Pull & Ack Inspector.
+    const qRes = await apiCall(`/accounts/${env.account}/queues`, {
+      method: "POST",
+      token: env.token,
+      body: { queue_name: testQueueName },
+    });
+    expect(qRes.status).toBe(200);
+    testQueueId = ((await qRes.json()).result as { queue_id: string }).queue_id;
+
+    await page.goto(`${base()}/queues/${testQueueId}?tab=consumers`);
+    await page.getByRole("button", { name: tr(info, "queues.addConsumer") }).first().click();
+    const consumerDialog = page.getByRole("dialog");
+    await consumerDialog.getByRole("radio", { name: tr(info, "queues.httpPull") }).click();
+    await consumerDialog.getByRole("button", { name: tr(info, "common.save") }).click();
+    await expect(page.getByText(tr(info, "queues.consumerSaved"))).toBeVisible();
+
+    // Send a message, then pull & ack it from the Messages inspector tab.
+    await page.getByRole("button", { name: tr(info, "queues.send") }).click();
+    await page.getByRole("dialog").getByRole("button", { name: tr(info, "queues.sendButton") }).click();
+    await expect(page.getByText(tr(info, "queues.sent"))).toBeVisible();
+
+    await page.getByRole("tab", { name: tr(info, "queues.tabs.messages") }).click();
+    await page.getByRole("button", { name: tr(info, "queues.pullMessages") }).click();
+    await expect(page.getByRole("button", { name: tr(info, "queues.ack"), exact: true }).first()).toBeVisible();
+    await page.getByRole("button", { name: tr(info, "queues.ack"), exact: true }).first().click();
+    await expect(page.getByText(tr(info, "queues.acked", { count: 1 }))).toBeVisible();
+  } finally {
+    if (testQueueId) {
+      await apiCall(`/accounts/${env.account}/queues/${testQueueId}`, { method: "DELETE", token: env.token });
     }
   }
 });

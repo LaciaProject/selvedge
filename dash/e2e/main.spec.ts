@@ -925,7 +925,7 @@ test("Workers in-place binding edit, Code HTTP tester & new module draft, and Wo
   dialog = page.getByRole("dialog");
   await dialog.getByLabel(tr(info, "workers.moduleName")).fill("helper.js");
   await dialog.getByRole("button", { name: tr(info, "common.add") }).click();
-  await expect(page.getByRole("button", { name: /helper\.js/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^helper\.js/ })).toBeVisible();
   await page.getByRole("button", { name: tr(info, "workers.reset") }).click();
 
   // 3. Workflows Create -> Edit -> Delete.

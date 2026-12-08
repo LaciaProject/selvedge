@@ -100,9 +100,11 @@ export function TableStudio({ database }: { database: string }) {
   const visibleObjects = q ? objects.filter((o) => o.name.toLowerCase().includes(q)) : objects;
   const active = objects.find((o) => o.name === selectedName) ?? objects[0];
 
-  const refreshSchema = () => {
-    qc.invalidateQueries({ queryKey: [account, "d1-schema", database] });
-    qc.invalidateQueries({ queryKey: [account, "d1-stats", database] });
+  const refreshSchema = async () => {
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: [account, "d1-schema", database] }),
+      qc.invalidateQueries({ queryKey: [account, "d1-stats", database] }),
+    ]);
   };
 
   return (
@@ -224,9 +226,9 @@ export function TableStudio({ database }: { database: string }) {
         open={creatingTable}
         onOpenChange={setCreatingTable}
         database={database}
-        onCreated={(name) => {
-          refreshSchema();
+        onCreated={async (name) => {
           setSelectedName(name);
+          await refreshSchema();
         }}
       />
     </div>
@@ -1313,7 +1315,7 @@ function CreateTableDialog({
   open: boolean;
   onOpenChange: (o: boolean) => void;
   database: string;
-  onCreated: (tableName: string) => void;
+  onCreated: (tableName: string) => Promise<void> | void;
 }) {
   const { t } = useTranslation();
   const { account } = useAccountApi();
@@ -1347,7 +1349,7 @@ function CreateTableDialog({
       onSubmit={async () => {
         await runD1Raw(account, database, previewSql);
         notifyDone(t("d1.studio.tableCreated", { name: tableName.trim() }));
-        onCreated(tableName.trim());
+        await onCreated(tableName.trim());
       }}
     >
       <Input

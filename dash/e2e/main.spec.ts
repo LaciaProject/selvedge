@@ -90,7 +90,8 @@ test("SQL runs against a D1 database", async ({ page }, info) => {
   await expect(page.getByRole("cell", { name: "first" })).toBeVisible();
   await expect(page.getByRole("cell", { name: "second" })).toBeVisible();
   await page.getByRole("tab", { name: tr(info, "d1.tabs.tables") }).click();
-  await expect(page.getByRole("cell", { name: "notes", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "notes", exact: true })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "first" })).toBeVisible();
 });
 
 test("files are uploaded to R2, listed and deleted", async ({ page }, info) => {
@@ -786,7 +787,7 @@ test("D1 Visual Studio creates a table, inserts a row, and drops the table", asy
   const rowTitle = `Row ${tag}`;
 
   await page.goto(`${base()}/d1`);
-  await page.getByRole("link", { name: "dash-d1" }).click();
+  await page.getByRole("link", { name: "dash-db" }).click();
   await page.getByRole("tab", { name: tr(info, "d1.tabs.tables") }).click();
 
   // Visually create a new table using the default schema template (id, name, created_at).
@@ -795,6 +796,8 @@ test("D1 Visual Studio creates a table, inserts a row, and drops the table", asy
   await createDialog.getByLabel(tr(info, "d1.studio.tableName")).fill(tableName);
   await createDialog.getByRole("button", { name: tr(info, "common.create") }).click();
   await expect(page.getByText(tr(info, "d1.studio.tableCreated", { name: tableName }))).toBeVisible();
+  await expect(page.getByRole("button", { name: tableName, exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: tr(info, "d1.studio.addRow") })).toBeEnabled();
 
   // Visually insert a row via the right-hand Drawer.
   await page.getByRole("button", { name: tr(info, "d1.studio.addRow") }).click();
@@ -867,7 +870,7 @@ test("KV bulk import/delete, R2 preview drawer & notifications, and Queues consu
     await page.goto(`${base()}/queues/${testQueueId}?tab=consumers`);
     await page.getByRole("button", { name: tr(info, "queues.addConsumer") }).first().click();
     const consumerDialog = page.getByRole("dialog");
-    await consumerDialog.getByLabel(tr(info, "queues.httpPull")).click();
+    await consumerDialog.getByRole("radio", { name: tr(info, "queues.httpPull") }).click();
     await consumerDialog.getByRole("button", { name: tr(info, "common.save") }).click();
     await expect(page.getByText(tr(info, "queues.consumerSaved"))).toBeVisible();
 

@@ -165,11 +165,16 @@ pub fn instance_of(pod: &Value, now: i64) -> Option<Instance> {
     } else {
         (Phase::Pending, None, unschedulable)
     };
-    let created = meta
-        .get("creationTimestamp")
-        .and_then(Value::as_str)
+    let created_at = meta.get("creationTimestamp").and_then(Value::as_str).map(str::to_owned);
+    let created = created_at
+        .as_deref()
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
         .map_or(now, |t| t.timestamp());
+    let container_name = meta
+        .pointer(&format!("/annotations/{}", spec::ANNOTATION_CONTAINER_NAME.replace('/', "~1")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Some(Instance {
         id: meta.get("name")?.as_str()?.to_owned(),
         account: label(spec::LABEL_ACCOUNT)?.to_owned(),
@@ -182,6 +187,8 @@ pub fn instance_of(pod: &Value, now: i64) -> Option<Instance> {
         message,
         terminating: meta.get("deletionTimestamp").is_some_and(|v| !v.is_null()),
         age_secs: (now - created).max(0) as u64,
+        created_at,
+        container_name,
     })
 }
 
@@ -460,6 +467,9 @@ mod tests {
                     "selvedge.dev/account": "acct", "selvedge.dev/application": "app",
                     "selvedge.dev/session": "s", "selvedge.dev/runner": "r",
                 },
+                "annotations": {
+                    "selvedge.dev/container-name": "workerd-s-do_box-abcdef0123456789",
+                },
             },
             "status": status,
         })
@@ -478,6 +488,8 @@ mod tests {
             "containerStatuses": [{ "name": "app", "state": { "running": {} } }] });
         let i = instance_of(&pod(running), now()).unwrap();
         assert_eq!((i.phase, i.ip.unwrap().to_string().as_str()), (Phase::Running, "10.1.2.3"));
+        assert_eq!(i.created_at.as_deref(), Some("2026-11-09T00:00:00Z"));
+        assert_eq!(i.container_name.as_deref(), Some("workerd-s-do_box-abcdef0123456789"));
 
         let exited = json!({ "phase": "Failed", "podIP": "10.1.2.3",
             "containerStatuses": [{ "name": "app", "state": { "terminated": { "exitCode": 3, "reason": "Error" } } }] });

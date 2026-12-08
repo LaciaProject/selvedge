@@ -26,10 +26,22 @@ type AppStatus = {
 type ContainerInstance = {
   id: string;
   status?: string;
-  location?: string;
+  location?: string | null;
   created_at?: string;
-  durable_object_id?: string;
+  durable_object_id?: string | null;
+  message?: string | null;
 };
+
+function instanceBadgeVariant(status?: string): "success" | "destructive" | "neutral" {
+  switch (status) {
+    case "running":
+      return "success";
+    case "failed":
+      return "destructive";
+    default:
+      return "neutral";
+  }
+}
 
 export function ContainerDetail() {
   const { t } = useTranslation();
@@ -38,7 +50,11 @@ export function ContainerDetail() {
   const { account, call } = useAccountApi();
   const navigate = useNavigate();
 
-  const app = useAccountQuery<ContainerApp>(["container", container], `/containers/applications/${encodeURIComponent(container)}`);
+  const app = useAccountQuery<ContainerApp>(
+    ["container", container],
+    `/containers/applications/${encodeURIComponent(container)}`,
+    { refetchInterval: 10_000 },
+  );
   const status = useAccountQuery<AppStatus>(
     ["container-status", container],
     `/containers/applications/${encodeURIComponent(container)}/status`,
@@ -153,10 +169,18 @@ export function ContainerDetail() {
                             {list.map((inst) => (
                               <Table.Row key={inst.id}>
                                 <Table.Cell>
-                                  <Mono>{inst.id}</Mono>
+                                  <div className="flex flex-col gap-0.5">
+                                    <Mono>{inst.id}</Mono>
+                                    {inst.location && (
+                                      <span className="font-mono text-xs text-kumo-subtle">{inst.location}</span>
+                                    )}
+                                    {inst.message && (
+                                      <span className="text-xs text-kumo-danger">{inst.message}</span>
+                                    )}
+                                  </div>
                                 </Table.Cell>
                                 <Table.Cell>
-                                  <Badge variant="success">{inst.status ?? "running"}</Badge>
+                                  <Badge variant={instanceBadgeVariant(inst.status)}>{inst.status ?? "running"}</Badge>
                                 </Table.Cell>
                                 <Table.Cell>{inst.created_at ? <Time value={inst.created_at} /> : "—"}</Table.Cell>
                               </Table.Row>

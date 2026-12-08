@@ -324,6 +324,9 @@ struct RegistryArgs {
     /// The most disk one container instance may ask for, in MB.
     #[arg(long, env = "SELVEDGE_CONTAINER_MAX_DISK_MB", default_value_t = 20000)]
     container_max_disk_mb: u64,
+    /// The containers controller, for reading live container instance state.
+    #[arg(long, env = "SELVEDGE_CONTAINERS_URL")]
+    containers_url: Option<String>,
 }
 
 #[derive(Args, Clone)]
@@ -794,6 +797,11 @@ fn containers_config(
         }
         _ => anyhow::bail!("--registry-token-key and --registry-token-cert go together"),
     };
+    let controller_http =
+        selvedge_server::tls::reqwest(reqwest::Client::builder(), &[selvedge_server::tls::Role::Containers])
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .build()?;
     Ok(Some(selvedge_server::api::containers::ContainersConfig {
         registry_url: a
             .registry_url
@@ -808,6 +816,12 @@ fn containers_config(
             memory_mib: a.container_max_memory_mib,
             disk_mb: a.container_max_disk_mb,
         },
+        controller_url: a
+            .containers_url
+            .clone()
+            .filter(|u| !u.is_empty())
+            .map(|u| u.trim_end_matches('/').to_owned()),
+        controller_http,
     }))
 }
 
@@ -1247,6 +1261,9 @@ async fn collect_garbage(db: Db, blobs: Blobs) {
 async fn run_all(mut args: AllArgs) -> Result<()> {
     if args.api.gateway_url.is_none() {
         args.api.gateway_url = Some(format!("http://{}", loopback(args.gateway_listen)));
+    }
+    if args.api.registry.containers_url.is_none() && args.containers_docker_socket.is_some() {
+        args.api.registry.containers_url = Some(format!("http://{}", loopback(args.containers_listen)));
     }
     let state = api_state(&args.api).await?;
     let token = args.api.internal.internal_token.clone();

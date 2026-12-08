@@ -72,7 +72,9 @@ spec:
     {{- include "selvedge.metricsIngress" . | nindent 4 }}
 {{- if .Values.containers.enabled }}
 ---
-# The containers controller holds the cluster credentials; only runners call it.
+# The containers controller holds the cluster credentials; runners start and
+# manage instances, and the API queries live instance state for status and
+# dashboard endpoints.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -83,7 +85,9 @@ spec:
     matchLabels: {{- include "selvedge.selector" (dict "root" . "component" "containers") | nindent 6 }}
   policyTypes: [Ingress]
   ingress:
-    - from: {{- include "selvedge.peer" (dict "root" . "component" "runner") | nindent 8 }}
+    - from:
+        {{- include "selvedge.peer" (dict "root" . "component" "runner") | nindent 8 }}
+        {{- include "selvedge.peer" (dict "root" . "component" "api") | nindent 8 }}
       ports: [{ port: 8792 }]
     {{- include "selvedge.metricsIngress" . | nindent 4 }}
 ---

@@ -22,7 +22,9 @@ export function Containers() {
   const { t } = useTranslation();
   const account = useAccount();
   const { call } = useAccountApi();
-  const apps = useAccountQuery<ContainerApp[]>(["containers"], "/containers/applications");
+  const apps = useAccountQuery<ContainerApp[]>(["containers"], "/containers/applications", {
+    refetchInterval: 10_000,
+  });
   const registries = useAccountQuery<RegistryInfo[]>(["container-registries"], "/containers/registries");
   const [filter, setFilter] = useState("");
   const [creating, setCreating] = useState(false);
@@ -106,7 +108,7 @@ export function Containers() {
                       <Table.Head>{t("common.name")}</Table.Head>
                       <Table.Head>{t("containers.image")}</Table.Head>
                       <Table.Head>{t("containers.instanceType")}</Table.Head>
-                      <Table.Head>{t("containers.maxInstances")}</Table.Head>
+                      <Table.Head>{t("containers.tabs.instances")}</Table.Head>
                       <Table.Head>{t("common.created")}</Table.Head>
                       <Table.Head />
                     </Table.Row>
@@ -123,7 +125,9 @@ export function Containers() {
                         <Table.Cell>
                           <Badge variant="neutral">{a.configuration?.instance_type ?? "—"}</Badge>
                         </Table.Cell>
-                        <Table.Cell className="tabular-nums">{a.max_instances ?? "—"}</Table.Cell>
+                        <Table.Cell className="tabular-nums">
+                          {a.max_instances != null ? `${a.instances ?? 0} / ${a.max_instances}` : String(a.instances ?? 0)}
+                        </Table.Cell>
                         <Table.Cell className="text-kumo-subtle">
                           <Time value={a.created_at} />
                         </Table.Cell>

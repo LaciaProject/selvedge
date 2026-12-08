@@ -104,6 +104,12 @@ pub struct Instance {
     /// Seconds since it was created.
     #[serde(default)]
     pub age_secs: u64,
+    /// RFC3339 creation timestamp reported by the backend, if available.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// workerd's container name (`workerd-<session>-<key>-<objectId>`), if available.
+    #[serde(default)]
+    pub container_name: Option<String>,
 }
 
 /// A runner as a backend knows it.
@@ -179,6 +185,10 @@ pub struct Controller {
     internal_token: String,
     /// The last listing, and a signal for waiters when it changes.
     cache: tokio::sync::watch::Sender<Arc<HashMap<String, Instance>>>,
+    /// When the cache was last refreshed from the backend.
+    last_refresh: std::sync::Mutex<Option<Instant>>,
+    /// Serializes on-demand refreshes so concurrent read requests coalesce.
+    refresh_lock: tokio::sync::Mutex<()>,
     /// Asks the refresher for a listing now.
     refresh: tokio::sync::Notify,
     /// Requests waiting on an instance, which make the refresher poll faster.
@@ -189,6 +199,8 @@ pub struct Controller {
 /// something does.
 const IDLE_REFRESH: Duration = Duration::from_secs(5);
 const BUSY_REFRESH: Duration = Duration::from_millis(300);
+/// How fresh the cached listing must be before read APIs trigger a backend refresh.
+const LIST_CACHE_TTL: Duration = Duration::from_secs(2);
 /// How long a finished instance is kept for its exit code to be read.
 const FINISHED_TTL: u64 = 300;
 /// How long an instance may stay pending before the janitor removes it.
@@ -230,9 +242,16 @@ impl Controller {
             credentials: Credentials::new(&internal_token),
             internal_token,
             cache,
+            last_refresh: std::sync::Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
             refresh: tokio::sync::Notify::new(),
             waiters: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    fn record_listing(&self, list: &[Instance]) {
+        self.cache.send_replace(Arc::new(list.iter().map(|i| (i.id.clone(), i.clone())).collect()));
+        *self.last_refresh.lock().expect("lock") = Some(Instant::now());
     }
 
     /// Lists instances into the cache, forever, and cleans up after runners
@@ -250,7 +269,7 @@ impl Controller {
                         last_janitor = Instant::now();
                         self.janitor(&list).await;
                     }
-                    self.cache.send_replace(Arc::new(list.into_iter().map(|i| (i.id.clone(), i)).collect()));
+                    self.record_listing(&list);
                 }
                 Err(e) => tracing::warn!(error = %format!("{e:#}"), "listing container instances failed"),
             }
@@ -297,8 +316,35 @@ impl Controller {
 
     async fn fresh(&self) -> Result<Vec<Instance>> {
         let list = self.backend.list().await?;
-        self.cache.send_replace(Arc::new(list.iter().map(|i| (i.id.clone(), i.clone())).collect()));
+        self.record_listing(&list);
         Ok(list)
+    }
+
+    /// Lists instances filtered by `account` and/or `application`, refreshing
+    /// from the backend at most once per [`LIST_CACHE_TTL`].
+    pub async fn list_instances(
+        &self,
+        account: Option<&str>,
+        application: Option<&str>,
+    ) -> Result<Vec<Instance>> {
+        let stale = || self.last_refresh.lock().expect("lock").is_none_or(|t| t.elapsed() >= LIST_CACHE_TTL);
+        if stale() {
+            let _guard = self.refresh_lock.lock().await;
+            if stale() {
+                let had_cache = self.last_refresh.lock().expect("lock").is_some();
+                if let Err(e) = self.fresh().await {
+                    if !had_cache {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "refreshing container instances failed; serving cached snapshot"
+                    );
+                }
+            }
+        }
+        let all: Vec<Instance> = self.cache.borrow().values().cloned().collect();
+        Ok(filter_instances(all, account, application))
     }
 
     /// Starts an instance for a Durable Object's container. Returns its id
@@ -391,6 +437,8 @@ impl Controller {
             message: None,
             terminating: false,
             age_secs: 0,
+            created_at: None,
+            container_name: None,
         };
         struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
         impl Drop for Waiting<'_> {
@@ -461,7 +509,7 @@ type State = Arc<Controller>;
 
 pub fn router(controller: Arc<Controller>) -> Router {
     Router::new()
-        .route("/internal/v1/containers", post(start).delete(delete_matching))
+        .route("/internal/v1/containers", get(list_instances_handler).post(start).delete(delete_matching))
         .route("/internal/v1/containers/{id}", get(status).delete(delete))
         .route("/internal/v1/containers/{id}/exec", post(exec_handler))
         .route("/healthz", get(|| async { "ok" }))
@@ -489,6 +537,64 @@ fn peer(extensions: &http::Extensions) -> Option<IpAddr> {
         .or_else(|| extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip()))
 }
 
+fn filter_instances(
+    instances: impl IntoIterator<Item = Instance>,
+    account: Option<&str>,
+    application: Option<&str>,
+) -> Vec<Instance> {
+    let app_label = application.map(spec::label_value);
+    let mut items: Vec<Instance> = instances
+        .into_iter()
+        .filter(|i| account.is_none_or(|a| i.account == a))
+        .filter(|i| {
+            application.is_none_or(|app| {
+                i.application == app || app_label.as_deref().is_some_and(|l| i.application == l)
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    items
+}
+
+/// Checks the caller's verified mTLS role when mTLS is enabled.
+fn has_role(extensions: &http::Extensions, role: crate::tls::Role) -> bool {
+    has_role_when(crate::tls::get().is_some(), extensions, role)
+}
+
+fn has_role_when(mtls_enabled: bool, extensions: &http::Extensions, role: crate::tls::Role) -> bool {
+    if !mtls_enabled {
+        return true;
+    }
+    extensions.get::<axum::extract::ConnectInfo<crate::tls::Peer>>().is_some_and(|c| c.0.roles.contains(role))
+}
+
+#[derive(Deserialize)]
+struct ListInstancesQuery {
+    account: Option<String>,
+    application: Option<String>,
+}
+
+async fn list_instances_handler(
+    AxState(state): AxState<State>,
+    headers: http::HeaderMap,
+    extensions: http::Extensions,
+    Query(q): Query<ListInstancesQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !has_role(&extensions, crate::tls::Role::Api) {
+        return error(StatusCode::FORBIDDEN, "only the API may list container instances");
+    }
+    match state.list_instances(q.account.as_deref(), q.application.as_deref()).await {
+        Ok(instances) => Json(json!({ "instances": instances })).into_response(),
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "listing container instances failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "listing container instances failed")
+        }
+    }
+}
+
 async fn start(
     AxState(state): AxState<State>,
     headers: http::HeaderMap,
@@ -497,6 +603,9 @@ async fn start(
 ) -> Response {
     if !authorized(&state, &headers) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !has_role(&extensions, crate::tls::Role::Runner) {
+        return error(StatusCode::FORBIDDEN, "only runners may start container instances");
     }
     match state.start(&req, peer(&extensions)).await {
         Ok(id) => Json(json!({ "id": id })).into_response(),
@@ -540,6 +649,9 @@ async fn status(
     if !authorized(&state, &headers) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if !has_role(&extensions, crate::tls::Role::Runner) {
+        return error(StatusCode::FORBIDDEN, "only runners may inspect container instances");
+    }
     let timeout = Duration::from_millis(q.timeout_ms.unwrap_or(0).min(60_000));
     let instance = state.wait(&id, q.until.unwrap_or(Until::Now), timeout).await;
     if !owns(&state, &instance, q.runner.as_deref(), peer(&extensions)).await {
@@ -564,6 +676,9 @@ async fn delete(
 ) -> Response {
     if !authorized(&state, &headers) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !has_role(&extensions, crate::tls::Role::Runner) {
+        return error(StatusCode::FORBIDDEN, "only runners may delete container instances");
     }
     let instance = state.wait(&id, Until::Now, Duration::from_secs(5)).await;
     if !owns(&state, &instance, q.runner.as_deref(), peer(&extensions)).await {
@@ -602,6 +717,9 @@ async fn exec_handler(
     use base64::Engine;
     if !authorized(&state, &headers) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !has_role(&extensions, crate::tls::Role::Runner) {
+        return error(StatusCode::FORBIDDEN, "only runners may exec in container instances");
     }
     let instance = state.wait(&id, Until::Now, Duration::from_secs(5)).await;
     if instance.phase != Phase::Running
@@ -700,6 +818,9 @@ async fn delete_matching(
     if !authorized(&state, &headers) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if !has_role(&extensions, crate::tls::Role::Runner) {
+        return error(StatusCode::FORBIDDEN, "only runners may delete container instances");
+    }
     let Some(runner) = q.runner.as_deref() else {
         return error(StatusCode::BAD_REQUEST, "`runner` is required");
     };
@@ -726,5 +847,61 @@ mod tests {
         assert_eq!(id.len(), 37);
         assert!(id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
         assert_ne!(id, instance_id(&account, "t", "workerd-s-do-abc-def"));
+    }
+
+    #[test]
+    fn filters_instances_by_account_and_application() {
+        let mk = |id: &str, acct: &str, app: &str, created: &str| Instance {
+            id: id.into(),
+            account: acct.into(),
+            application: app.into(),
+            session: "s".into(),
+            runner: "selvedge-runner-0".into(),
+            phase: Phase::Running,
+            ip: Some("10.0.0.2".parse().unwrap()),
+            exit_code: None,
+            message: None,
+            terminating: false,
+            age_secs: 10,
+            created_at: Some(created.into()),
+            container_name: None,
+        };
+        let list = vec![
+            mk("slvc-a", "acct1", "79cc49f1-8567-4064-8897-fda2c56e69f9", "2026-12-08T07:49:00Z"),
+            mk("slvc-b", "acct1", "other-app", "2026-12-08T07:50:00Z"),
+            mk("slvc-c", "acct2", "79cc49f1-8567-4064-8897-fda2c56e69f9", "2026-12-08T07:51:00Z"),
+        ];
+        let matched =
+            filter_instances(list.clone(), Some("acct1"), Some("79cc49f1-8567-4064-8897-fda2c56e69f9"));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "slvc-a");
+
+        let acct1 = filter_instances(list, Some("acct1"), None);
+        assert_eq!(acct1.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["slvc-b", "slvc-a"]);
+    }
+
+    #[test]
+    fn enforces_mtls_roles_per_endpoint_group() {
+        use crate::tls::{Peer, Role, Roles};
+        let mut api_ext = http::Extensions::new();
+        api_ext.insert(axum::extract::ConnectInfo(Peer {
+            health_only: false,
+            addr: "10.0.0.1:12345".parse().unwrap(),
+            roles: Roles::of(&[Role::Api]),
+        }));
+        let mut runner_ext = http::Extensions::new();
+        runner_ext.insert(axum::extract::ConnectInfo(Peer {
+            health_only: false,
+            addr: "10.0.0.2:12345".parse().unwrap(),
+            roles: Roles::of(&[Role::Runner]),
+        }));
+        let empty_ext = http::Extensions::new();
+
+        assert!(has_role_when(true, &api_ext, Role::Api));
+        assert!(!has_role_when(true, &api_ext, Role::Runner));
+        assert!(has_role_when(true, &runner_ext, Role::Runner));
+        assert!(!has_role_when(true, &runner_ext, Role::Api));
+        assert!(!has_role_when(true, &empty_ext, Role::Api));
+        assert!(has_role_when(false, &empty_ext, Role::Api));
     }
 }

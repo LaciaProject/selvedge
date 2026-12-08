@@ -11,7 +11,7 @@
 //! | data                | runner           |
 //! | API internal        | runner, gateway  |
 //! | gateway internal    | API, data        |
-//! | containers          | runner           |
+//! | containers          | runner, API      |
 //!
 //! Runners run tenants' code, so a runner's certificate in particular reaches
 //! no other runner and cannot route requests into account processes. A
@@ -123,7 +123,7 @@ pub const AGENT_CLIENTS: &[Role] = &[Role::Gateway];
 pub const DATA_CLIENTS: &[Role] = &[Role::Runner];
 pub const API_INTERNAL_CLIENTS: &[Role] = &[Role::Runner, Role::Gateway];
 pub const GATEWAY_INTERNAL_CLIENTS: &[Role] = &[Role::Api, Role::Data];
-pub const CONTAINERS_CLIENTS: &[Role] = &[Role::Runner];
+pub const CONTAINERS_CLIENTS: &[Role] = &[Role::Runner, Role::Api];
 
 pub struct Tls {
     /// The roles this process's own certificate names.
@@ -342,9 +342,9 @@ pub async fn connect(stream: tokio::net::TcpStream, server: Role) -> std::io::Re
             let config = t.client(&[server]).map_err(std::io::Error::other)?;
             let name = ServerName::try_from(server.name()).expect("valid name");
             let s = tokio_rustls::TlsConnector::from(config).connect(name, stream).await?;
-            Ok(Stream { inner: Inner::Client(Box::new(s)), health_only: false })
+            Ok(Stream { inner: Inner::Client(Box::new(s)), health_only: false, peer_roles: Roles::default() })
         }
-        None => Ok(Stream { inner: Inner::Plain(stream), health_only: false }),
+        None => Ok(Stream { inner: Inner::Plain(stream), health_only: false, peer_roles: Roles::default() }),
     }
 }
 
@@ -359,9 +359,9 @@ pub async fn accept(stream: tokio::net::TcpStream, clients: &[Role]) -> std::io:
             let peer =
                 s.get_ref().1.peer_certificates().and_then(|c| c.first()).map(roles_of).unwrap_or_default();
             let health_only = !peer.intersects(Roles::of(clients));
-            Ok(Stream { inner: Inner::Server(Box::new(s)), health_only })
+            Ok(Stream { inner: Inner::Server(Box::new(s)), health_only, peer_roles: peer })
         }
-        None => Ok(Stream { inner: Inner::Plain(stream), health_only: false }),
+        None => Ok(Stream { inner: Inner::Plain(stream), health_only: false, peer_roles: Roles::default() }),
     }
 }
 
@@ -374,6 +374,7 @@ pub fn health_path(path: &str) -> bool {
 pub struct Stream {
     inner: Inner,
     health_only: bool,
+    peer_roles: Roles,
 }
 
 enum Inner {
@@ -387,6 +388,11 @@ impl Stream {
     /// `/healthz` and nothing else.
     pub fn health_only(&self) -> bool {
         self.health_only
+    }
+
+    /// The roles verified on the peer's client certificate (empty when plain).
+    pub fn peer_roles(&self) -> Roles {
+        self.peer_roles
     }
 }
 
@@ -500,11 +506,17 @@ pub struct Peer {
     pub health_only: bool,
     /// The client's address.
     pub addr: std::net::SocketAddr,
+    /// Roles verified on the client's mTLS certificate.
+    pub roles: Roles,
 }
 
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Listener>> for Peer {
     fn connect_info(stream: axum::serve::IncomingStream<'_, Listener>) -> Self {
-        Peer { health_only: stream.io().health_only(), addr: *stream.remote_addr() }
+        Peer {
+            health_only: stream.io().health_only(),
+            addr: *stream.remote_addr(),
+            roles: stream.io().peer_roles(),
+        }
     }
 }
 
@@ -544,5 +556,6 @@ mod tests {
         ] {
             assert_eq!(Roles::of(clients).contains(Role::Runner), runner_ok);
         }
+        assert!(Roles::of(CONTAINERS_CLIENTS).contains(Role::Api));
     }
 }

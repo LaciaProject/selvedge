@@ -19,6 +19,7 @@ pub const LABEL_ACCOUNT: &str = "selvedge.dev/account";
 pub const LABEL_APPLICATION: &str = "selvedge.dev/application";
 pub const LABEL_SESSION: &str = "selvedge.dev/session";
 pub const LABEL_RUNNER: &str = "selvedge.dev/runner";
+pub const ANNOTATION_CONTAINER_NAME: &str = "selvedge.dev/container-name";
 pub const COMPONENT: &str = "container";
 
 /// How pods are shaped, from the controller's flags.
@@ -238,7 +239,7 @@ pub fn pod(spec: &InstanceSpec, s: &PodSettings) -> Value {
     let mut metadata = json!({
         "name": spec.id,
         "labels": labels(spec, &s.instance),
-        "annotations": { "selvedge.dev/container-name": spec.name },
+        "annotations": { ANNOTATION_CONTAINER_NAME: spec.name },
     });
     if let Some(uid) = &spec.runner.uid {
         // The runner's pod owns its instances: when it is deleted, Kubernetes

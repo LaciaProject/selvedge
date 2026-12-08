@@ -278,6 +278,7 @@ impl Inner {
         let mut l = spec::labels(s, &self.settings.instance);
         l[LABEL_ID] = json!(s.id);
         l[LABEL_ROLE] = json!(role);
+        l[spec::ANNOTATION_CONTAINER_NAME] = json!(s.name);
         l
     }
 
@@ -426,6 +427,10 @@ impl Backend for DockerBackend {
         for c in all.iter().filter(|c| c["Labels"][LABEL_ROLE] == "proxy") {
             let id = label(c, LABEL_ID);
             let failed = failures.get(&id).cloned();
+            let created_ts = c["Created"].as_i64();
+            let created_at =
+                created_ts.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0)).map(|t| t.to_rfc3339());
+            let container_name = Some(label(c, spec::ANNOTATION_CONTAINER_NAME)).filter(|s| !s.is_empty());
             out.insert(
                 id.clone(),
                 Instance {
@@ -442,7 +447,9 @@ impl Backend for DockerBackend {
                     exit_code: None,
                     message: failed,
                     terminating: false,
-                    age_secs: (now - c["Created"].as_i64().unwrap_or(now)).max(0) as u64,
+                    age_secs: (now - created_ts.unwrap_or(now)).max(0) as u64,
+                    created_at,
+                    container_name,
                 },
             );
         }

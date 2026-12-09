@@ -267,6 +267,8 @@ pub(super) async fn create_version(
     let (bindings, secrets) =
         parse_and_validate_bindings(state, &id, script, &meta.bindings, assets.is_some() || meta.keep_assets)
             .await?;
+    let (prev_do_classes, _) = state.db.current_do_classes_and_exports(&id, script).await?;
+    let do_classes = meta.resolve_do_classes(&prev_do_classes).map_err(ApiError::bad_request)?;
 
     let mut modules = Vec::new();
     for (name, kind, bytes) in parts {
@@ -289,6 +291,8 @@ pub(super) async fn create_version(
                 secrets,
                 assets,
                 keep_assets: meta.keep_assets,
+                do_classes,
+                exports: meta.exports.clone(),
             },
             make_current,
         )
@@ -380,6 +384,15 @@ async fn parse_and_validate_bindings(
                 }
                 if bindings.iter().any(|x: &Binding| matches!(x, Binding::Assets { .. })) {
                     return Err(ApiError::bad_request("a Worker can have only one `assets` binding"));
+                }
+            }
+            Binding::WorkerLoader { id: loader_id, .. } => {
+                if let Some(lid) = loader_id {
+                    if lid.is_empty() || lid.len() > 128 || lid.chars().any(char::is_control) {
+                        return Err(ApiError::bad_request(
+                            "`worker_loader` binding `id` must be 1-128 printable characters",
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -534,6 +547,7 @@ async fn patch_settings(
             (cur, Vec::new())
         }
     };
+    let (do_classes, exports) = state.db.current_do_classes_and_exports(&id, &script).await?;
     state
         .db
         .put_version(
@@ -550,6 +564,8 @@ async fn patch_settings(
                 secrets,
                 assets: None,
                 keep_assets: true,
+                do_classes,
+                exports,
             },
             true,
         )

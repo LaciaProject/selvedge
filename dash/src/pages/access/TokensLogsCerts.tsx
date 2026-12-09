@@ -478,7 +478,7 @@ export function CertsTab() {
   async fetch(request) {
     const email = request.headers.get("Cf-Access-Authenticated-User-Email");
     const jwt = request.headers.get("Cf-Access-Jwt-Assertion");
-    // Public JWKS is served on the same host at /cdn-cgi/access/certs (alg: EdDSA)
+    // Public JWKS is served on the same host at /cdn-cgi/access/certs (alg: RS256 / EdDSA)
     return Response.json({ email, hasJwt: Boolean(jwt) });
   },
 };`;
@@ -521,7 +521,7 @@ export function CertsTab() {
                       <Badge variant="neutral">{k.alg}</Badge>
                     </Table.Cell>
                     <Table.Cell>
-                      <ClipboardText text={k.x} size="sm" />
+                      <ClipboardText text={k.x ?? k.n ?? ""} size="sm" />
                     </Table.Cell>
                   </Table.Row>
                 ))}

@@ -612,6 +612,7 @@
     "durable_object_namespace": "Durable Object",
     "service": "服务",
     "workflow": "Workflow",
+    "worker_loader": "Worker Loader",
     "assets": "静态资源",
     "analytics_engine": "Analytics Engine",
     "version_metadata": "版本元数据"

@@ -35,6 +35,7 @@ compatibility date later than that release supports is lowered to the newest one
 | Queues (producers) | Supported | See below |
 | Static assets (`assets`) | Supported | See below |
 | Workflows (`workflow`) | Supported | See below |
+| Worker Loader (`worker_loader`) | Supported | Dynamic Worker loading inside the account's workerd process (`env.LOADER.get(...)`, RFC 0012); runs under the account's UID, cgroups, and outbound network limits |
 | Containers (`containers` in wrangler's configuration) | Supported when the operator enables them | See below |
 | Vectorize, AI, Hyperdrive, Analytics Engine, and others | Not yet | An upload using one is rejected |
 
@@ -179,8 +180,9 @@ its storage commits are acknowledged only once the object store holds them.
 | SQLite storage (`ctx.storage.sql`) and the KV storage API | Supported |
 | Alarms | Supported |
 | `idFromName`, `newUniqueId`, `idFromString` | Supported |
+| `ctx.exports` & unbound Durable Objects (`exports` / `migrations`) | Supported | Classes declared in `exports` or `migrations` are hosted without requiring an `env` binding and can attach Containers (RFC 0012) |
 | Location hints, jurisdictions | Ignored: everything runs in one cluster |
-| Migrations (`new_classes`, `renamed_classes`, `deleted_classes`) | Accepted; renames are not applied yet |
+| Migrations (`new_classes`, `new_sqlite_classes`, `renamed_classes`, `deleted_classes`) | Supported | Tracked across deploys for unbound DO registration; storage data migration on class rename is not performed |
 
 Differences:
 

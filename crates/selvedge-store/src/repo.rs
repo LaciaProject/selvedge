@@ -98,6 +98,10 @@ pub struct NewVersion {
     pub assets: Option<selvedge_core::assets::ScriptAssets>,
     /// Carry over the current version's assets when `assets` is `None`.
     pub keep_assets: bool,
+    /// Durable Object classes hosted by this version (unbound/migrated).
+    pub do_classes: Vec<String>,
+    /// Declared `exports` metadata for this version (`ctx.exports`).
+    pub exports: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -495,8 +499,8 @@ impl Db {
         tx.execute(
             "INSERT INTO script_versions
                (id, account_id, script_name, main_module, compatibility_date, compatibility_flags, modules, bindings,
-                assets)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                assets, do_classes, exports)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             &[
                 &id,
                 &account.as_str(),
@@ -507,6 +511,8 @@ impl Db {
                 &serde_json::to_value(&v.modules)?,
                 &serde_json::to_value(&v.bindings)?,
                 &v.assets.as_ref().map(serde_json::to_value).transpose()?,
+                &serde_json::to_value(&v.do_classes)?,
+                &serde_json::to_value(&v.exports)?,
             ],
         )
         .await?;
@@ -570,6 +576,26 @@ impl Db {
             )
             .await?;
         row.map(|r| Ok(serde_json::from_value(r.get(0))?)).transpose()
+    }
+
+    pub async fn current_do_classes_and_exports(
+        &self,
+        account: &AccountId,
+        script: &str,
+    ) -> Result<(Vec<String>, std::collections::BTreeMap<String, serde_json::Value>)> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT v.do_classes, v.exports FROM scripts s JOIN script_versions v ON v.id = s.current_version_id
+                 WHERE s.account_id = $1 AND s.name = $2",
+                &[&account.as_str(), &script],
+            )
+            .await?;
+        match row {
+            Some(r) => Ok((serde_json::from_value(r.get(0))?, serde_json::from_value(r.get(1))?)),
+            None => Ok((Vec::new(), std::collections::BTreeMap::new())),
+        }
     }
 
     pub async fn set_workers_dev(&self, account: &AccountId, script: &str, enabled: bool) -> Result<bool> {
@@ -708,6 +734,7 @@ impl Db {
             return Ok(false);
         };
         let (date, flags) = self.current_compat(account, script).await?;
+        let (do_classes, exports) = self.current_do_classes_and_exports(account, script).await?;
         bindings.retain(|b| b.name() != name);
         bindings.push(Binding::SecretText { name: name.to_owned(), text: None });
         self.put_version(
@@ -724,6 +751,8 @@ impl Db {
                 secrets: vec![(name.to_owned(), text.to_owned())],
                 assets: None,
                 keep_assets: true,
+                do_classes,
+                exports,
             },
             true,
         )
@@ -762,6 +791,7 @@ impl Db {
         }
         let (main_module, modules) = self.current_modules(account, script).await?.context("no version")?;
         let (date, flags) = self.current_compat(account, script).await?;
+        let (do_classes, exports) = self.current_do_classes_and_exports(account, script).await?;
         self.put_version(
             secrets,
             account,
@@ -776,6 +806,8 @@ impl Db {
                 secrets: vec![],
                 assets: None,
                 keep_assets: true,
+                do_classes,
+                exports,
             },
             true,
         )
@@ -851,7 +883,7 @@ impl Db {
         let rows = tx
             .query(
                 "SELECT s.name, v.id, v.main_module, v.compatibility_date, v.compatibility_flags, v.modules, v.bindings,
-                        v.assets
+                        v.assets, v.do_classes, v.exports
                  FROM scripts s JOIN script_versions v ON v.id = s.current_version_id
                  WHERE s.account_id = $1 ORDER BY s.name",
                 &[&account.as_str()],
@@ -861,7 +893,7 @@ impl Db {
         let canary_rows = tx
             .query(
                 "SELECT s.name, (s.split->1->>1)::float8, v.id, v.main_module, v.compatibility_date,
-                        v.compatibility_flags, v.modules, v.bindings, v.assets
+                        v.compatibility_flags, v.modules, v.bindings, v.assets, v.do_classes, v.exports
                  FROM scripts s JOIN script_versions v ON v.id = s.split->1->>0
                  WHERE s.account_id = $1 AND s.split IS NOT NULL",
                 &[&account.as_str()],
@@ -919,6 +951,9 @@ impl Db {
                     }
                 }
             }
+            let do_classes: Vec<String> = serde_json::from_value(r.get(at + 7))?;
+            let exports: std::collections::BTreeMap<String, serde_json::Value> =
+                serde_json::from_value(r.get(at + 8))?;
             Ok(BundleScript {
                 version_id: r.get(at),
                 main_module: r.get(at + 1),
@@ -931,6 +966,8 @@ impl Db {
                     .map(serde_json::from_value)
                     .transpose()?,
                 canary: None,
+                do_classes,
+                has_exports: !exports.is_empty(),
                 name: name.to_owned(),
             })
         };
@@ -1296,6 +1333,7 @@ fn binding_type(b: &Binding) -> &'static str {
         Binding::Queue { .. } => "queue",
         Binding::Assets { .. } => "assets",
         Binding::Workflow { .. } => "workflow",
+        Binding::WorkerLoader { .. } => "worker_loader",
     }
 }
 

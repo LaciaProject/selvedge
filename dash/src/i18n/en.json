@@ -612,6 +612,7 @@
     "durable_object_namespace": "Durable Object",
     "service": "Service",
     "workflow": "Workflow",
+    "worker_loader": "Worker Loader",
     "assets": "Static assets",
     "analytics_engine": "Analytics Engine",
     "version_metadata": "Version metadata"

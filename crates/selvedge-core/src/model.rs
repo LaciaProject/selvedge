@@ -109,6 +109,12 @@ pub enum Binding {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         script_name: Option<String>,
     },
+    /// Dynamic Worker Loader (`env.LOADER.get(id, loaderFn)`).
+    WorkerLoader {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
 }
 
 /// Binding types Selvedge knows about but does not implement yet. An upload that
@@ -141,7 +147,8 @@ impl Binding {
             | Self::D1 { name, .. }
             | Self::Queue { name, .. }
             | Self::Assets { name }
-            | Self::Workflow { name, .. } => name,
+            | Self::Workflow { name, .. }
+            | Self::WorkerLoader { name, .. } => name,
         }
     }
 
@@ -176,6 +183,131 @@ pub struct ScriptMetadata {
     /// Keep the current version's assets.
     #[serde(default)]
     pub keep_assets: bool,
+    /// Durable Object migrations (`new_classes`, `new_sqlite_classes`,
+    /// `renamed_classes`, `deleted_classes`), either a single step object,
+    /// `{ "steps": [...] }`, or an array of steps.
+    #[serde(default)]
+    pub migrations: Option<Value>,
+    /// Named exports declared by the script (e.g. `WorkerEntrypoint` and
+    /// unbound `DurableObject` classes reachable via `ctx.exports`).
+    #[serde(default)]
+    pub exports: std::collections::BTreeMap<String, Value>,
+    /// Optional container declarations carrying `class_name`.
+    #[serde(default)]
+    pub containers: Vec<Value>,
+}
+
+/// Returns whether `name` is a valid JavaScript class identifier for a Durable Object.
+pub fn valid_class_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && name.len() <= 128
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+impl ScriptMetadata {
+    /// Computes the set of Durable Object class names hosted by this script
+    /// from the previously deployed classes plus this upload's `migrations`,
+    /// `exports` (`type: "durable-object"` / `"durable_object"`), and
+    /// `containers` metadata.
+    pub fn resolve_do_classes(&self, previous: &[String]) -> Result<Vec<String>, String> {
+        let mut classes: std::collections::BTreeSet<String> = previous.iter().cloned().collect();
+        if let Some(m) = &self.migrations {
+            apply_migration_value(&mut classes, m)?;
+        }
+        for (class_name, spec) in &self.exports {
+            let is_do = spec
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| matches!(t, "durable-object" | "durable_object"));
+            if is_do {
+                if !valid_class_name(class_name) {
+                    return Err(format!("invalid Durable Object class name `{class_name}` in exports"));
+                }
+                classes.insert(class_name.clone());
+            }
+        }
+        for c in &self.containers {
+            if let Some(class_name) = c.get("class_name").and_then(Value::as_str) {
+                if !valid_class_name(class_name) {
+                    return Err(format!("invalid Durable Object class name `{class_name}` in containers"));
+                }
+                classes.insert(class_name.to_owned());
+            }
+        }
+        Ok(classes.into_iter().collect())
+    }
+}
+
+fn apply_migration_value(
+    classes: &mut std::collections::BTreeSet<String>,
+    value: &Value,
+) -> Result<(), String> {
+    match value {
+        Value::Null => Ok(()),
+        Value::Array(steps) => {
+            for step in steps {
+                apply_migration_step(classes, step)?;
+            }
+            Ok(())
+        }
+        Value::Object(obj) => {
+            if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
+                for step in steps {
+                    apply_migration_step(classes, step)?;
+                }
+                Ok(())
+            } else {
+                apply_migration_step(classes, value)
+            }
+        }
+        _ => Err("`migrations` must be an object or array".to_owned()),
+    }
+}
+
+fn apply_migration_step(
+    classes: &mut std::collections::BTreeSet<String>,
+    step: &Value,
+) -> Result<(), String> {
+    let Some(obj) = step.as_object() else {
+        return Err("each migration step must be an object".to_owned());
+    };
+    for key in ["new_classes", "new_sqlite_classes"] {
+        if let Some(list) = obj.get(key).and_then(Value::as_array) {
+            for item in list {
+                let Some(name) = item.as_str() else {
+                    return Err(format!("`{key}` entries must be strings"));
+                };
+                if !valid_class_name(name) {
+                    return Err(format!("invalid Durable Object class name `{name}` in `{key}`"));
+                }
+                classes.insert(name.to_owned());
+            }
+        }
+    }
+    if let Some(list) = obj.get("renamed_classes").and_then(Value::as_array) {
+        for item in list {
+            let from = item.get("from").and_then(Value::as_str);
+            let to = item.get("to").and_then(Value::as_str);
+            let (Some(from), Some(to)) = (from, to) else {
+                return Err("`renamed_classes` entries must have `from` and `to`".to_owned());
+            };
+            if !valid_class_name(to) {
+                return Err(format!("invalid Durable Object class name `{to}` in `renamed_classes`"));
+            }
+            classes.remove(from);
+            classes.insert(to.to_owned());
+        }
+    }
+    if let Some(list) = obj.get("deleted_classes").and_then(Value::as_array) {
+        for item in list {
+            if let Some(name) = item.as_str() {
+                classes.remove(name);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -235,6 +367,13 @@ pub struct BundleScript {
     /// gets (0-100). This script is the version with the larger share.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canary: Option<Box<Canary>>,
+    /// Durable Object classes hosted by this script (including unbound classes
+    /// declared via `exports`, `migrations`, or `containers` metadata).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub do_classes: Vec<String>,
+    /// Whether this script declares `exports` (enables `ctx.exports` in workerd).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_exports: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -263,6 +402,11 @@ mod tests {
         assert!(matches!(d1, Binding::D1 { .. }));
         let q = Binding::parse(&json!({"type": "queue", "name": "Q", "queue_name": "jobs"})).unwrap();
         assert!(matches!(q, Binding::Queue { .. }));
+        let wl = Binding::parse(&json!({"type": "worker_loader", "name": "LOADER"})).unwrap();
+        assert_eq!(wl, Binding::WorkerLoader { name: "LOADER".into(), id: None });
+        let wl_id =
+            Binding::parse(&json!({"type": "worker_loader", "name": "LOADER", "id": "shared"})).unwrap();
+        assert_eq!(wl_id, Binding::WorkerLoader { name: "LOADER".into(), id: Some("shared".into()) });
         let err = Binding::parse(&json!({"type": "vectorize", "name": "V", "index_name": "x"})).unwrap_err();
         assert!(err.contains("not supported"));
         let err =
@@ -285,5 +429,32 @@ mod tests {
         );
         assert_eq!(ModuleKind::from_content_type("application/source-map").unwrap(), None);
         assert!(ModuleKind::from_content_type("image/png").is_err());
+    }
+
+    #[test]
+    fn resolves_unbound_do_classes_from_migrations_exports_and_containers() {
+        let meta: ScriptMetadata = serde_json::from_value(json!({
+            "main_module": "worker.js",
+            "migrations": {
+                "steps": [
+                    { "new_sqlite_classes": ["OldDO", "TempDO"] },
+                    { "renamed_classes": [{ "from": "OldDO", "to": "RenamedDO" }], "deleted_classes": ["TempDO"] }
+                ]
+            },
+            "exports": {
+                "WorkspaceProxy": { "type": "worker" },
+                "WorkspaceContainerBasicDO": { "type": "durable-object", "storage": "sqlite", "container": "basic" },
+                "PluginBuilderDO": { "type": "durable_object", "storage": "sqlite" }
+            },
+            "containers": [
+                { "name": "extra", "class_name": "ContainerOnlyDO" }
+            ]
+        }))
+        .unwrap();
+        let classes = meta.resolve_do_classes(&["PrevDO".into()]).unwrap();
+        assert_eq!(
+            classes,
+            vec!["ContainerOnlyDO", "PluginBuilderDO", "PrevDO", "RenamedDO", "WorkspaceContainerBasicDO"]
+        );
     }
 }

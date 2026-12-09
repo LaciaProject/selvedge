@@ -276,8 +276,9 @@ pub fn render(bundle: &AccountBundle, opts: &RenderOptions, modules: &dyn Module
         })
         .collect();
 
-    // Durable Object classes, keyed by (script, class), from every binding that
-    // names one. A class is hosted by the script that defines it.
+    // Durable Object classes, keyed by (script, class), from every binding,
+    // script-level unbound DO declaration (`exports` / `migrations`), and
+    // container application. A class is hosted by the script that defines it.
     let mut do_classes: BTreeSet<(String, String)> = BTreeSet::new();
     for script in &bundle.scripts {
         for b in &script.bindings {
@@ -287,6 +288,21 @@ pub fn render(bundle: &AccountBundle, opts: &RenderOptions, modules: &dyn Module
                     do_classes.insert((host, class_name.clone()));
                 }
             }
+        }
+        if targets.get(script.name.as_str()).is_some_and(|t| t.starts_with("w-")) {
+            for class_name in &script.do_classes {
+                do_classes.insert((script.name.clone(), class_name.clone()));
+            }
+            if let Some(canary) = &script.canary {
+                for class_name in &canary.script.do_classes {
+                    do_classes.insert((script.name.clone(), class_name.clone()));
+                }
+            }
+        }
+    }
+    for c in &bundle.containers {
+        if targets.get(c.script_name.as_str()).is_some_and(|t| t.starts_with("w-")) {
+            do_classes.insert((c.script_name.clone(), c.class_name.clone()));
         }
     }
 
@@ -624,8 +640,15 @@ pub fn render(bundle: &AccountBundle, opts: &RenderOptions, modules: &dyn Module
             "  extensions = [(modules = [(name = \"miniflare:zod\", esModule = embed \"m/selvedge-zod.js\")])],\n",
         );
     }
-    let experimental = opts.cluster.is_some() && (!do_classes.is_empty() || d1 || !wfs.is_empty());
-    if experimental {
+    let has_worker_loader = bundle.scripts.iter().any(|s| {
+        s.bindings.iter().any(|b| matches!(b, Binding::WorkerLoader { .. }))
+            || s.canary
+                .as_ref()
+                .is_some_and(|c| c.script.bindings.iter().any(|b| matches!(b, Binding::WorkerLoader { .. })))
+    });
+    let cluster_enabled = opts.cluster.is_some() && (!do_classes.is_empty() || d1 || !wfs.is_empty());
+    let experimental = cluster_enabled || has_worker_loader;
+    if cluster_enabled {
         let c = opts.cluster.as_ref().expect("checked above");
         let mut fields = vec![
             format!("bucket = {}", quote(&c.bucket)),
@@ -757,6 +780,10 @@ fn render_worker(
                     format!("service = {}", quote(MISSING_SERVICE))
                 }
             }
+            Binding::WorkerLoader { id, .. } => match id.as_deref().filter(|s| !s.is_empty()) {
+                Some(loader_id) => format!("workerLoader = (id = {})", quote(loader_id)),
+                None => "workerLoader = ()".to_owned(),
+            },
             Binding::DurableObjectNamespace { class_name, script_name, .. } => {
                 let host = script_name.clone().unwrap_or_else(|| script.name.clone());
                 if !targets.get(host.as_str()).is_some_and(|t| t.starts_with("w-")) {
@@ -776,21 +803,30 @@ fn render_worker(
     }
 
     let date = capped_date(&script.compatibility_date, &opts.max_compatibility_date);
+    let hosted: Vec<_> = do_classes.iter().filter(|(s, _)| *s == script.name).collect();
+
+    // Experimental flags are refused on upload; versions stored before that
+    // lose them here. Enable `enable_ctx_exports` when the script declares
+    // `exports` or unbound Durable Objects unless explicitly disabled.
+    let mut compat_flags: Vec<&str> = script
+        .compatibility_flags
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !crate::is_experimental_flag(f))
+        .collect();
+    if (script.has_exports || !script.do_classes.is_empty())
+        && date.as_str() < "2025-11-17"
+        && !compat_flags.iter().any(|f| *f == "enable_ctx_exports" || *f == "no_enable_ctx_exports")
+    {
+        compat_flags.push("enable_ctx_exports");
+    }
 
     let mut fields = vec![
         format!("modules = [{}]", module_cfg.join(", ")),
         format!("compatibilityDate = {}", quote(&date)),
-        // Experimental flags are refused on upload; versions stored before that
-        // lose them here.
         format!(
             "compatibilityFlags = [{}]",
-            script
-                .compatibility_flags
-                .iter()
-                .filter(|f| !crate::is_experimental_flag(f))
-                .map(|f| quote(f))
-                .collect::<Vec<_>>()
-                .join(", ")
+            compat_flags.into_iter().map(quote).collect::<Vec<_>>().join(", ")
         ),
         format!("bindings = [{}]", bindings.join(", ")),
         "globalOutbound = \"internet\"".to_owned(),
@@ -801,7 +837,6 @@ fn render_worker(
             quote(&serde_json::json!({ "script": script.name }).to_string())
         ),
     ];
-    let hosted: Vec<_> = do_classes.iter().filter(|(s, _)| *s == script.name).collect();
     if !hosted.is_empty() {
         let image_of = |class: &str| {
             opts.containers.as_ref()?;
@@ -897,6 +932,8 @@ mod tests {
                 ],
                 assets: None,
                 canary: None,
+                do_classes: vec![],
+                has_exports: false,
             }],
             d1_databases: vec![],
             workflows: vec![],
@@ -953,6 +990,8 @@ mod tests {
                 }],
                 assets: None,
                 canary: None,
+                do_classes: vec![],
+                has_exports: false,
             }],
             d1_databases: vec![],
             workflows: vec![],
@@ -1004,6 +1043,8 @@ mod tests {
             }],
             assets: None,
             canary: None,
+            do_classes: vec![],
+            has_exports: false,
         };
         let bundle = AccountBundle {
             account_id: account.clone(),
@@ -1048,5 +1089,74 @@ mod tests {
         opts.containers = None;
         let text = std::fs::read_to_string(render(&bundle, &opts, &src).unwrap().config_path).unwrap();
         assert!(!text.contains("containerEngine") && !text.contains("imageName"));
+    }
+
+    #[test]
+    fn renders_worker_loader_exports_and_unbound_container_do() {
+        use selvedge_core::ContainerDef;
+        let dir = tempfile::tempdir().unwrap();
+        let account: selvedge_core::AccountId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+        let bundle = AccountBundle {
+            account_id: account.clone(),
+            generation: 1,
+            scripts: vec![BundleScript {
+                name: "weft".into(),
+                version_id: selvedge_core::new_version_id(),
+                main_module: "worker.js".into(),
+                compatibility_date: "2026-07-30".into(),
+                compatibility_flags: vec!["nodejs_compat".into()],
+                modules: vec![Module {
+                    name: "worker.js".into(),
+                    kind: ModuleKind::EsModule,
+                    sha256: "aa".into(),
+                }],
+                bindings: vec![
+                    Binding::WorkerLoader { name: "LOADER".into(), id: None },
+                    Binding::WorkerLoader { name: "SHARED".into(), id: Some("pool-1".into()) },
+                ],
+                assets: None,
+                canary: None,
+                do_classes: vec!["WorkspaceContainerBasicDO".into()],
+                has_exports: true,
+            }],
+            d1_databases: vec![],
+            workflows: vec![],
+            containers: vec![ContainerDef {
+                script_name: "weft".into(),
+                class_name: "WorkspaceContainerBasicDO".into(),
+                image: "registry.test/acct/ws@sha256:01".into(),
+            }],
+        };
+        let opts = RenderOptions {
+            dir: dir.path().join("g1"),
+            socket_dir: dir.path().join("s"),
+            binding_socket: dir.path().join("b.sock"),
+            max_compatibility_date: "2026-11-29".into(),
+            do_storage_dir: dir.path().join("do"),
+            cluster: None,
+            containers: Some(ContainerOptions {
+                socket: "/run/s/d.sock".into(),
+                interceptor_image: "selvedge/container-egress".into(),
+                session: "sess-1".into(),
+            }),
+        };
+        let src = |sha: &str| Ok(format!("// {sha}").into_bytes());
+        let rendered = render(&bundle, &opts, &src).unwrap();
+        assert!(rendered.experimental);
+        let text = std::fs::read_to_string(&rendered.config_path).unwrap();
+        assert!(text.contains("(name = \"LOADER\", workerLoader = ())"), "{text}");
+        assert!(text.contains("(name = \"SHARED\", workerLoader = (id = \"pool-1\"))"), "{text}");
+        // 2026-07-30 already has ctx.exports enabled by default (since 2025-11-17).
+        assert!(!text.contains("\"enable_ctx_exports\""), "{text}");
+        assert!(text.contains("className = \"WorkspaceContainerBasicDO\""), "{text}");
+        assert!(text.contains("container = (imageName = \"registry.test/acct/ws@sha256:01\")"), "{text}");
+
+        // Older compatibility date with exports gets `enable_ctx_exports` injected.
+        let mut legacy = bundle.clone();
+        legacy.scripts[0].compatibility_date = "2025-01-01".into();
+        let mut opts2 = opts.clone();
+        opts2.dir = dir.path().join("g2");
+        let text2 = std::fs::read_to_string(render(&legacy, &opts2, &src).unwrap().config_path).unwrap();
+        assert!(text2.contains("\"enable_ctx_exports\""), "{text2}");
     }
 }

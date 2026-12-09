@@ -392,11 +392,13 @@ export type NewAccessServiceToken = AccessServiceToken & {
 
 export type AccessJwk = {
   kty: string;
-  crv: string;
+  crv?: string;
   alg: string;
   use: string;
   kid: string;
-  x: string;
+  x?: string;
+  n?: string;
+  e?: string;
 };
 
 export type AccessEvalOutcome =

@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "selvedge"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2048,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "selvedge-bench"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "selvedge-core"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "selvedge-server"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2122,7 +2122,7 @@ dependencies = [
 
 [[package]]
 name = "selvedge-store"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "selvedge-workerd"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "hex",

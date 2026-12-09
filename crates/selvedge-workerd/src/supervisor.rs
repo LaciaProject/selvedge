@@ -119,10 +119,15 @@ impl WorkerdProcess {
         self.socket(crate::render::HEALTH_SERVICE)
     }
 
-    /// Asks workerd to drain (SIGTERM), then kills it after `grace`. In cluster
-    /// mode a drain deregisters the instance so peers take its objects at once.
+    /// Asks workerd to drain (SIGTERM), then kills it after `grace`. When
+    /// `grace` is zero (e.g. a hung or fenced process), kills it immediately
+    /// without giving it time to serve further requests. In cluster mode a
+    /// drain deregisters the instance so peers take its objects at once.
     /// Answers whether the process is known to have exited.
     pub async fn stop(mut self, grace: Duration) -> bool {
+        if grace.is_zero() {
+            return self.child.kill().await.is_ok();
+        }
         // Signalled directly: the image has no `kill` program, and a SIGTERM
         // that never arrives leaves the process to be killed after `grace`,
         // without handing off its Durable Objects.

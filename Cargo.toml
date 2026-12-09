@@ -70,6 +70,14 @@ sha1 = "0.10"
 ring = "0.17"
 rsa = { version = "0.9", default-features = false, features = ["std"] }
 
+# Pure-Rust 2048-bit RSA keygen (Access RS256) takes >10s unoptimized;
+# optimize its big-integer path in dev/test builds so e2e & tests stay fast.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -61,6 +61,8 @@ function BindingTarget({ b }: { b: Binding }) {
       return <Link href={`${base}/workers/${encodeURIComponent(s("service") ?? "")}`}>{s("service")}</Link>;
     case "workflow":
       return <Link href={`${base}/workflows/${encodeURIComponent(s("workflow_name") ?? "")}`}>{s("workflow_name")}</Link>;
+    case "worker_loader":
+      return <Mono className="text-kumo-subtle">{s("id") ?? "—"}</Mono>;
     default: {
       const rest = Object.fromEntries(Object.entries(b).filter(([k]) => k !== "name" && k !== "type"));
       return <Mono className="text-kumo-subtle">{Object.keys(rest).length ? JSON.stringify(rest) : ""}</Mono>;

@@ -291,6 +291,7 @@ pub struct GatewayServiceToken {
 #[derive(Debug, Clone)]
 pub struct SigningKeyRow {
     pub kid: String,
+    pub alg: String,
     pub pkcs8_sealed: Vec<u8>,
     pub public_key: Vec<u8>,
     pub active: bool,
@@ -462,7 +463,7 @@ impl Db {
         let client = self.client().await?;
         let rows = client
             .query(
-                "SELECT kid, pkcs8_sealed, public_key, active, created_at
+                "SELECT kid, alg, pkcs8_sealed, public_key, active, created_at
                  FROM access_signing_keys
                  WHERE active = TRUE
                  ORDER BY created_at DESC",
@@ -473,22 +474,29 @@ impl Db {
             .into_iter()
             .map(|r| SigningKeyRow {
                 kid: r.get(0),
-                pkcs8_sealed: r.get(1),
-                public_key: r.get(2),
-                active: r.get(3),
-                created_at: rfc3339(r.get(4)),
+                alg: r.get(1),
+                pkcs8_sealed: r.get(2),
+                public_key: r.get(3),
+                active: r.get(4),
+                created_at: rfc3339(r.get(5)),
             })
             .collect())
     }
 
-    pub async fn insert_access_key(&self, kid: &str, pkcs8_sealed: &[u8], public_key: &[u8]) -> Result<()> {
+    pub async fn insert_access_key(
+        &self,
+        kid: &str,
+        alg: &str,
+        pkcs8_sealed: &[u8],
+        public_key: &[u8],
+    ) -> Result<()> {
         let client = self.client().await?;
         client
             .execute(
-                "INSERT INTO access_signing_keys (kid, pkcs8_sealed, public_key, active)
-                 VALUES ($1, $2, $3, TRUE)
+                "INSERT INTO access_signing_keys (kid, alg, pkcs8_sealed, public_key, active)
+                 VALUES ($1, $2, $3, $4, TRUE)
                  ON CONFLICT (kid) DO NOTHING",
-                &[&kid, &pkcs8_sealed, &public_key],
+                &[&kid, &alg, &pkcs8_sealed, &public_key],
             )
             .await?;
         Ok(())
@@ -496,14 +504,20 @@ impl Db {
 
     /// Inserts a new active signing key and keeps at most the 2 newest active keys
     /// so existing sessions continue verifying seamlessly during rotation overlap.
-    pub async fn rotate_access_key(&self, kid: &str, pkcs8_sealed: &[u8], public_key: &[u8]) -> Result<()> {
+    pub async fn rotate_access_key(
+        &self,
+        kid: &str,
+        alg: &str,
+        pkcs8_sealed: &[u8],
+        public_key: &[u8],
+    ) -> Result<()> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         tx.execute(
-            "INSERT INTO access_signing_keys (kid, pkcs8_sealed, public_key, active)
-             VALUES ($1, $2, $3, TRUE)
+            "INSERT INTO access_signing_keys (kid, alg, pkcs8_sealed, public_key, active)
+             VALUES ($1, $2, $3, $4, TRUE)
              ON CONFLICT (kid) DO NOTHING",
-            &[&kid, &pkcs8_sealed, &public_key],
+            &[&kid, &alg, &pkcs8_sealed, &public_key],
         )
         .await?;
         tx.execute(

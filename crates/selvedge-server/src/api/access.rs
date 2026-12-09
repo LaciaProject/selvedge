@@ -18,8 +18,8 @@ use serde_json::json;
 
 use super::{Caller, JsonBody, State, account_access};
 use crate::access::{
-    EvalContext, UserIdentity, evaluate_app, idp_secret_aad, public_jwks, rotate_signing_key,
-    validate_idp_config, validate_rules,
+    EvalContext, SigningAlg, UserIdentity, evaluate_app, idp_secret_aad, public_jwks,
+    rotate_signing_key_with_alg, validate_idp_config, validate_rules,
 };
 use crate::error::{ApiError, ApiResult, ok};
 
@@ -854,15 +854,31 @@ async fn get_certs(
     Ok(ok(json!({ "keys": keys })))
 }
 
+#[derive(Deserialize, Default)]
+struct RotateKeysBody {
+    #[serde(default)]
+    alg: Option<String>,
+}
+
 async fn rotate_keys(
     AxState(state): AxState<State>,
     caller: Caller,
     Path(account): Path<String>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Response> {
     let _ = account_access(&state, &caller, &account).await?;
-    let active = rotate_signing_key(&state.db, &state.secrets).await?;
+    let req: RotateKeysBody = if body.is_empty() {
+        RotateKeysBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))?
+    };
+    let alg = match req.alg.as_deref() {
+        Some(a) => SigningAlg::parse(a).map_err(|e| ApiError::bad_request(e.to_string()))?,
+        None => SigningAlg::Rs256,
+    };
+    let active = rotate_signing_key_with_alg(&state.db, &state.secrets, alg).await?;
     let keys = public_jwks(&state.db, &state.secrets).await?;
-    Ok(ok(json!({ "rotated_kid": active.kid, "keys": keys })))
+    Ok(ok(json!({ "rotated_kid": active.kid, "alg": active.alg.as_str(), "keys": keys })))
 }
 
 // ---- Access Authentication Logs (RFC 0010) ----

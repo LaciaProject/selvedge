@@ -43,6 +43,18 @@ const MAX_SKEW_SECS: i64 = 15 * 60;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(120);
 /// How many times `retire` rereads a lease record that changed under it.
 const EXPIRE_ATTEMPTS: usize = 5;
+/// Maximum proven skew between a workerd process's clock (`x-amz-date`) and
+/// the object store's `Date` header before the agent fences the process.
+/// workerd's cluster lease is 20 s, so > 5 s of proven skew is unsafe while
+/// still leaving ample room for 1 s HTTP Date granularity.
+const MAX_CLUSTER_CLOCK_SKEW_SECS: i64 = 5;
+/// A live lease renewal must still expire at least this far in the future
+/// according to the object store's clock; otherwise forwarding it would let
+/// peers claim the process's Durable Objects while it is still serving reads.
+const MIN_LEASE_HEADROOM_MS: u64 = 5_000;
+/// How long an observed upstream `Date` header stays fresh for validating
+/// subsequent lease writes.
+const BUCKET_CLOCK_TTL: Duration = Duration::from_secs(60);
 
 /// The real object store.
 #[derive(Clone, Debug)]
@@ -81,6 +93,22 @@ struct NodeRecord {
     node: String,
     /// workerd's random id for the process that wrote it.
     instance: u64,
+    /// Lease expiration timestamp in Unix milliseconds.
+    expires_ms: u64,
+}
+
+/// Last observed object store wall-clock time, anchored to a monotonic instant.
+#[derive(Clone, Copy, Debug)]
+struct BucketClock {
+    bucket_ms: u64,
+    observed_at: std::time::Instant,
+}
+
+impl BucketClock {
+    fn estimated_now_ms(self) -> Option<u64> {
+        let elapsed = self.observed_at.elapsed();
+        (elapsed <= BUCKET_CLOCK_TTL).then(|| self.bucket_ms.saturating_add(elapsed.as_millis() as u64))
+    }
 }
 
 /// A registered workerd process.
@@ -91,6 +119,38 @@ struct Process {
     in_flight: tokio::sync::watch::Sender<usize>,
     /// The last lease record it wrote.
     node: Mutex<Option<NodeRecord>>,
+    /// Set to `Some(reason)` when the proxy fences this process (e.g. clock
+    /// skew against the bucket) so the agent kills it before its lease lapses.
+    fenced: tokio::sync::watch::Sender<Option<String>>,
+}
+
+impl Process {
+    fn is_fenced(&self) -> bool {
+        self.fenced.borrow().is_some()
+    }
+
+    /// Marks the process fenced and wakes any watcher. Returns `true` on the
+    /// first transition.
+    fn fence(&self, reason: String) -> bool {
+        let mut first = false;
+        self.fenced.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(reason);
+                first = true;
+                true
+            } else {
+                false
+            }
+        });
+        first
+    }
+}
+
+/// An authenticated and authorized request from a workerd process.
+struct CheckedRequest {
+    canonical_path: String,
+    process: Arc<Process>,
+    req_workerd_secs: i64,
 }
 
 /// Counts a request in flight for as long as it lives.
@@ -116,6 +176,8 @@ pub struct S3Proxy {
     prefix: String,
     /// Registered processes, by access key id.
     processes: Mutex<HashMap<String, Arc<Process>>>,
+    /// Latest wall-clock time reported by the upstream object store's `Date` header.
+    bucket_clock: Mutex<Option<BucketClock>>,
     http: reqwest::Client,
 }
 
@@ -139,10 +201,40 @@ fn lease_record(own: &str, key: &str, body: &[u8]) -> Option<NodeRecord> {
         return None;
     }
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    if v.get("node")?.as_str()? != node || v.get("expires_ms")?.as_u64()? == 0 {
+    let expires_ms = v.get("expires_ms")?.as_u64()?;
+    if v.get("node")?.as_str()? != node || expires_ms == 0 {
         return None;
     }
-    Some(NodeRecord { key: key.to_owned(), node: node.to_owned(), instance: v.get("instance")?.as_u64()? })
+    Some(NodeRecord {
+        key: key.to_owned(),
+        node: node.to_owned(),
+        instance: v.get("instance")?.as_u64()?,
+        expires_ms,
+    })
+}
+
+/// Parses an HTTP `Date` header (RFC 7231 IMF-fixdate / RFC 2822) into Unix
+/// timestamp seconds.
+fn parse_http_date(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc2822(value.trim()).ok().map(|dt| dt.timestamp())
+}
+
+/// Lower bound on the clock skew between a workerd process and the object store,
+/// in seconds, accounting for the monotonic round-trip duration `rtt_secs` and
+/// 1-second HTTP `Date` header granularity:
+/// - Positive: workerd's clock is proven behind the bucket by at least this many seconds.
+/// - Negative: workerd's clock is proven ahead of the bucket by at least this many seconds.
+/// - Zero: the bucket's `Date` is consistent with `[req_workerd_secs - 1, req_workerd_secs + rtt_secs + 1]`.
+fn proven_clock_skew(req_workerd_secs: i64, rtt_secs: i64, bucket_secs: i64) -> i64 {
+    let earliest = req_workerd_secs.saturating_sub(1);
+    let latest = req_workerd_secs.saturating_add(rtt_secs.max(0)).saturating_add(1);
+    if bucket_secs > latest {
+        bucket_secs.saturating_sub(latest)
+    } else if bucket_secs < earliest {
+        bucket_secs.saturating_sub(earliest)
+    } else {
+        0
+    }
 }
 
 /// `record` with its lease given up, as workerd writes it when it leaves the
@@ -185,6 +277,7 @@ impl S3Proxy {
             bucket,
             prefix,
             processes: Mutex::new(HashMap::new()),
+            bucket_clock: Mutex::new(None),
             http,
         }))
     }
@@ -204,9 +297,18 @@ impl S3Proxy {
             secret: secret_access_key.clone(),
             in_flight: tokio::sync::watch::Sender::new(0),
             node: Mutex::new(None),
+            fenced: tokio::sync::watch::Sender::new(None),
         };
         self.processes.lock().expect("poisoned").insert(access_key_id.clone(), Arc::new(process));
         Credentials { access_key_id, secret_access_key }
+    }
+
+    /// Subscribes to fence notifications for a registered workerd process.
+    pub fn subscribe_fence(
+        &self,
+        access_key_id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        self.processes.lock().expect("poisoned").get(access_key_id).map(|p| p.fenced.subscribe())
     }
 
     /// Ends a process's credentials, leaving its lease alone: for a process
@@ -291,7 +393,7 @@ impl S3Proxy {
     }
 
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
-        let (path, process) = match self.check(&req) {
+        let CheckedRequest { canonical_path: path, process, req_workerd_secs } = match self.check(&req) {
             Ok(ok) => ok,
             Err((status, code, msg)) => {
                 tracing::warn!(method = %req.method(), path = %req.uri().path(), %code, msg, "S3 proxy refused a request");
@@ -303,13 +405,41 @@ impl S3Proxy {
             Ok(b) => b.to_bytes(),
             Err(_) => return s3_error(StatusCode::PAYLOAD_TOO_LARGE, "EntityTooLarge", "object too large"),
         };
+        // Once fenced (e.g. clock skew against the bucket), refuse any mutating
+        // S3 request immediately so the process cannot publish an expired lease
+        // or race with peers while the agent terminates it.
+        if process.is_fenced() && !matches!(parts.method, Method::GET | Method::HEAD) {
+            return s3_error(
+                StatusCode::FORBIDDEN,
+                "RequestTimeTooSkewed",
+                "process fenced due to clock skew against the object store",
+            );
+        }
+        // Guard live lease renewals BEFORE forwarding to the store: never let a
+        // clock-behind process overwrite a valid lease with a backwards or
+        // already-expired `expires_ms` (which would let peers steal its Durable
+        // Objects while it is still live and serving local reads).
+        if parts.method == Method::PUT
+            && let Err(reason) = self.validate_lease_put(&process, &path, &body)
+        {
+            if process.fence(reason.clone()) {
+                tracing::warn!(account = %process.account, %reason, "fencing account process: refusing poisoned cluster lease");
+            }
+            return s3_error(StatusCode::FORBIDDEN, "RequestTimeTooSkewed", &reason);
+        }
         // Counted until the store answers, and carried on if the client goes
         // away meanwhile, so that `retire` knows when nothing of a process's
         // can land any more.
         let in_flight = InFlight::new(process);
         let me = self.clone();
+        let started = std::time::Instant::now();
         let forwarded = tokio::spawn(async move {
             let response = me.forward(&parts, body.clone(), &path).await;
+            if let Some(date) = response.headers().get(http::header::DATE).and_then(|v| v.to_str().ok())
+                && let Some(bucket_secs) = parse_http_date(date)
+            {
+                me.observe_bucket_date(&in_flight.0, req_workerd_secs, started.elapsed(), bucket_secs);
+            }
             if parts.method == Method::PUT && response.status().is_success() {
                 me.note_lease(&in_flight.0, &path, &body);
             }
@@ -319,6 +449,58 @@ impl S3Proxy {
         forwarded.await.unwrap_or_else(|_| {
             s3_error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "the proxy failed the request")
         })
+    }
+
+    /// Rejects a live lease renewal that would shorten this process's existing
+    /// lease or publish an expiry that is already expired / too close to expiry
+    /// relative to the object store's clock.
+    fn validate_lease_put(&self, process: &Process, canonical_path: &str, body: &[u8]) -> Result<(), String> {
+        let Ok(decoded) = percent_decode_str(canonical_path).decode_utf8() else { return Ok(()) };
+        let Some(key) = decoded.strip_prefix(&format!("/{}/", self.bucket)) else { return Ok(()) };
+        let Some(candidate) = lease_record(&self.account_prefix(&process.account), key, body) else {
+            return Ok(());
+        };
+        if let Some(prev) = process.node.lock().expect("poisoned").as_ref()
+            && prev.node == candidate.node
+            && prev.instance == candidate.instance
+            && candidate.expires_ms < prev.expires_ms
+        {
+            return Err(format!(
+                "clock off from the bucket: lease expires_ms moved backwards from {} to {}",
+                prev.expires_ms, candidate.expires_ms
+            ));
+        }
+        let est_bucket_ms =
+            self.bucket_clock.lock().expect("poisoned").and_then(BucketClock::estimated_now_ms);
+        if let Some(now_ms) = est_bucket_ms
+            && candidate.expires_ms <= now_ms.saturating_add(MIN_LEASE_HEADROOM_MS)
+        {
+            return Err(format!(
+                "clock off from the bucket's: lease expires_ms ({}) is not ahead of bucket time ({now_ms})",
+                candidate.expires_ms
+            ));
+        }
+        Ok(())
+    }
+
+    /// Records the upstream object store's `Date` header and fences `process`
+    /// if its clock (`x-amz-date`) is proven skewed beyond the safe threshold.
+    fn observe_bucket_date(&self, process: &Process, req_workerd_secs: i64, rtt: Duration, bucket_secs: i64) {
+        if let Ok(bucket_ms) = u64::try_from(bucket_secs.saturating_mul(1000)) {
+            *self.bucket_clock.lock().expect("poisoned") =
+                Some(BucketClock { bucket_ms, observed_at: std::time::Instant::now() });
+        }
+        let skew = proven_clock_skew(req_workerd_secs, rtt.as_secs() as i64, bucket_secs);
+        if skew.abs() > MAX_CLUSTER_CLOCK_SKEW_SECS {
+            let reason = format!("clock off from the bucket's by {skew}s");
+            if process.fence(reason.clone()) {
+                tracing::warn!(
+                    account = %process.account,
+                    skew_secs = skew,
+                    "fencing account process: {reason}"
+                );
+            }
+        }
     }
 
     /// Notes the lease record a process wrote to `canonical_path`, if that
@@ -331,12 +513,12 @@ impl S3Proxy {
         }
     }
 
-    /// Authenticates and authorizes a request. Returns its canonical path and
-    /// the process that sent it.
+    /// Authenticates and authorizes a request. Returns its canonical path, the
+    /// process that sent it, and the request's `x-amz-date` timestamp in Unix seconds.
     fn check(
         &self,
         req: &Request<Incoming>,
-    ) -> Result<(String, Arc<Process>), (StatusCode, &'static str, &'static str)> {
+    ) -> Result<CheckedRequest, (StatusCode, &'static str, &'static str)> {
         let denied = (StatusCode::FORBIDDEN, "AccessDenied", "Access Denied");
         let h = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
         let auth = h("authorization").and_then(parse_authorization).ok_or((
@@ -351,7 +533,10 @@ impl S3Proxy {
         ))?;
         let amz_date = h("x-amz-date").ok_or(denied)?;
         let now = chrono::Utc::now().timestamp();
-        if amz_date_secs(amz_date).is_none_or(|t| (t - now).abs() > MAX_SKEW_SECS) {
+        let Some(req_workerd_secs) = amz_date_secs(amz_date) else {
+            return Err((StatusCode::FORBIDDEN, "RequestTimeTooSkewed", "x-amz-date is invalid"));
+        };
+        if (req_workerd_secs - now).abs() > MAX_SKEW_SECS {
             return Err((StatusCode::FORBIDDEN, "RequestTimeTooSkewed", "x-amz-date is too far from now"));
         }
         let payload_hash = h("x-amz-content-sha256").ok_or(denied)?;
@@ -411,11 +596,19 @@ impl S3Proxy {
                         ]
                         .contains(&k.as_str())
                     });
-                if ok { Ok((canonical_path, process)) } else { Err(denied) }
+                if ok {
+                    Ok(CheckedRequest { canonical_path, process, req_workerd_secs })
+                } else {
+                    Err(denied)
+                }
             }
             Some(k) if k.starts_with(&own) => {
                 let allowed = [Method::GET, Method::HEAD, Method::PUT, Method::DELETE, Method::POST];
-                if allowed.contains(req.method()) { Ok((canonical_path, process)) } else { Err(denied) }
+                if allowed.contains(req.method()) {
+                    Ok(CheckedRequest { canonical_path, process, req_workerd_secs })
+                } else {
+                    Err(denied)
+                }
             }
             _ => Err(denied),
         }
@@ -554,7 +747,12 @@ mod tests {
         let seen = lease_record(OWN, "do/acct/v1/nodes/ab12.json", &record("ab12", 5)).unwrap();
         assert_eq!(
             seen,
-            NodeRecord { key: "do/acct/v1/nodes/ab12.json".into(), node: "ab12".into(), instance: 42 }
+            NodeRecord {
+                key: "do/acct/v1/nodes/ab12.json".into(),
+                node: "ab12".into(),
+                instance: 42,
+                expires_ms: 5,
+            }
         );
         // Not a lease record, another node's name, given up, or another layout.
         assert!(lease_record(OWN, "do/acct/v1/nodes/ab12.probe", &record("ab12", 5)).is_none());
@@ -579,5 +777,68 @@ mod tests {
         assert!(expired(&record("ab12", 0), &seen).is_none());
         let other = String::from_utf8(record("ab12", 9)).unwrap().replace("42", "43");
         assert!(expired(other.as_bytes(), &seen).is_none());
+    }
+
+    #[test]
+    fn http_date_and_proven_clock_skew() {
+        let ts = parse_http_date("Wed, 09 Dec 2026 08:34:13 GMT").expect("valid IMF-fixdate");
+        assert_eq!(ts, 1_796_805_253);
+        assert!(parse_http_date("not a date").is_none());
+
+        // Normal clock and slow network (10s RTT) both prove 0 skew.
+        assert_eq!(proven_clock_skew(1000, 0, 1000), 0);
+        assert_eq!(proven_clock_skew(1000, 0, 1001), 0);
+        assert_eq!(proven_clock_skew(1000, 10, 1008), 0);
+        // 30s behind the bucket: proven positive skew > threshold.
+        assert_eq!(proven_clock_skew(970, 0, 1000), 29);
+        assert!(proven_clock_skew(970, 0, 1000) > MAX_CLUSTER_CLOCK_SKEW_SECS);
+        // 30s ahead of the bucket: proven negative skew < -threshold.
+        assert_eq!(proven_clock_skew(1030, 0, 1000), -29);
+        assert!(proven_clock_skew(1030, 0, 1000).abs() > MAX_CLUSTER_CLOCK_SKEW_SECS);
+    }
+
+    #[test]
+    fn backwards_and_skewed_lease_puts_are_blocked_and_fence() {
+        let proxy = S3Proxy::new(
+            Upstream {
+                endpoint: "http://127.0.0.1:9".into(),
+                region: "us-east-1".into(),
+                access_key_id: "k".into(),
+                secret_access_key: "s".into(),
+                session_token: None,
+            },
+            "s3://b/do",
+        )
+        .unwrap();
+        let account: AccountId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+        let creds = proxy.register(&account);
+        let fence_rx = proxy.subscribe_fence(&creds.access_key_id).unwrap();
+        let process = proxy.processes.lock().unwrap().get(&creds.access_key_id).unwrap().clone();
+        let path = format!("/b/do/{account}/v1/nodes/n1.json");
+
+        // Initial lease with expires_ms = 200_000 is valid and recorded.
+        let r1 = record("n1", 200_000);
+        assert!(proxy.validate_lease_put(&process, &path, &r1).is_ok());
+        proxy.note_lease(&process, &path, &r1);
+        // Forward renewal succeeds.
+        let r2 = record("n1", 206_000);
+        assert!(proxy.validate_lease_put(&process, &path, &r2).is_ok());
+        proxy.note_lease(&process, &path, &r2);
+        // Backwards jump (clock-behind) is refused before reaching S3.
+        let r_back = record("n1", 176_000);
+        let err = proxy.validate_lease_put(&process, &path, &r_back).unwrap_err();
+        assert!(err.contains("moved backwards"), "unexpected err: {err}");
+        // Intentional drain (expires_ms = 0) is never blocked by lease validation.
+        let r_drain = record("n1", 0);
+        assert!(proxy.validate_lease_put(&process, &path, &r_drain).is_ok());
+
+        // Observing a 30s clock-behind bucket Date immediately fences the process
+        // and blocks any lease renewal that is already expired in bucket time.
+        assert!(fence_rx.borrow().is_none());
+        proxy.observe_bucket_date(&process, 970, Duration::from_millis(5), 1000);
+        assert!(fence_rx.borrow().as_deref().is_some_and(|r| r.contains("clock off from the bucket")));
+        let r_stale = record("n1", 990_000);
+        let err2 = proxy.validate_lease_put(&process, &path, &r_stale).unwrap_err();
+        assert!(err2.contains("not ahead of bucket time"), "unexpected err: {err2}");
     }
 }

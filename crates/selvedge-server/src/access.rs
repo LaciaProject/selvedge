@@ -1,6 +1,6 @@
-//! Selvedge Access v2 policy engine, Ed25519 JWT signing/verification,
-//! custom OAuth 2.0 / OIDC identity provider client, and gateway rule snapshot
-//! (RFC 0005, RFC 0009).
+//! Selvedge Access v2 policy engine, RS256 / Ed25519 JWT signing and
+//! verification, custom OAuth 2.0 / OIDC identity provider client, and
+//! gateway rule snapshot (RFC 0005, RFC 0009, RFC 0012).
 
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,7 +9,12 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ring::rand::SystemRandom;
-use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use ring::signature::{
+    ED25519, Ed25519KeyPair, KeyPair, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair,
+    RsaPublicKeyComponents, UnparsedPublicKey,
+};
+use rsa::pkcs8::EncodePrivateKey;
+use rsa::traits::PublicKeyParts;
 use selvedge_store::access::{
     AccessApp, AccessGroup, AccessPolicy, AccessRule, GatewayServiceToken, IdentityProviderSecret, IdpConfig,
     IdpType, PolicyDecision, split_domain,
@@ -27,62 +32,188 @@ pub fn idp_secret_aad(account_id: &str, idp_id: &str) -> String {
     format!("selvedge-access-idp-secret/{account_id}/{idp_id}")
 }
 
-/// Public Ed25519 JWK served at `/cdn-cgi/access/certs` and synced to gateways.
+/// JWT signing algorithm supported by Selvedge Access.
+/// New keys default to `RS256` (Cloudflare Access standard); existing `EdDSA`
+/// keys continue to sign/verify seamlessly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SigningAlg {
+    #[serde(rename = "RS256")]
+    Rs256,
+    #[serde(rename = "EdDSA")]
+    EdDsa,
+}
+
+impl SigningAlg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rs256 => "RS256",
+            Self::EdDsa => "EdDSA",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "RS256" => Ok(Self::Rs256),
+            "EdDSA" => Ok(Self::EdDsa),
+            other => bail!("unsupported Access signing algorithm `{other}` (use `RS256` or `EdDSA`)"),
+        }
+    }
+}
+
+/// Public JWK (`RSA` / `OKP`) served at `/cdn-cgi/access/certs` and synced to gateways.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PublicJwk {
     pub kty: String,
-    pub crv: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crv: Option<String>,
     pub alg: String,
     #[serde(rename = "use")]
     pub use_: String,
     pub kid: String,
-    pub x: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredRsaPublic {
+    n: String,
+    e: String,
 }
 
 impl PublicJwk {
-    pub fn from_raw(kid: String, public_key: &[u8]) -> Self {
+    pub fn from_ed25519(kid: String, public_key: &[u8]) -> Self {
         Self {
             kty: "OKP".into(),
-            crv: "Ed25519".into(),
+            crv: Some("Ed25519".into()),
             alg: "EdDSA".into(),
             use_: "sig".into(),
             kid,
-            x: B64.encode(public_key),
+            x: Some(B64.encode(public_key)),
+            n: None,
+            e: None,
         }
     }
 
-    pub fn raw_bytes(&self) -> Result<Vec<u8>> {
-        let bytes = B64.decode(&self.x).context("decoding JWK x")?;
+    pub fn from_rsa_b64(kid: String, n: String, e: String) -> Self {
+        Self {
+            kty: "RSA".into(),
+            crv: None,
+            alg: "RS256".into(),
+            use_: "sig".into(),
+            kid,
+            x: None,
+            n: Some(n),
+            e: Some(e),
+        }
+    }
+
+    pub fn from_stored(kid: String, alg: &str, public_key: &[u8]) -> Result<Self> {
+        match SigningAlg::parse(alg)? {
+            SigningAlg::EdDsa => Ok(Self::from_ed25519(kid, public_key)),
+            SigningAlg::Rs256 => {
+                let rsa: StoredRsaPublic = serde_json::from_slice(public_key)
+                    .with_context(|| format!("decoding stored RS256 public key for {kid}"))?;
+                Ok(Self::from_rsa_b64(kid, rsa.n, rsa.e))
+            }
+        }
+    }
+
+    pub fn ed25519_bytes(&self) -> Result<Vec<u8>> {
+        let x = self.x.as_deref().context("Ed25519 JWK missing `x`")?;
+        let bytes = B64.decode(x).context("decoding JWK x")?;
         ensure!(bytes.len() == 32, "Ed25519 public key must be 32 bytes");
         Ok(bytes)
     }
+
+    pub fn rsa_components(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let n = B64.decode(self.n.as_deref().context("RSA JWK missing `n`")?).context("decoding JWK n")?;
+        let e = B64.decode(self.e.as_deref().context("RSA JWK missing `e`")?).context("decoding JWK e")?;
+        ensure!(!n.is_empty() && !e.is_empty(), "RSA JWK components must be non-empty");
+        Ok((n, e))
+    }
+}
+
+enum KeyMaterial {
+    Ed25519(Ed25519KeyPair),
+    Rsa(RsaKeyPair),
 }
 
 /// Decrypted active signing key (stays strictly in the API process).
 pub struct ActiveKey {
     pub kid: String,
-    pair: Ed25519KeyPair,
+    pub alg: SigningAlg,
+    pair: KeyMaterial,
     pub jwk: PublicJwk,
 }
 
-fn generate_key_material(secrets: &SecretBox) -> Result<(String, Vec<u8>, Vec<u8>, Ed25519KeyPair)> {
-    let rng = SystemRandom::new();
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow!("generating Ed25519 key"))?;
-    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| anyhow!("parsing Ed25519 key"))?;
-    let public_key = pair.public_key().as_ref().to_vec();
-    let kid = hex::encode(&Sha256::digest(&public_key)[..8]);
-    let sealed = secrets.seal(pkcs8.as_ref(), ACCESS_KEY_AAD)?;
-    Ok((kid, sealed, public_key, pair))
+struct GeneratedKey {
+    active: ActiveKey,
+    pkcs8_sealed: Vec<u8>,
+    public_key: Vec<u8>,
 }
 
-/// Ensures at least one active Ed25519 signing key exists in PostgreSQL and
-/// returns the newest active key for signing.
+fn generate_key_material(alg: SigningAlg, secrets: &SecretBox) -> Result<GeneratedKey> {
+    match alg {
+        SigningAlg::EdDsa => {
+            let rng = SystemRandom::new();
+            let pkcs8 =
+                Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow!("generating Ed25519 key"))?;
+            let pair =
+                Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| anyhow!("parsing Ed25519 key"))?;
+            let public_key = pair.public_key().as_ref().to_vec();
+            let kid = hex::encode(&Sha256::digest(&public_key)[..8]);
+            let pkcs8_sealed = secrets.seal(pkcs8.as_ref(), ACCESS_KEY_AAD)?;
+            let jwk = PublicJwk::from_ed25519(kid.clone(), &public_key);
+            Ok(GeneratedKey {
+                active: ActiveKey { kid, alg, pair: KeyMaterial::Ed25519(pair), jwk },
+                pkcs8_sealed,
+                public_key,
+            })
+        }
+        SigningAlg::Rs256 => {
+            let mut rng = rsa::rand_core::OsRng;
+            let priv_key = rsa::RsaPrivateKey::new(&mut rng, 2048).context("generating 2048-bit RSA key")?;
+            let pkcs8_doc = priv_key.to_pkcs8_der().context("encoding RSA key as PKCS#8")?;
+            let pkcs8 = pkcs8_doc.as_bytes();
+            let pair = RsaKeyPair::from_pkcs8(pkcs8).map_err(|_| anyhow!("parsing generated RSA key"))?;
+            let n = B64.encode(priv_key.n().to_bytes_be());
+            let e = B64.encode(priv_key.e().to_bytes_be());
+            let public_key = serde_json::to_vec(&StoredRsaPublic { n: n.clone(), e: e.clone() })?;
+            let kid = hex::encode(&Sha256::digest(&public_key)[..8]);
+            let pkcs8_sealed = secrets.seal(pkcs8, ACCESS_KEY_AAD)?;
+            let jwk = PublicJwk::from_rsa_b64(kid.clone(), n, e);
+            Ok(GeneratedKey {
+                active: ActiveKey { kid, alg, pair: KeyMaterial::Rsa(pair), jwk },
+                pkcs8_sealed,
+                public_key,
+            })
+        }
+    }
+}
+
+/// Ensures at least one active signing key exists in PostgreSQL and returns
+/// the newest active key for signing. Newly created installations default to
+/// `RS256` (Cloudflare Access standard).
 pub async fn ensure_active_key(db: &Db, secrets: &SecretBox) -> Result<ActiveKey> {
     if let Some(row) = db.active_access_keys().await?.into_iter().next() {
-        return open_key(row.kid, &row.pkcs8_sealed, &row.public_key, secrets);
+        return open_key(row.kid, &row.alg, &row.pkcs8_sealed, &row.public_key, secrets);
     }
-    let (kid, sealed, public_key, _) = generate_key_material(secrets)?;
-    db.insert_access_key(&kid, &sealed, &public_key).await?;
+    let secrets_cloned = secrets.clone();
+    let generated =
+        tokio::task::spawn_blocking(move || generate_key_material(SigningAlg::Rs256, &secrets_cloned))
+            .await
+            .context("key generation task failed")??;
+    db.insert_access_key(
+        &generated.active.kid,
+        generated.active.alg.as_str(),
+        &generated.pkcs8_sealed,
+        &generated.public_key,
+    )
+    .await?;
     // Re-read in case another API replica inserted concurrently.
     let row = db
         .active_access_keys()
@@ -90,16 +221,28 @@ pub async fn ensure_active_key(db: &Db, secrets: &SecretBox) -> Result<ActiveKey
         .into_iter()
         .next()
         .context("access signing key missing after insert")?;
-    open_key(row.kid, &row.pkcs8_sealed, &row.public_key, secrets)
+    open_key(row.kid, &row.alg, &row.pkcs8_sealed, &row.public_key, secrets)
 }
 
-/// Generates and activates a new Ed25519 signing key while keeping the previous
-/// key active in JWKS for seamless zero-downtime session verification overlap.
+/// Generates and activates a new signing key (default `RS256`) while keeping
+/// the previous key active in JWKS for zero-downtime session verification overlap.
 pub async fn rotate_signing_key(db: &Db, secrets: &SecretBox) -> Result<ActiveKey> {
-    let (kid, sealed, public_key, pair) = generate_key_material(secrets)?;
-    db.rotate_access_key(&kid, &sealed, &public_key).await?;
-    let jwk = PublicJwk::from_raw(kid.clone(), &public_key);
-    Ok(ActiveKey { kid, pair, jwk })
+    rotate_signing_key_with_alg(db, secrets, SigningAlg::Rs256).await
+}
+
+pub async fn rotate_signing_key_with_alg(db: &Db, secrets: &SecretBox, alg: SigningAlg) -> Result<ActiveKey> {
+    let secrets_cloned = secrets.clone();
+    let generated = tokio::task::spawn_blocking(move || generate_key_material(alg, &secrets_cloned))
+        .await
+        .context("key generation task failed")??;
+    db.rotate_access_key(
+        &generated.active.kid,
+        generated.active.alg.as_str(),
+        &generated.pkcs8_sealed,
+        &generated.public_key,
+    )
+    .await?;
+    Ok(generated.active)
 }
 
 pub async fn public_jwks(db: &Db, secrets: &SecretBox) -> Result<Vec<PublicJwk>> {
@@ -108,14 +251,28 @@ pub async fn public_jwks(db: &Db, secrets: &SecretBox) -> Result<Vec<PublicJwk>>
         let active = ensure_active_key(db, secrets).await?;
         return Ok(vec![active.jwk]);
     }
-    Ok(rows.into_iter().map(|r| PublicJwk::from_raw(r.kid, &r.public_key)).collect())
+    rows.into_iter().map(|r| PublicJwk::from_stored(r.kid, &r.alg, &r.public_key)).collect()
 }
 
-fn open_key(kid: String, pkcs8_sealed: &[u8], public_key: &[u8], secrets: &SecretBox) -> Result<ActiveKey> {
+fn open_key(
+    kid: String,
+    alg: &str,
+    pkcs8_sealed: &[u8],
+    public_key: &[u8],
+    secrets: &SecretBox,
+) -> Result<ActiveKey> {
+    let parsed_alg = SigningAlg::parse(alg)?;
     let plain = secrets.open(pkcs8_sealed, ACCESS_KEY_AAD)?;
-    let pair = Ed25519KeyPair::from_pkcs8(&plain).map_err(|_| anyhow!("loading Ed25519 key {kid}"))?;
-    let jwk = PublicJwk::from_raw(kid.clone(), public_key);
-    Ok(ActiveKey { kid, pair, jwk })
+    let pair = match parsed_alg {
+        SigningAlg::EdDsa => KeyMaterial::Ed25519(
+            Ed25519KeyPair::from_pkcs8(&plain).map_err(|_| anyhow!("loading Ed25519 key {kid}"))?,
+        ),
+        SigningAlg::Rs256 => {
+            KeyMaterial::Rsa(RsaKeyPair::from_pkcs8(&plain).map_err(|_| anyhow!("loading RS256 key {kid}"))?)
+        }
+    };
+    let jwk = PublicJwk::from_stored(kid.clone(), alg, public_key)?;
+    Ok(ActiveKey { kid, alg: parsed_alg, pair, jwk })
 }
 
 /// JWT claims embedded in `CF_Authorization` and `Cf-Access-Jwt-Assertion`.
@@ -146,12 +303,21 @@ struct JwtHeader {
 }
 
 pub fn sign_jwt(key: &ActiveKey, claims: &AccessClaims) -> Result<String> {
-    let header = JwtHeader { alg: "EdDSA".into(), typ: "JWT".into(), kid: key.kid.clone() };
+    let header = JwtHeader { alg: key.alg.as_str().into(), typ: "JWT".into(), kid: key.kid.clone() };
     let h = B64.encode(serde_json::to_vec(&header)?);
     let p = B64.encode(serde_json::to_vec(claims)?);
     let input = format!("{h}.{p}");
-    let sig = key.pair.sign(input.as_bytes());
-    Ok(format!("{input}.{}", B64.encode(sig.as_ref())))
+    let sig_bytes: Vec<u8> = match &key.pair {
+        KeyMaterial::Ed25519(pair) => pair.sign(input.as_bytes()).as_ref().to_vec(),
+        KeyMaterial::Rsa(pair) => {
+            let mut sig = vec![0u8; pair.public().modulus_len()];
+            let rng = SystemRandom::new();
+            pair.sign(&RSA_PKCS1_SHA256, &rng, input.as_bytes(), &mut sig)
+                .map_err(|_| anyhow!("signing RS256 JWT"))?;
+            sig
+        }
+    };
+    Ok(format!("{input}.{}", B64.encode(&sig_bytes)))
 }
 
 pub fn verify_jwt(token: &str, keys: &[PublicJwk], expected_aud: &str, now: i64) -> Result<AccessClaims> {
@@ -161,15 +327,26 @@ pub fn verify_jwt(token: &str, keys: &[PublicJwk], expected_aud: &str, now: i64)
     };
     let header: JwtHeader = serde_json::from_slice(&B64.decode(h).context("decoding JWT header")?)
         .context("parsing JWT header")?;
-    ensure!(header.alg == "EdDSA", "unsupported JWT alg {}", header.alg);
+    let alg = SigningAlg::parse(&header.alg)?;
     let sig = B64.decode(s).context("decoding JWT signature")?;
     let signing_input = format!("{h}.{p}");
     let key =
         keys.iter().find(|k| k.kid == header.kid).ok_or_else(|| anyhow!("unknown JWT kid {}", header.kid))?;
-    let pub_bytes = key.raw_bytes()?;
-    UnparsedPublicKey::new(&ED25519, &pub_bytes)
-        .verify(signing_input.as_bytes(), &sig)
-        .map_err(|_| anyhow!("invalid JWT signature"))?;
+    ensure!(key.alg == alg.as_str(), "JWT alg {} does not match key alg {}", header.alg, key.alg);
+    match alg {
+        SigningAlg::EdDsa => {
+            let pub_bytes = key.ed25519_bytes()?;
+            UnparsedPublicKey::new(&ED25519, &pub_bytes)
+                .verify(signing_input.as_bytes(), &sig)
+                .map_err(|_| anyhow!("invalid JWT signature"))?;
+        }
+        SigningAlg::Rs256 => {
+            let (n, e) = key.rsa_components()?;
+            RsaPublicKeyComponents { n, e }
+                .verify(&RSA_PKCS1_2048_8192_SHA256, signing_input.as_bytes(), &sig)
+                .map_err(|_| anyhow!("invalid JWT signature"))?;
+        }
+    }
     let claims: AccessClaims = serde_json::from_slice(&B64.decode(p).context("decoding JWT payload")?)
         .context("parsing JWT payload")?;
     ensure!(claims.aud.iter().any(|a| a == expected_aud), "JWT audience mismatch");
@@ -1264,12 +1441,20 @@ mod tests {
 
     #[test]
     fn jwt_sign_and_verify_roundtrip() {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pub_bytes = pair.public_key().as_ref().to_vec();
-        let jwk = PublicJwk::from_raw("kid1".into(), &pub_bytes);
-        let key = ActiveKey { kid: "kid1".into(), pair, jwk: jwk.clone() };
+        let secrets = SecretBox::from_hex(&"11".repeat(32)).unwrap();
+        let ed = generate_key_material(SigningAlg::EdDsa, &secrets).unwrap();
+        assert_eq!(ed.active.jwk.kty, "OKP");
+        assert_eq!(ed.active.jwk.alg, "EdDSA");
+        assert!(open_key(ed.active.kid.clone(), "EdDSA", &ed.pkcs8_sealed, &ed.public_key, &secrets).is_ok());
+
+        let rsa = generate_key_material(SigningAlg::Rs256, &secrets).unwrap();
+        assert_eq!(rsa.active.jwk.kty, "RSA");
+        assert_eq!(rsa.active.jwk.alg, "RS256");
+        assert!(rsa.active.jwk.n.is_some() && rsa.active.jwk.e.is_some());
+        assert!(
+            open_key(rsa.active.kid.clone(), "RS256", &rsa.pkcs8_sealed, &rsa.public_key, &secrets).is_ok()
+        );
+
         let claims = AccessClaims {
             aud: vec!["aud-123".into()],
             sub: "user-1".into(),
@@ -1282,12 +1467,17 @@ mod tests {
             exp: 2000,
             token_type: "app".into(),
         };
-        let jwt = sign_jwt(&key, &claims).unwrap();
-        let verified = verify_jwt(&jwt, std::slice::from_ref(&jwk), "aud-123", 1500).unwrap();
-        assert_eq!(verified, claims);
-        assert!(verify_jwt(&jwt, std::slice::from_ref(&jwk), "wrong-aud", 1500).is_err());
-        assert!(verify_jwt(&jwt, std::slice::from_ref(&jwk), "aud-123", 2500).is_err());
-        let tampered = format!("{jwt}x");
-        assert!(verify_jwt(&tampered, &[jwk], "aud-123", 1500).is_err());
+
+        // Both RS256 and EdDSA verify seamlessly in a mixed JWKS (zero-downtime rotation).
+        let jwks = vec![rsa.active.jwk.clone(), ed.active.jwk.clone()];
+        let ed_jwt = sign_jwt(&ed.active, &claims).unwrap();
+        let rsa_jwt = sign_jwt(&rsa.active, &claims).unwrap();
+        assert_eq!(verify_jwt(&ed_jwt, &jwks, "aud-123", 1500).unwrap(), claims);
+        assert_eq!(verify_jwt(&rsa_jwt, &jwks, "aud-123", 1500).unwrap(), claims);
+
+        assert!(verify_jwt(&rsa_jwt, &jwks, "wrong-aud", 1500).is_err());
+        assert!(verify_jwt(&rsa_jwt, &jwks, "aud-123", 2500).is_err());
+        let tampered = format!("{rsa_jwt}x");
+        assert!(verify_jwt(&tampered, &jwks, "aud-123", 1500).is_err());
     }
 }

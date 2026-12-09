@@ -34,6 +34,7 @@ multer.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
 ring.workspace = true
+rsa.workspace = true
 reqwest.workspace = true
 url.workspace = true
 selvedge-core.workspace = true

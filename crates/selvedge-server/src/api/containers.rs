@@ -81,7 +81,8 @@ fn not_found() -> ApiError {
 }
 
 /// Every Durable Object namespace of the account: `(id, script, class)`,
-/// from the classes its scripts' current versions bind.
+/// from the classes its scripts' current versions bind or export/migrate
+/// (including unbound Durable Object classes hosting containers).
 pub(super) async fn do_namespaces(
     state: &State,
     account: &AccountId,
@@ -93,6 +94,14 @@ pub(super) async fn do_namespaces(
                 let host = script_name.unwrap_or_else(|| script.id.clone());
                 out.insert((do_namespace_id(account.as_str(), &host, &class_name), host, class_name));
             }
+        }
+        let (do_classes, _) = state.db.current_do_classes_and_exports(account, &script.id).await?;
+        for class_name in do_classes {
+            out.insert((
+                do_namespace_id(account.as_str(), &script.id, &class_name),
+                script.id.clone(),
+                class_name,
+            ));
         }
     }
     Ok(out.into_iter().collect())

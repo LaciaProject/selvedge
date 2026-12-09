@@ -540,7 +540,7 @@ impl Manager {
             socket_dir: opts.socket_dir.clone(),
             do_dir: (!local_do).then_some(do_dir),
             local_do,
-            clustered: rendered.experimental,
+            clustered: opts.cluster.is_some(),
             exited: std::sync::atomic::AtomicBool::new(false),
             containers,
             storage: StdMutex::new(storage),
@@ -706,18 +706,42 @@ impl Manager {
     }
 
     /// Notices a cluster process that exited on its own (a crash, a kernel OOM
-    /// kill) as it happens rather than at the account's next request, so that
-    /// its lease is given up and peers take its Durable Objects over at once.
+    /// kill) or was fenced by the S3 proxy (clock skew against the bucket) as
+    /// it happens rather than at the account's next request, so that it stops
+    /// serving before its lease expires and peers take its Durable Objects over
+    /// cleanly without overlap.
     async fn watch_exit(self: Arc<Self>, account: AccountId, live: Arc<Live>) {
+        let mut fence_rx = {
+            let guard = live.storage.lock().expect("poisoned");
+            guard.as_ref().and_then(|s| s.proxy.subscribe_fence(&s.access_key_id))
+        };
         loop {
-            tokio::time::sleep(EXIT_POLL).await;
-            if !self.is_current(&account, &live).await {
-                return;
-            }
-            if !live.alive().await {
-                tracing::warn!(%account, generation = live.generation, "account process exited");
-                self.stop_if_current(&account, &live, "exited").await;
-                return;
+            let fenced = async {
+                match fence_rx.as_mut() {
+                    Some(rx) => rx.wait_for(|r| r.is_some()).await.ok().and_then(|r| r.clone()),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                reason = fenced => {
+                    if let Some(reason) = reason {
+                        tracing::warn!(%account, generation = live.generation, %reason, "fencing account process");
+                        self.stop_if_current(&account, &live, "clock-skew").await;
+                        return;
+                    }
+                    // Channel closed (process retired elsewhere).
+                    fence_rx = None;
+                }
+                () = tokio::time::sleep(EXIT_POLL) => {
+                    if !self.is_current(&account, &live).await {
+                        return;
+                    }
+                    if !live.alive().await {
+                        tracing::warn!(%account, generation = live.generation, "account process exited");
+                        self.stop_if_current(&account, &live, "exited").await;
+                        return;
+                    }
+                }
             }
         }
     }

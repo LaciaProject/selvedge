@@ -75,6 +75,8 @@ export default {
                 ],
                 assets: None,
                 canary: None,
+                do_classes: vec![],
+                has_exports: false,
             },
             BundleScript {
                 name: "other".into(),
@@ -86,6 +88,8 @@ export default {
                 bindings: vec![],
                 assets: None,
                 canary: None,
+                do_classes: vec![],
+                has_exports: false,
             },
         ],
         d1_databases: vec!["db-1".into()],
@@ -197,6 +201,8 @@ export default {
         bindings,
         assets: Some(assets.clone()),
         canary: None,
+        do_classes: vec![],
+        has_exports: false,
     };
     let bundle = AccountBundle {
         account_id: HexId::random(),
@@ -289,6 +295,8 @@ async fn a_busy_loop_stops_the_health_worker() {
             bindings: vec![],
             assets: None,
             canary: None,
+            do_classes: vec![],
+            has_exports: false,
         }],
         d1_databases: vec![],
         workflows: vec![],
@@ -321,4 +329,109 @@ async fn a_busy_loop_stops_the_health_worker() {
         assert!(started.elapsed() < Duration::from_secs(5), "workerd survived SIGKILL");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn worker_loader_ctx_exports_and_unbound_do() {
+    let Some(bin) = workerd() else {
+        eprintln!("SELVEDGE_WORKERD not set; skipping");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let code = br#"
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+
+export class HelperEntrypoint extends WorkerEntrypoint {
+  greet(who) {
+    const prefix = this.ctx.props?.prefix ?? "hi";
+    return `${prefix} ${who}`;
+  }
+}
+
+export class UnboundCounterDO extends DurableObject {
+  inc() {
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS c (n INTEGER)");
+    const row = this.ctx.storage.sql.exec("SELECT n FROM c").toArray()[0];
+    const next = (row ? Number(row.n) : 0) + 1;
+    this.ctx.storage.sql.exec("DELETE FROM c");
+    this.ctx.storage.sql.exec("INSERT INTO c VALUES (?)", next);
+    return next;
+  }
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+    if (url.pathname === "/loader") {
+      const worker = env.LOADER.get("dyn-hello", () => ({
+        compatibilityDate: "2026-07-30",
+        mainModule: "dyn.js",
+        modules: {
+          "dyn.js": "export default { fetch() { return new Response('from-dynamic-worker'); } };",
+        },
+        globalOutbound: null,
+      }));
+      return worker.getEntrypoint().fetch("http://x/");
+    }
+    if (url.pathname === "/export-entrypoint") {
+      const ep = ctx.exports.HelperEntrypoint({ props: { prefix: "hello" } });
+      return new Response(await ep.greet("selvedge"));
+    }
+    if (url.pathname === "/unbound-do") {
+      const stub = ctx.exports.UnboundCounterDO.getByName("alpha");
+      return new Response(String(await stub.inc()));
+    }
+    return new Response("ok");
+  }
+};"#;
+    let bundle = AccountBundle {
+        account_id: HexId::random(),
+        generation: 1,
+        scripts: vec![BundleScript {
+            name: "modern".into(),
+            version_id: selvedge_core::new_version_id(),
+            main_module: "index.js".into(),
+            compatibility_date: "2026-07-30".into(),
+            compatibility_flags: vec!["nodejs_compat".into()],
+            modules: vec![Module {
+                name: "index.js".into(),
+                kind: ModuleKind::EsModule,
+                sha256: selvedge_core::sha256_hex(code),
+            }],
+            bindings: vec![Binding::WorkerLoader { name: "LOADER".into(), id: None }],
+            assets: None,
+            canary: None,
+            do_classes: vec!["UnboundCounterDO".into()],
+            has_exports: true,
+        }],
+        d1_databases: vec![],
+        workflows: vec![],
+        containers: vec![],
+    };
+    let opts = RenderOptions {
+        dir: dir.path().join("cfg"),
+        socket_dir: dir.path().join("s"),
+        binding_socket: dir.path().join("b.sock"),
+        max_compatibility_date: workerd_max_date(&bin).await.unwrap(),
+        do_storage_dir: dir.path().join("do"),
+        cluster: None,
+        containers: None,
+    };
+    let src = |_: &str| Ok(code.to_vec());
+    let rendered = render(&bundle, &opts, &src).unwrap();
+    let proc = WorkerdProcess::start(&bin, &rendered, &[], "modern", Duration::from_secs(20)).await.unwrap();
+    let sock = proc.socket("modern").unwrap().to_owned();
+
+    let loader_resp = get(&sock, "/loader").await;
+    assert!(loader_resp.ends_with("from-dynamic-worker"), "{loader_resp}");
+
+    let ep_resp = get(&sock, "/export-entrypoint").await;
+    assert!(ep_resp.ends_with("hello selvedge"), "{ep_resp}");
+
+    let do1 = get(&sock, "/unbound-do").await;
+    assert!(do1.ends_with("\r\n\r\n1") || do1.ends_with("1"), "{do1}");
+    let do2 = get(&sock, "/unbound-do").await;
+    assert!(do2.ends_with("\r\n\r\n2") || do2.ends_with("2"), "{do2}");
+
+    proc.stop(Duration::from_secs(5)).await;
 }

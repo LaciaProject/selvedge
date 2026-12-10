@@ -7,7 +7,7 @@ for the live endpoint coverage matrix. If you find a difference that is not list
 
 ## Runtime
 
-Workers run on the official workerd release pinned in the image (currently `1.20261129.1`). A
+Workers run on the official workerd release pinned in the image (currently `1.20261209.1`). A
 compatibility date later than that release supports is lowered to the newest one it supports.
 
 | Feature | Status | Notes |

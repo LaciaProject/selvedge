@@ -25,9 +25,9 @@ RUN npm run build
 
 FROM debian:bookworm-slim AS workerd
 ARG TARGETARCH
-ARG WORKERD_VERSION=1.20261129.1
-ARG WORKERD_SHA512_AMD64=MDIGDtM+yOV95KNN48GcGbOTl9+ngWVr2J32T09Ou88fdhL4S+vDTAiVMOZsK+ipZWprtBW+crcU7ek2MpXkyQ==
-ARG WORKERD_SHA512_ARM64=0U7jPlNHfiAaeD2TROHzzZZUYwSX4SJTu5SA/A89jqlqhBY4raZBlRf1IzQwfYvQwKzmtlvju2ZjguvapwsFqg==
+ARG WORKERD_VERSION=1.20261211.1
+ARG WORKERD_SHA512_AMD64=yKgtx8aOxOEKI1M0Oiisq7Yt2EkW6sDOnrATwPi5O+Qo19rPLLLxEEz+8FC8taWOHgjdNbM+QoC1pXtE0TYjYA==
+ARG WORKERD_SHA512_ARM64=drxdKW9jzxRBLEnBkgXoGzDsM/sUQsgyjMtp3IOQzqepqGi4MdHq8Q36kC0Cjfc3NzW7AfpV2C2upUD4n2PrBg==
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 RUN set -eu; \
     case "$TARGETARCH" in \

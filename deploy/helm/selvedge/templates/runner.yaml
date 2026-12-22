@@ -7,7 +7,9 @@ metadata:
   labels: {{- include "selvedge.labels" . | nindent 4 }}
     app.kubernetes.io/component: runner
 spec:
+  {{- if not .Values.autoscaling.runner.enabled }}
   replicas: {{ include "selvedge.replicas" $c }}
+  {{- end }}
   selector:
     matchLabels: {{- include "selvedge.selector" $c | nindent 6 }}
   strategy:
@@ -49,6 +51,8 @@ spec:
               value: {{ .Values.runner.hangTimeoutSeconds | quote }}
             - name: SELVEDGE_ASSET_CACHE_MB
               value: {{ .Values.runner.assetCacheMB | quote }}
+            - name: SELVEDGE_ISOLATION_MODE
+              value: {{ .Values.runner.isolationMode | default "worker" | quote }}
             - name: SELVEDGE_ACCOUNT_MEMORY_MB
               value: {{ .Values.runner.accountLimits.memoryMB | quote }}
             - name: SELVEDGE_ACCOUNT_CPUS

@@ -25,7 +25,7 @@ use selvedge_store::Db;
 use selvedge_store::queues::{Consumer, Message, NewMessage, Outcome};
 use serde_json::{Value, json};
 
-use crate::agent::{ACCOUNT_HEADER, SCRIPT_HEADER, TOKEN_HEADER};
+use crate::agent::{ACCOUNT_HEADER, EVENT_SCRIPT_HEADER, SCRIPT_HEADER, TOKEN_HEADER};
 
 pub const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 pub const MAX_BATCH_MESSAGES: usize = 100;
@@ -228,6 +228,7 @@ impl QueueDispatcher {
             .header(TOKEN_HEADER, &self.internal_token)
             .header(ACCOUNT_HEADER, c.account.as_str())
             .header(SCRIPT_HEADER, selvedge_workerd::render::EVENTS_SERVICE)
+            .header(EVENT_SCRIPT_HEADER, c.settings.script.as_str())
             .json(&json!({ "script": c.settings.script, "queue": c.queue_name, "messages": messages }))
             .send()
             .await;

@@ -13,7 +13,7 @@ use selvedge_store::Db;
 use selvedge_store::cron::Firing;
 use serde_json::json;
 
-use crate::agent::{ACCOUNT_HEADER, SCRIPT_HEADER, TOKEN_HEADER};
+use crate::agent::{ACCOUNT_HEADER, EVENT_SCRIPT_HEADER, SCRIPT_HEADER, TOKEN_HEADER};
 
 pub struct Dispatcher {
     pub db: Db,
@@ -59,6 +59,7 @@ impl Dispatcher {
             .header(TOKEN_HEADER, &self.internal_token)
             .header(ACCOUNT_HEADER, f.account.as_str())
             .header(SCRIPT_HEADER, selvedge_workerd::render::EVENTS_SERVICE)
+            .header(EVENT_SCRIPT_HEADER, f.script.as_str())
             .json(&json!({ "script": f.script, "cron": f.cron, "scheduledTime": f.scheduled_ms }))
             .send()
             .await;

@@ -177,6 +177,16 @@ pub static GATEWAY_RUNNER_ERRORS: Family = Family::counter(
 );
 pub static GATEWAY_HEALTHY_RUNNERS: Family =
     Family::gauge("selvedge_gateway_healthy_runners", "Runners passing the gateway's health checks.", &[]);
+pub static GATEWAY_INFLIGHT_REQUESTS: Family = Family::gauge(
+    "selvedge_gateway_inflight_requests",
+    "Requests currently in flight from the gateway to runners.",
+    &[],
+);
+pub static GATEWAY_SCALE_OUT_REQUESTS: Family = Family::counter(
+    "selvedge_gateway_scale_out_requests_total",
+    "Requests routed beyond the base replica set due to bounded-load overflow.",
+    &[],
+);
 pub static GATEWAY_RATE_LIMITED: Family = Family::counter(
     "selvedge_gateway_rate_limited_total",
     "Requests rejected by per-account gateway rate limits (429).",
@@ -259,6 +269,8 @@ static ALL: &[&Family] = &[
     &HTTP_DURATION,
     &GATEWAY_RUNNER_ERRORS,
     &GATEWAY_HEALTHY_RUNNERS,
+    &GATEWAY_INFLIGHT_REQUESTS,
+    &GATEWAY_SCALE_OUT_REQUESTS,
     &GATEWAY_RATE_LIMITED,
     &GATEWAY_SUSPENDED_BLOCKED,
     &CONNECTIONS_OPENED,

@@ -7,7 +7,9 @@
 //! on local disk: a runner keeps serving assets it has seen while the data
 //! service is unreachable.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -19,7 +21,12 @@ use http_body_util::{BodyExt, Full};
 
 use super::AgentConfig;
 use crate::data::ACCOUNT_HEADER;
-use crate::proxy::{self, Body};
+use crate::proxy::{self, Body, Target};
+
+/// Resolves the account's `selvedge-d1` Unix socket so isolated worker
+/// processes can forward D1 binding calls over the account binding socket.
+pub type D1SocketLookup =
+    Arc<dyn Fn(AccountId) -> Pin<Box<dyn Future<Output = Option<PathBuf>> + Send>> + Send + Sync>;
 
 /// Scripts with a live tail session: `(account, script)`.
 #[derive(Clone, Default)]
@@ -38,6 +45,7 @@ pub fn serve(
     tailed: Tailed,
     http: reqwest::Client,
     uid: Option<u32>,
+    d1_lookup: D1SocketLookup,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -61,7 +69,33 @@ pub fn serve(
         let tailed = tailed.clone();
         let http = http.clone();
         let account = account.clone();
+        let d1_lookup = d1_lookup.clone();
         async move {
+            if let Some(db_id) = req
+                .headers()
+                .get(selvedge_workerd::render::D1_PROXY_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+            {
+                proxy::strip_internal(req.headers_mut());
+                if let Ok(v) = HeaderValue::from_str(&db_id) {
+                    req.headers_mut().insert("x-d1-database", v);
+                }
+                let Some(d1_socket) = d1_lookup(account.clone()).await else {
+                    crate::metrics::AGENT_BINDING_REQUESTS.inc(&["d1", "error"]);
+                    return proxy::full(StatusCode::SERVICE_UNAVAILABLE, "D1 backend unavailable");
+                };
+                let sent = proxy::forward(Target::Unix(&d1_socket), req).await;
+                let code = sent.as_ref().map_or("error", |r| crate::metrics::code_class(r.status()));
+                crate::metrics::AGENT_BINDING_REQUESTS.inc(&["d1", code]);
+                return match sent {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::error!(error = %e, "D1 proxy request failed");
+                        proxy::full(StatusCode::BAD_GATEWAY, "D1 backend unavailable")
+                    }
+                };
+            }
             if req.headers().contains_key(selvedge_workerd::render::CACHE_HEADER) {
                 return handle_cache_api(&worker_cache, &account, req).await;
             }

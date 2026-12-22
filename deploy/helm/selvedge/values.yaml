@@ -12,12 +12,62 @@ image:
   pullPolicy: IfNotPresent
 
 # Replica counts; empty means the profile default (minimal: 1, ha: see below).
+# Ignored for any component with `autoscaling.<component>.enabled: true`.
 replicas:
   api: null        # ha: 2
   data: null       # ha: 3
   gateway: null    # ha: 3
   runner: null     # ha: 3
   containers: null # ha: 2 (with containers.enabled)
+
+# HorizontalPodAutoscaler (autoscaling/v2) per component. Requires metrics-server
+# (or custom metrics adapter for `extraMetrics`). When enabled for a component,
+# `spec.replicas` is omitted from its Deployment so upgrades do not fight HPA.
+autoscaling:
+  runner:
+    enabled: false
+    minReplicas: 3
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 75
+    extraMetrics: []
+    behavior:
+      scaleUp:
+        stabilizationWindowSeconds: 15
+      scaleDown:
+        stabilizationWindowSeconds: 300
+  gateway:
+    enabled: false
+    minReplicas: 3
+    maxReplicas: 12
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: null
+    extraMetrics: []
+    behavior:
+      scaleUp:
+        stabilizationWindowSeconds: 15
+      scaleDown:
+        stabilizationWindowSeconds: 300
+  data:
+    enabled: false
+    minReplicas: 3
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    extraMetrics: []
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+  api:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    extraMetrics: []
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
 
 # Hostnames `<script>.<account subdomain>.<zone>` route to scripts with
 # workers.dev enabled. Point a wildcard DNS record at the gateway.
@@ -166,8 +216,12 @@ data:
 gateway:
   resources:
     requests: { cpu: 100m, memory: 128Mi }
-  # How many runners serve each account.
+  # How many runners serve each worker/account by default.
   accountReplicas: 2
+  # Bounded-load dynamic scale-out threshold: when every runner in the active
+  # set has at least this many in-flight requests for a worker, the gateway
+  # overflows to additional ranked runners automatically (0 disables).
+  scaleInflightThreshold: 16
   # On shutdown, seconds to keep serving while health checks fail, so that
   # kube-proxy and the load balancer stop sending new connections; then the
   # gateway finishes the requests it is answering (up to 20 s) and exits.
@@ -203,9 +257,17 @@ runner:
   hangTimeoutSeconds: 30
   # Local disk (the pod's state emptyDir) for cached static assets.
   assetCacheMB: 1024
-  # Limits per account process. In Kubernetes the agent enforces them (memory:
-  # restart; CPU: lower priority beyond the share); with a writable cgroup
-  # tree the kernel does. memoryMB: 0 turns them off.
+  # Process isolation granularity:
+  # - `worker` (default): independent scripts run in separate workerd processes
+  #   with independent memory/CPU/hang limits and idle eviction; scripts using
+  #   Durable Objects, Workflows, or cross-script Service Bindings stay in the
+  #   account's shared cluster process (zero DO storage migration).
+  # - `account`: legacy mode running all scripts of an account in one process.
+  isolationMode: worker
+  # Limits per isolated process (per worker in `worker` mode, per account in
+  # `account` mode). In Kubernetes the agent enforces them (memory: restart;
+  # CPU: lower priority beyond the share); with a writable cgroup tree the
+  # kernel does. memoryMB: 0 turns them off.
   accountLimits:
     memoryMB: 1024
     cpus: 1

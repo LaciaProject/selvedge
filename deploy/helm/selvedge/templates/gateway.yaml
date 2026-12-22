@@ -7,7 +7,9 @@ metadata:
   labels: {{- include "selvedge.labels" . | nindent 4 }}
     app.kubernetes.io/component: gateway
 spec:
+  {{- if not .Values.autoscaling.gateway.enabled }}
   replicas: {{ include "selvedge.replicas" $c }}
+  {{- end }}
   selector:
     matchLabels: {{- include "selvedge.selector" $c | nindent 6 }}
   template:
@@ -38,6 +40,8 @@ spec:
               value: "8789"
             - name: SELVEDGE_REPLICAS
               value: {{ .Values.gateway.accountReplicas | quote }}
+            - name: SELVEDGE_SCALE_INFLIGHT_THRESHOLD
+              value: {{ .Values.gateway.scaleInflightThreshold | quote }}
             - name: SELVEDGE_DRAIN_DELAY
               value: {{ .Values.gateway.drainDelaySeconds | quote }}
             {{- with .Values.gateway.cfHeaders }}

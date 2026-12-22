@@ -771,7 +771,7 @@ impl Manager {
                 tracing::warn!(process = %key, error = %e, "placing workerd process in its cgroup failed");
             }
         }
-        tracing::info!(process = %key, generation = bundle.generation, "workerd process ready");
+        tracing::info!(%account, process = %key, generation = bundle.generation, "account process ready");
         crate::metrics::AGENT_PROCESSES.add(&[], 1);
         crate::metrics::AGENT_PROCESS_STARTS.inc(&[]);
         crate::metrics::AGENT_PROCESS_START_DURATION.observe(&[], starting.elapsed());
@@ -1009,7 +1009,7 @@ impl Manager {
                         return;
                     }
                     if !live.alive().await {
-                        tracing::warn!(process = %key, generation = live.generation(), "workerd process exited");
+                        tracing::warn!(account = %key.account(), process = %key, generation = live.generation(), "account process exited");
                         self.stop_if_current(&key, &live, "exited").await;
                         return;
                     }

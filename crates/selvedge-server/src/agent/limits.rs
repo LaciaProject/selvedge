@@ -13,10 +13,61 @@
 //!   once it has stayed under for thirty seconds.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use selvedge_core::AccountId;
+
+/// Identifies one supervised `workerd` process: either the account's shared
+/// process (legacy `account` mode, or DO/D1/Workflow/coupled scripts in
+/// `worker` mode) or a dedicated single-worker process.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProcessKey {
+    Account(AccountId),
+    Worker(AccountId, String),
+}
+
+impl ProcessKey {
+    pub fn account(&self) -> &AccountId {
+        match self {
+            Self::Account(a) | Self::Worker(a, _) => a,
+        }
+    }
+
+    pub fn script(&self) -> Option<&str> {
+        match self {
+            Self::Account(_) => None,
+            Self::Worker(_, s) => Some(s.as_str()),
+        }
+    }
+
+    /// Short filesystem-safe subdirectory name kept compact for Unix socket
+    /// paths (Linux `sun_path` max is 107 bytes).
+    pub fn slot_dir_name(&self) -> String {
+        match self {
+            Self::Account(_) => "acct".to_owned(),
+            Self::Worker(_, s) => format!("w{}", &selvedge_core::sha256_hex(s.as_bytes())[..8]),
+        }
+    }
+
+    /// Valid cgroup v2 directory name under `selvedge-accounts`.
+    pub fn cgroup_name(&self) -> String {
+        match self {
+            Self::Account(a) => a.as_str().to_owned(),
+            Self::Worker(a, s) => format!("{a}-w{}", &selvedge_core::sha256_hex(s.as_bytes())[..12]),
+        }
+    }
+}
+
+impl fmt::Display for ProcessKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(a) => write!(f, "{a}"),
+            Self::Worker(a, s) => write!(f, "{a}/{s}"),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -71,9 +122,9 @@ fn setup_cgroups() -> std::io::Result<PathBuf> {
     Ok(accounts)
 }
 
-/// Puts an account's process into its cgroup, with the limits.
-pub fn place(dir: &Path, account: &AccountId, pid: u32, limits: &Limits) -> std::io::Result<()> {
-    let cg = dir.join(account.as_str());
+/// Puts a process into its cgroup, with the limits.
+pub fn place(dir: &Path, key: &ProcessKey, pid: u32, limits: &Limits) -> std::io::Result<()> {
+    let cg = dir.join(key.cgroup_name());
     std::fs::create_dir_all(&cg)?;
     std::fs::write(cg.join("memory.max"), limits.memory_bytes.to_string())?;
     let period = 100_000u64;
@@ -95,7 +146,7 @@ struct Seen {
 
 #[derive(Default)]
 pub struct Watchdog {
-    seen: HashMap<AccountId, Seen>,
+    seen: HashMap<ProcessKey, Seen>,
 }
 
 /// What the watchdog wants done to a process.
@@ -146,21 +197,21 @@ fn renice(pid: u32, nice: i32) {
 }
 
 impl Watchdog {
-    /// Checks one account's process. `processes` are the live ones; accounts
+    /// Checks each supervised process. `processes` are the live ones; entries
     /// not listed are forgotten.
-    pub fn check(&mut self, processes: &[(AccountId, u32)], limits: &Limits) -> Vec<(AccountId, Action)> {
+    pub fn check(&mut self, processes: &[(ProcessKey, u32)], limits: &Limits) -> Vec<(ProcessKey, Action)> {
         let now = Instant::now();
         self.seen.retain(|a, s| processes.iter().any(|(b, pid)| a == b && *pid == s.pid));
         let mut actions = Vec::new();
-        for (account, pid) in processes {
+        for (key, pid) in processes {
             let Some((ticks, rss)) = usage(*pid) else { continue };
             if rss > limits.memory_bytes {
-                tracing::warn!(%account, pid, rss_mb = rss >> 20, limit_mb = limits.memory_bytes >> 20, "account process exceeded its memory limit; restarting it");
-                self.seen.remove(account);
-                actions.push((account.clone(), Action::Kill));
+                tracing::warn!(process = %key, pid, rss_mb = rss >> 20, limit_mb = limits.memory_bytes >> 20, "workerd process exceeded its memory limit; restarting it");
+                self.seen.remove(key);
+                actions.push((key.clone(), Action::Kill));
                 continue;
             }
-            let s = self.seen.entry(account.clone()).or_insert(Seen {
+            let s = self.seen.entry(key.clone()).or_insert(Seen {
                 pid: *pid,
                 samples: Vec::new(),
                 throttled: false,
@@ -177,7 +228,7 @@ impl Watchdog {
             if cpus > limits.cpus {
                 s.under_since = None;
                 if !s.throttled {
-                    tracing::warn!(%account, pid, cpus = format!("{cpus:.2}"), limit = limits.cpus, "account process is over its CPU share; lowering its priority");
+                    tracing::warn!(process = %key, pid, cpus = format!("{cpus:.2}"), limit = limits.cpus, "workerd process is over its CPU share; lowering its priority");
                     renice(*pid, NICE_THROTTLED);
                     crate::metrics::AGENT_CPU_THROTTLED.inc(&[]);
                     s.throttled = true;
@@ -192,7 +243,7 @@ impl Watchdog {
                     s.under_since = None;
                 }
             }
-            actions.push((account.clone(), Action::None));
+            actions.push((key.clone(), Action::None));
         }
         actions
     }
@@ -212,9 +263,9 @@ mod tests {
     #[test]
     fn kills_over_memory() {
         let mut w = Watchdog::default();
-        let a = AccountId::random();
+        let key = ProcessKey::Worker(AccountId::random(), "hog".into());
         let tiny = Limits { memory_bytes: 1024, cpus: 1.0, pids: 10 };
-        let acts = w.check(&[(a.clone(), std::process::id())], &tiny);
-        assert_eq!(acts, vec![(a, Action::Kill)]);
+        let acts = w.check(&[(key.clone(), std::process::id())], &tiny);
+        assert_eq!(acts, vec![(key, Action::Kill)]);
     }
 }

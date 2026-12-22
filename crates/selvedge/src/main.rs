@@ -502,7 +502,11 @@ struct AgentArgs {
     /// CAP_SETGID, CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_KILL and CAP_SYS_NICE.
     #[arg(long, env = "SELVEDGE_ACCOUNT_UIDS")]
     account_uids: Option<String>,
-    /// Memory limit per account process, in MiB (0: no CPU, memory or
+    /// Process isolation mode: `worker` (hybrid per-worker processes, default)
+    /// or `account` (legacy single process per account).
+    #[arg(long, env = "SELVEDGE_ISOLATION_MODE", default_value = "worker")]
+    isolation_mode: selvedge_server::agent::IsolationMode,
+    /// Memory limit per supervised process, in MiB (0: no CPU, memory or
     /// process limits).
     #[arg(long, env = "SELVEDGE_ACCOUNT_MEMORY_MB", default_value_t = 1024)]
     account_memory_mb: u64,
@@ -543,9 +547,14 @@ struct GatewayArgs {
     runner_dns: Option<String>,
     #[arg(long, env = "SELVEDGE_RUNNER_PORT", default_value_t = 8789)]
     runner_port: u16,
-    /// How many runners serve each account.
+    /// How many runners serve each worker/account by default.
     #[arg(long, env = "SELVEDGE_REPLICAS", default_value_t = 2)]
     replicas: usize,
+    /// Bounded-load scale-out threshold: when every runner in the active set
+    /// has at least this many in-flight requests for a worker, overflow to
+    /// additional ranked runners (0 disables dynamic scale-out).
+    #[arg(long, env = "SELVEDGE_SCALE_INFLIGHT_THRESHOLD", default_value_t = 16)]
+    scale_inflight_threshold: usize,
     /// Trust X-Forwarded-For/-Proto from the load balancer in front.
     #[arg(long, env = "SELVEDGE_TRUST_FORWARDED")]
     trust_forwarded: bool,
@@ -607,7 +616,10 @@ struct AllArgs {
     /// Run each account's workerd as its own Linux user (see `agent --help`).
     #[arg(long, env = "SELVEDGE_ACCOUNT_UIDS")]
     account_uids: Option<String>,
-    /// Memory limit per account process, in MiB (0: no limits).
+    /// Process isolation mode: `worker` (default) or `account` (legacy).
+    #[arg(long, env = "SELVEDGE_ISOLATION_MODE", default_value = "worker")]
+    isolation_mode: selvedge_server::agent::IsolationMode,
+    /// Memory limit per supervised process, in MiB (0: no limits).
     #[arg(long, env = "SELVEDGE_ACCOUNT_MEMORY_MB", default_value_t = 1024)]
     account_memory_mb: u64,
     /// CPUs an account process may use.
@@ -935,6 +947,7 @@ fn agent_config(a: &AgentArgs) -> Result<AgentConfig> {
         drain_delay: Duration::from_secs(a.drain_delay),
         asset_cache_bytes: a.asset_cache_mb << 20,
         account_uids: a.account_uids.as_deref().map(selvedge_server::agent::uids::parse_range).transpose()?,
+        isolation_mode: a.isolation_mode,
         limits: (a.account_memory_mb > 0).then_some(selvedge_server::agent::limits::Limits {
             memory_bytes: a.account_memory_mb << 20,
             cpus: a.account_cpus,
@@ -1105,6 +1118,7 @@ async fn main() -> Result<()> {
                     internal_token: args.internal.internal_token,
                     runners,
                     replicas: args.replicas,
+                    scale_inflight_threshold: args.scale_inflight_threshold,
                     trust_forwarded: args.trust_forwarded,
                     cf_headers: {
                         let h = selvedge_server::gateway::parse_cf_headers(&args.cf_headers)?;
@@ -1356,6 +1370,7 @@ async fn run_all(mut args: AllArgs) -> Result<()> {
         drain_delay: 0,
         asset_cache_mb: 1024,
         account_uids: args.account_uids,
+        isolation_mode: args.isolation_mode,
         account_memory_mb: args.account_memory_mb,
         account_cpus: args.account_cpus,
         account_pids: 1024,
@@ -1376,6 +1391,7 @@ async fn run_all(mut args: AllArgs) -> Result<()> {
             internal_token: token,
             runners: Runners::Static(vec![loopback(args.agent_listen).to_string()]),
             replicas: 1,
+            scale_inflight_threshold: 0,
             trust_forwarded: args.trust_forwarded,
             cf_headers: vec![],
             colo: args.colo.filter(|c| !c.is_empty()),

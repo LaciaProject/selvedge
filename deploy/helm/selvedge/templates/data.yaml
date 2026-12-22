@@ -7,7 +7,9 @@ metadata:
   labels: {{- include "selvedge.labels" . | nindent 4 }}
     app.kubernetes.io/component: data
 spec:
+  {{- if not .Values.autoscaling.data.enabled }}
   replicas: {{ include "selvedge.replicas" $c }}
+  {{- end }}
   selector:
     matchLabels: {{- include "selvedge.selector" $c | nindent 6 }}
   template:

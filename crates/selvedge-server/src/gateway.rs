@@ -21,7 +21,7 @@ use hyper::body::Incoming;
 use selvedge_store::Route;
 use sha2::{Digest, Sha256};
 
-use crate::agent::{ACCOUNT_HEADER, SCRIPT_HEADER, TOKEN_HEADER};
+use crate::agent::{ACCOUNT_HEADER, EVENT_SCRIPT_HEADER, SCRIPT_HEADER, TOKEN_HEADER};
 use crate::proxy::{self, Body};
 
 #[derive(Clone, Debug)]
@@ -42,8 +42,12 @@ pub struct GatewayConfig {
     pub api_url: String,
     pub internal_token: String,
     pub runners: Runners,
-    /// How many runners serve each account.
+    /// How many runners serve each worker/account by default.
     pub replicas: usize,
+    /// Bounded-load scale-out threshold: when every runner in the active set
+    /// has at least this many in-flight requests for the target, the gateway
+    /// overflows to additional ranked runners (`0` disables dynamic scale-out).
+    pub scale_inflight_threshold: usize,
     /// Trust `x-forwarded-for`/`x-forwarded-proto` from the load balancer.
     pub trust_forwarded: bool,
     /// `request.cf` fields read from request headers the load balancer sets
@@ -220,6 +224,48 @@ impl TokenBucket {
     }
 }
 
+#[derive(Clone, Default)]
+struct InflightTracker {
+    counts: Arc<Mutex<HashMap<(String, String), usize>>>,
+}
+
+impl InflightTracker {
+    fn count(&self, key: &str, runner: &str) -> usize {
+        self.counts.lock().expect("poisoned").get(&(key.to_owned(), runner.to_owned())).copied().unwrap_or(0)
+    }
+
+    fn acquire(&self, key: &str, runner: &str) -> InflightGuard {
+        let map_key = (key.to_owned(), runner.to_owned());
+        {
+            let mut map = self.counts.lock().expect("poisoned");
+            *map.entry(map_key.clone()).or_default() += 1;
+        }
+        crate::metrics::GATEWAY_INFLIGHT_REQUESTS.add(&[], 1);
+        InflightGuard { counts: self.counts.clone(), key: map_key }
+    }
+}
+
+struct InflightGuard {
+    counts: Arc<Mutex<HashMap<(String, String), usize>>>,
+    key: (String, String),
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        {
+            let mut map = self.counts.lock().expect("poisoned");
+            if let Some(v) = map.get_mut(&self.key) {
+                if *v <= 1 {
+                    map.remove(&self.key);
+                } else {
+                    *v -= 1;
+                }
+            }
+        }
+        crate::metrics::GATEWAY_INFLIGHT_REQUESTS.add(&[], -1);
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     routes: RwLock<HashMap<String, Route>>,
@@ -249,6 +295,8 @@ struct Shared {
     geoip: crate::geoip::GeoIp,
     /// Runner addresses that passed their last health check, sorted.
     healthy: RwLock<Vec<String>>,
+    /// Per-(route_key, runner) in-flight requests for bounded-load dynamic scaling.
+    inflight: InflightTracker,
     /// Stopping: health checks fail, requests are still served.
     draining: std::sync::atomic::AtomicBool,
     /// The route table has loaded at least once.
@@ -496,13 +544,13 @@ async fn check_runners(http: &reqwest::Client, cfg: &GatewayConfig, shared: &Sha
     }
 }
 
-/// The runners for an account, best first (rendezvous hashing).
-pub fn rank(account: &str, runners: &[String]) -> Vec<String> {
+/// The runners for a routing key, best first (rendezvous hashing).
+pub fn rank(key: &str, runners: &[String]) -> Vec<String> {
     let mut scored: Vec<_> = runners
         .iter()
         .map(|r| {
             let mut h = Sha256::new();
-            h.update(account.as_bytes());
+            h.update(key.as_bytes());
             h.update([0]);
             h.update(r.as_bytes());
             (h.finalize(), r.clone())
@@ -510,6 +558,61 @@ pub fn rank(account: &str, runners: &[String]) -> Vec<String> {
         .collect();
     scored.sort_by_key(|s| std::cmp::Reverse(s.0));
     scored.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Routing hash key: per-worker for user scripts so different workers of one
+/// account spread across runners; per-account for reserved system services
+/// (`selvedge-d1`, `selvedge-workflows`, `selvedge-events`).
+pub fn route_key(account: &str, service: &str) -> String {
+    if service.is_empty() || service.starts_with(selvedge_core::ids::RESERVED_SCRIPT_PREFIX) {
+        account.to_owned()
+    } else {
+        format!("{account}\0{service}")
+    }
+}
+
+/// Orders healthy runners for `key` using rendezvous hashing with bounded-load
+/// dynamic scale-out:
+/// - Normally routes within the top `base_replicas` runners, picking the runner
+///   with the fewest in-flight requests (random tie-breaking keeps the set warm).
+/// - When `scale_threshold > 0` and every runner in the current active set has
+///   at least `scale_threshold` in-flight requests, dynamically expands the
+///   active set to include additional ranked runners so hot workers scale out
+///   across the runner fleet automatically.
+/// - Remaining ranked runners follow as connection-failure fallbacks.
+fn select_runners(
+    key: &str,
+    healthy: &[String],
+    base_replicas: usize,
+    scale_threshold: usize,
+    inflight: &InflightTracker,
+) -> (Vec<String>, bool) {
+    let mut ranked = rank(key, healthy);
+    if ranked.is_empty() {
+        return (ranked, false);
+    }
+    let base = base_replicas.clamp(1, ranked.len());
+    let mut active_set = base;
+    if scale_threshold > 0 {
+        while active_set < ranked.len()
+            && ranked[..active_set].iter().all(|r| inflight.count(key, r) >= scale_threshold)
+        {
+            active_set += 1;
+        }
+    }
+    let scaled_out = active_set > base;
+
+    // Order the active set by least in-flight requests, breaking ties randomly
+    // so idle/equal-load traffic spreads evenly and keeps the base set warm.
+    let mut active: Vec<(usize, u64, String)> = ranked[..active_set]
+        .iter()
+        .map(|r| (inflight.count(key, r), rand::random::<u64>(), r.clone()))
+        .collect();
+    active.sort_by_key(|(load, tie, _)| (*load, *tie));
+    for (slot, (_, _, addr)) in ranked[..active_set].iter_mut().zip(active) {
+        *slot = addr;
+    }
+    (ranked, scaled_out)
 }
 
 fn hostname(req: &Request<Incoming>) -> Option<String> {
@@ -573,6 +676,7 @@ async fn route(
         }
         _ => None,
     };
+    let event_script = if internal { header(EVENT_SCRIPT_HEADER) } else { None };
 
     // Snapshot client-supplied Access credentials before stripping spoofable headers.
     let raw_host_header = header("host");
@@ -1114,6 +1218,11 @@ async fn route(
     };
     headers.insert(ACCOUNT_HEADER, account);
     headers.insert(SCRIPT_HEADER, script);
+    if let Some(ev) = &event_script
+        && let Ok(v) = HeaderValue::from_str(ev)
+    {
+        headers.insert(EVENT_SCRIPT_HEADER, v);
+    }
     headers.insert(TOKEN_HEADER, token);
     // `request.cf`: what the gateway knows, and what the load balancer's
     // headers say (`--cf-header`).
@@ -1123,7 +1232,9 @@ async fn route(
     }
 
     let healthy = shared.healthy.read().expect("poisoned").clone();
-    let mut ranked = rank(route.account_id.as_str(), &healthy);
+    let rkey = route_key(route.account_id.as_str(), event_script.as_deref().unwrap_or(&route.service));
+    let (ranked, scaled_out) =
+        select_runners(&rkey, &healthy, cfg.replicas, cfg.scale_inflight_threshold, &shared.inflight);
     if ranked.is_empty() {
         let resp = proxy::full(StatusCode::SERVICE_UNAVAILABLE, "no runners available");
         if !internal {
@@ -1139,13 +1250,13 @@ async fn route(
         }
         return resp;
     }
-    // Spread over the account's set; the rest of the ranking is the fallback.
-    let set = cfg.replicas.clamp(1, ranked.len());
-    let first = rand::random_range(0..set);
-    ranked[..set].rotate_left(first);
+    if scaled_out {
+        crate::metrics::GATEWAY_SCALE_OUT_REQUESTS.inc(&[]);
+    }
 
     let mut req = req.map(http_body_util::BodyExt::boxed);
     for addr in &ranked {
+        let _inflight_guard = shared.inflight.acquire(&rkey, addr);
         match proxy::POOL.request(addr, crate::tls::Role::Runner, req).await {
             Ok(mut r) => {
                 apply_response_transforms(r.headers_mut(), &resp_remove_headers, &resp_set_headers);
@@ -1930,6 +2041,7 @@ mod tests {
             internal_token: String::new(),
             runners: Runners::Static(vec![]),
             replicas: 1,
+            scale_inflight_threshold: 16,
             trust_forwarded: true,
             cf_headers: parse_cf_headers(&cf_headers.iter().map(|s| s.to_string()).collect::<Vec<_>>())
                 .unwrap(),
@@ -2020,6 +2132,47 @@ mod tests {
         let removed = a[4].clone();
         let fewer: Vec<_> = runners.iter().filter(|r| **r != removed).cloned().collect();
         assert_eq!(rank("acct", &fewer)[..2], a[..2]);
+    }
+
+    #[test]
+    fn bounded_load_scales_out_and_picks_least_inflight() {
+        let runners: Vec<String> = (0..4).map(|i| format!("10.0.0.{i}:9000")).collect();
+        let key = route_key("acct1", "hot-worker");
+        let base_order = rank(&key, &runners);
+        let tracker = InflightTracker::default();
+
+        // Under threshold: stays in base set (2 runners) and picks the less-loaded one.
+        let g0 = tracker.acquire(&key, &base_order[0]);
+        let (picked, scaled) = select_runners(&key, &runners, 2, 2, &tracker);
+        assert!(!scaled);
+        assert_eq!(picked[0], base_order[1], "should pick runner with 0 inflight over 1");
+
+        // Saturate both base runners (>= threshold = 2): dynamically expands to runner #2.
+        let g1 = tracker.acquire(&key, &base_order[0]);
+        let g2 = tracker.acquire(&key, &base_order[1]);
+        let g3 = tracker.acquire(&key, &base_order[1]);
+        let (picked, scaled) = select_runners(&key, &runners, 2, 2, &tracker);
+        assert!(scaled);
+        assert_eq!(picked[0], base_order[2], "overflow should route to 3rd ranked runner");
+
+        // Threshold 0 disables scale-out even when saturated.
+        let (picked_fixed, scaled_fixed) = select_runners(&key, &runners, 2, 0, &tracker);
+        assert!(!scaled_fixed);
+        assert!(picked_fixed[0] == base_order[0] || picked_fixed[0] == base_order[1]);
+
+        // Dropping guards restores counts to zero and shrinks active set back to base.
+        drop((g0, g1, g2, g3));
+        assert_eq!(tracker.count(&key, &base_order[0]), 0);
+        let (_, scaled_after) = select_runners(&key, &runners, 2, 2, &tracker);
+        assert!(!scaled_after);
+    }
+
+    #[test]
+    fn route_key_separates_workers_and_pins_system_services() {
+        assert_ne!(route_key("acct1", "worker-a"), route_key("acct1", "worker-b"));
+        assert_eq!(route_key("acct1", "selvedge-d1"), "acct1");
+        assert_eq!(route_key("acct1", "selvedge-events"), "acct1");
+        assert_eq!(route_key("acct1", ""), "acct1");
     }
 
     #[test]

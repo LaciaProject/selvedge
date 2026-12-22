@@ -20,16 +20,45 @@ use std::time::Duration;
 
 use anyhow::Result;
 use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use selvedge_core::AccountId;
 
 use crate::proxy::{self, Body, Target};
 
+pub use limits::ProcessKey;
 pub use manager::Manager;
 
 pub const ACCOUNT_HEADER: &str = "x-selvedge-account";
 pub const SCRIPT_HEADER: &str = "x-selvedge-script";
+/// Target script name for `selvedge-events` (Cron / Queue) deliveries so the
+/// agent can route them to the script's isolated worker process.
+pub const EVENT_SCRIPT_HEADER: &str = "x-selvedge-event-script";
 pub const TOKEN_HEADER: &str = "x-selvedge-token";
+
+/// Process isolation granularity in the runner agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IsolationMode {
+    /// Hybrid worker-level isolation: independent scripts run in separate
+    /// workerd processes with independent memory/CPU/hang limits and idle
+    /// eviction, while DO/Workflow/Service-Binding-coupled scripts stay in the
+    /// account's shared cluster process.
+    #[default]
+    Worker,
+    /// Legacy mode: all scripts of an account share one workerd process.
+    Account,
+}
+
+impl std::str::FromStr for IsolationMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "worker" => Ok(Self::Worker),
+            "account" => Ok(Self::Account),
+            other => anyhow::bail!("unknown isolation mode `{other}` (expected `worker` or `account`)"),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct AgentCluster {
@@ -101,7 +130,9 @@ pub struct AgentConfig {
     pub asset_cache_bytes: u64,
     /// Run each account's workerd as its own user, from this range.
     pub account_uids: Option<std::ops::Range<u32>>,
-    /// CPU, memory and process limits per account process.
+    /// Process isolation granularity (`worker` or `account`).
+    pub isolation_mode: IsolationMode,
+    /// CPU, memory and process limits per supervised workerd process.
     pub limits: Option<limits::Limits>,
     /// Kill an account process that has not answered a health probe for this
     /// long (a request stuck in a loop blocks the whole process).
@@ -165,13 +196,13 @@ pub async fn run(cfg: AgentConfig, shutdown: impl std::future::Future<Output = (
                 loop {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     let pids = manager.live_pids().await;
-                    for (account, action) in w.check(&pids, &l) {
-                        let pid = pids.iter().find(|(a, _)| *a == account).map(|(_, p)| *p);
+                    for (key, action) in w.check(&pids, &l) {
+                        let pid = pids.iter().find(|(k, _)| *k == key).map(|(_, p)| *p);
                         if let (limits::Action::Kill, Some(pid)) = (action, pid) {
                             // A restart can take a while (a Durable Object
-                            // handoff); other accounts are still checked.
+                            // handoff); other processes are still checked.
                             let manager = manager.clone();
-                            tokio::spawn(async move { manager.restart_over_limit(&account, pid).await });
+                            tokio::spawn(async move { manager.restart_over_limit(&key, pid).await });
                         }
                     }
                 }
@@ -343,6 +374,7 @@ async fn run_request(
     let Ok(account) = account.parse::<AccountId>() else {
         return proxy::full(StatusCode::BAD_REQUEST, "bad account");
     };
+    let event_script = header(EVENT_SCRIPT_HEADER);
     // `request.cf` from the gateway if it sent a JSON object; otherwise an
     // empty one, so `request.cf.country` reads undefined instead of throwing.
     let cf = header(selvedge_workerd::render::CF_HEADER)
@@ -353,11 +385,67 @@ async fn run_request(
         req.headers_mut().insert(selvedge_workerd::render::CF_HEADER, v);
     }
 
-    let live = match manager.ensure(&account).await {
+    // For `selvedge-events` (Cron / Queue delivery), route to the process
+    // hosting the target script. If the caller is an older pod that did not
+    // send `x-selvedge-event-script`, inspect the JSON body as a fallback.
+    if script == selvedge_workerd::render::EVENTS_SERVICE {
+        if let Some(target_script) = event_script {
+            let live = match manager.ensure_script(&account, &target_script).await {
+                Ok(manager::Lookup::Ready(live)) => live,
+                Ok(manager::Lookup::NotFound) => {
+                    return proxy::full(StatusCode::NOT_FOUND, "Worker not found");
+                }
+                Err(e) => {
+                    tracing::error!(%account, script = %target_script, error = %format!("{e:#}"), "worker process unavailable");
+                    return proxy::full(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable");
+                }
+            };
+            let Some(socket) = live.sockets.get(&script) else {
+                return proxy::full(StatusCode::NOT_FOUND, "Worker not found");
+            };
+            return match proxy::forward(Target::Unix(socket), req).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!(%account, script = %target_script, error = %e, "forwarding event to workerd failed");
+                    proxy::full(StatusCode::BAD_GATEWAY, "Worker unavailable")
+                }
+            };
+        }
+        let (parts, body) = req.into_parts();
+        let Ok(collected) = http_body_util::Limited::new(body, 4 << 20).collect().await else {
+            return proxy::full(StatusCode::BAD_REQUEST, "event payload too large");
+        };
+        let bytes = collected.to_bytes();
+        let target_script = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v["script"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| script.clone());
+        let live = match manager.ensure_script(&account, &target_script).await {
+            Ok(manager::Lookup::Ready(live)) => live,
+            Ok(manager::Lookup::NotFound) => return proxy::full(StatusCode::NOT_FOUND, "Worker not found"),
+            Err(e) => {
+                tracing::error!(%account, script = %target_script, error = %format!("{e:#}"), "worker process unavailable");
+                return proxy::full(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable");
+            }
+        };
+        let Some(socket) = live.sockets.get(&script) else {
+            return proxy::full(StatusCode::NOT_FOUND, "Worker not found");
+        };
+        let rebuilt = Request::from_parts(parts, Full::new(bytes).map_err(|e| match e {}).boxed());
+        return match proxy::forward_body(Target::Unix(socket), rebuilt).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(%account, script = %target_script, error = %e, "forwarding event to workerd failed");
+                proxy::full(StatusCode::BAD_GATEWAY, "Worker unavailable")
+            }
+        };
+    }
+
+    let live = match manager.ensure_script(&account, &script).await {
         Ok(manager::Lookup::Ready(live)) => live,
         Ok(manager::Lookup::NotFound) => return proxy::full(StatusCode::NOT_FOUND, "Worker not found"),
         Err(e) => {
-            tracing::error!(%account, error = %format!("{e:#}"), "account process unavailable");
+            tracing::error!(%account, %script, error = %format!("{e:#}"), "worker process unavailable");
             return proxy::full(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable");
         }
     };

@@ -1,25 +1,35 @@
-//! One workerd process per account, started on demand, replaced on deploy and
+//! Supervised `workerd` processes, started on demand, replaced on deploy, and
 //! stopped when idle.
 //!
-//! A deploy starts the new process before stopping the old one, so requests keep
-//! flowing. In cluster mode the old process drains on SIGTERM and deregisters,
-//! so the new one takes its Durable Objects on their next request. Without
-//! cluster mode (single-node Durable Objects) the old process must stop first,
-//! because two processes cannot open the same local SQLite files.
+//! In `IsolationMode::Worker` (default), independent scripts run in their own
+//! dedicated `workerd` process (`ProcessKey::Worker`), giving each Worker its
+//! own memory/CPU cgroup or watchdog limit, hang-timeout probe, deploy reload,
+//! and idle eviction. Scripts that host or bind Durable Objects, Workflows, or
+//! cross-script Service Bindings—along with D1 and Workflows system workers—run
+//! in the account's shared cluster process (`ProcessKey::Account`), preserving
+//! 100% compatibility with existing S3 Durable Object storage and native JS RPC.
+//!
+//! In `IsolationMode::Account` (legacy), every script of an account shares one
+//! `workerd` process (`ProcessKey::Account`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use selvedge_core::{AccountBundle, AccountId};
-use selvedge_workerd::{ClusterOptions, RenderOptions, WorkerdProcess, render};
+use selvedge_workerd::{
+    ClusterOptions, IsolationPlan, RenderOptions, WorkerdProcess, isolated_worker_bundle, partition_bundle,
+    process_fingerprint, render, render_isolated_worker, render_shared_subset, shared_subset_bundle,
+};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use super::AgentConfig;
+use super::limits::ProcessKey;
 use super::s3proxy::{Credentials, Retired, S3Proxy};
+use super::{AgentConfig, IsolationMode};
 
 /// How long a known generation is trusted before a request triggers a check.
 /// Deploys normally arrive sooner, through [`Manager::watch`].
@@ -77,9 +87,11 @@ struct Storage {
     account: AccountId,
 }
 
-/// A running account process.
+/// A running workerd process (either an isolated worker or an account's shared
+/// cluster process).
 pub struct Live {
-    pub generation: i64,
+    generation: AtomicI64,
+    fingerprint: String,
     pub sockets: HashMap<String, PathBuf>,
     /// Gradual deployments: script to (canary share 0-100, canary version id).
     pub splits: HashMap<String, (f64, String)>,
@@ -93,7 +105,7 @@ pub struct Live {
     /// A workerd cluster member, which hands its objects off when it stops.
     clustered: bool,
     /// The process was found exited on its own (counted in metrics once).
-    exited: std::sync::atomic::AtomicBool,
+    exited: AtomicBool,
     /// The process's containers: ended with it.
     containers: Option<(Arc<super::dockershim::Shim>, String)>,
     /// The process's storage key, retired once it has exited.
@@ -101,13 +113,21 @@ pub struct Live {
 }
 
 impl Live {
+    pub fn generation(&self) -> i64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    fn set_generation(&self, g: i64) {
+        self.generation.store(g, Ordering::Relaxed);
+    }
+
     /// Whether the process runs. One that exited on its own (a crash, a
     /// kernel OOM kill) is counted once.
     async fn alive(&self) -> bool {
         match self.process.lock().await.as_mut() {
             Some(p) => {
                 let alive = p.alive();
-                if !alive && !self.exited.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if !alive && !self.exited.swap(true, Ordering::SeqCst) {
                     crate::metrics::AGENT_PROCESS_EXITS.inc(&[]);
                 }
                 alive
@@ -129,7 +149,7 @@ impl Live {
     async fn stop(&self, grace: Duration, reason: &'static str) {
         if let Some(p) = self.process.lock().await.take() {
             crate::metrics::AGENT_PROCESSES.add(&[], -1);
-            if !self.exited.load(std::sync::atomic::Ordering::SeqCst) {
+            if !self.exited.load(Ordering::SeqCst) {
                 crate::metrics::AGENT_PROCESS_STOPS.inc(&[reason]);
             }
             let exited = p.stop(grace).await;
@@ -151,22 +171,40 @@ impl Live {
 }
 
 #[derive(Default)]
-struct Slot {
+struct ProcessSlot {
     live: Option<Arc<Live>>,
-    checked_at: Option<Instant>,
-    binding_socket: Option<PathBuf>,
     /// Bumped on each start so render directories never collide.
     starts: u64,
-    /// A background generation check is running.
+}
+
+/// Per-process state. `slot` is only ever held briefly; `start` serializes
+/// starts and stops for this process key alone.
+#[derive(Default)]
+struct ProcessState {
+    slot: Mutex<ProcessSlot>,
+    start: Mutex<()>,
+}
+
+#[derive(Clone)]
+struct AccountMeta {
+    generation: i64,
+    bundle: Arc<AccountBundle>,
+    plan: IsolationPlan,
+    checked_at: Instant,
+}
+
+#[derive(Default)]
+struct AccountMetaSlot {
+    meta: Option<AccountMeta>,
     refreshing: bool,
 }
 
-/// Per-account state. `slot` is only ever held briefly; `start` serializes
-/// generation checks and process starts, which can take a while.
+/// Account-wide state shared across all processes belonging to one account.
 #[derive(Default)]
-struct AccountState {
-    slot: Mutex<Slot>,
-    start: Mutex<()>,
+struct AccountShared {
+    binding_socket: Mutex<Option<PathBuf>>,
+    meta: Mutex<AccountMetaSlot>,
+    fetch: Mutex<()>,
 }
 
 pub struct Manager {
@@ -177,14 +215,15 @@ pub struct Manager {
     /// a refresh for long.
     control: reqwest::Client,
     max_date: String,
-    accounts: StdMutex<HashMap<AccountId, Arc<AccountState>>>,
-    last_used: StdMutex<HashMap<AccountId, Instant>>,
+    accounts: StdMutex<HashMap<AccountId, Arc<AccountShared>>>,
+    processes: StdMutex<HashMap<ProcessKey, Arc<ProcessState>>>,
+    last_used: StdMutex<HashMap<ProcessKey, Instant>>,
     /// Scripts someone is tailing, from the change feed.
     tails: super::bindings::Tailed,
     uids: Option<super::uids::Uids>,
     /// The agent's S3 proxy for Durable Object storage, and its address.
     s3_proxy: Option<(Arc<S3Proxy>, std::net::SocketAddr)>,
-    /// Where account cgroups go, when the cgroup tree is writable.
+    /// Where process cgroups go, when the cgroup tree is writable.
     cgroup_dir: Option<PathBuf>,
     /// Durable Objects' containers, if this agent runs them.
     shim: Option<Arc<super::dockershim::Shim>>,
@@ -194,7 +233,7 @@ pub struct Manager {
 
 pub enum Lookup {
     Ready(Arc<Live>),
-    /// The account does not exist or has no scripts.
+    /// The account or script does not exist.
     NotFound,
 }
 
@@ -230,46 +269,142 @@ impl Manager {
                 .expect("HTTP client"),
             max_date,
             accounts: StdMutex::new(HashMap::new()),
+            processes: StdMutex::new(HashMap::new()),
             last_used: StdMutex::new(HashMap::new()),
             tails: super::bindings::Tailed::default(),
         }))
     }
 
-    fn account(&self, account: &AccountId) -> Arc<AccountState> {
+    fn account_shared(&self, account: &AccountId) -> Arc<AccountShared> {
         self.accounts.lock().expect("poisoned").entry(account.clone()).or_default().clone()
     }
 
-    /// The account's process. A running process is returned at once; checking
-    /// for a new generation happens in the background, so the request path
-    /// never waits on the control plane.
-    pub async fn ensure(self: &Arc<Self>, account: &AccountId) -> Result<Lookup> {
-        self.last_used.lock().expect("poisoned").insert(account.clone(), Instant::now());
-        let state = self.account(account);
-        {
-            let mut slot = state.slot.lock().await;
-            if let Some(live) = slot.live.clone() {
-                if live.alive().await {
-                    let stale = slot.checked_at.is_none_or(|t| t.elapsed() >= GENERATION_TTL);
-                    if stale && !slot.refreshing {
-                        slot.refreshing = true;
-                        let (me, account) = (self.clone(), account.clone());
-                        tokio::spawn(async move {
-                            if let Err(e) = me.rebuild(&account).await {
-                                tracing::warn!(%account, error = %format!("{e:#}"), "refreshing the account failed");
-                            }
-                            me.account(&account).slot.lock().await.refreshing = false;
-                        });
-                    }
-                    return Ok(Lookup::Ready(live));
+    fn process_state(&self, key: &ProcessKey) -> Arc<ProcessState> {
+        self.processes.lock().expect("poisoned").entry(key.clone()).or_default().clone()
+    }
+
+    fn account_process_keys(&self, account: &AccountId) -> Vec<ProcessKey> {
+        self.processes.lock().expect("poisoned").keys().filter(|k| k.account() == account).cloned().collect()
+    }
+
+    fn key_for_script(&self, account: &AccountId, script: &str, plan: &IsolationPlan) -> Option<ProcessKey> {
+        match self.cfg.isolation_mode {
+            IsolationMode::Account => Some(ProcessKey::Account(account.clone())),
+            IsolationMode::Worker => {
+                if script.starts_with(selvedge_core::ids::RESERVED_SCRIPT_PREFIX) {
+                    plan.needs_shared_process.then(|| ProcessKey::Account(account.clone()))
+                } else if plan.is_isolated(script) {
+                    Some(ProcessKey::Worker(account.clone(), script.to_owned()))
+                } else if plan.shared_scripts.contains(script) {
+                    Some(ProcessKey::Account(account.clone()))
+                } else {
+                    None
                 }
             }
         }
-        // No running process: this request has to wait for one.
-        self.rebuild(account).await
     }
 
-    /// Follows account changes and refreshes the accounts running here, so a
-    /// deploy reaches running processes within about a second plus start time.
+    fn touch(&self, key: &ProcessKey) {
+        self.last_used.lock().expect("poisoned").insert(key.clone(), Instant::now());
+    }
+
+    /// Returns the running process that serves `(account, script)`. A live
+    /// process is returned immediately; generation checks run in the
+    /// background so the request path never blocks on the control plane.
+    pub async fn ensure_script(self: &Arc<Self>, account: &AccountId, script: &str) -> Result<Lookup> {
+        let shared = self.account_shared(account);
+
+        // Fast path: use cached plan & running process without touching the API.
+        let cached_key = {
+            let mut m = shared.meta.lock().await;
+            if let Some(meta) = &m.meta {
+                let stale = meta.checked_at.elapsed() >= GENERATION_TTL;
+                let key = self.key_for_script(account, script, &meta.plan);
+                if key.is_some() && stale && !m.refreshing {
+                    m.refreshing = true;
+                    let (me, acct) = (self.clone(), account.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = me.refresh_account(&acct).await {
+                            tracing::warn!(account = %acct, error = %format!("{e:#}"), "refreshing account failed");
+                        }
+                        me.account_shared(&acct).meta.lock().await.refreshing = false;
+                    });
+                }
+                key
+            } else {
+                None
+            }
+        };
+
+        if let Some(key) = cached_key {
+            self.touch(&key);
+            let pstate = self.process_state(&key);
+            let live = pstate.slot.lock().await.live.clone();
+            if let Some(live) = live
+                && live.alive().await
+            {
+                return Ok(Lookup::Ready(live));
+            }
+        }
+
+        // Cold path (no running process or script not yet in cached plan):
+        // refresh account metadata (retrying from API if script wasn't known).
+        let force = {
+            let m = shared.meta.lock().await;
+            match &m.meta {
+                None => true,
+                Some(meta) => {
+                    meta.checked_at.elapsed() >= GENERATION_TTL
+                        || self.key_for_script(account, script, &meta.plan).is_none()
+                }
+            }
+        };
+        let meta = match self.load_meta(account, force).await {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Ok(Lookup::NotFound),
+            Err(e) => {
+                // While the control plane is unreachable, keep using cached
+                // metadata if we have it.
+                match shared.meta.lock().await.meta.clone() {
+                    Some(meta) => {
+                        tracing::warn!(%account, error = %format!("{e:#}"), "keeping cached account metadata");
+                        meta
+                    }
+                    None => return Err(e),
+                }
+            }
+        };
+
+        let Some(key) = self.key_for_script(account, script, &meta.plan) else {
+            return Ok(Lookup::NotFound);
+        };
+        self.touch(&key);
+        self.ensure_process(&key, &meta).await
+    }
+
+    /// Resolves the account's `selvedge-d1` Unix socket so isolated worker
+    /// processes can forward D1 binding calls over the binding socket.
+    pub fn d1_socket(
+        self: &Arc<Self>,
+        account: AccountId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<PathBuf>> + Send>> {
+        let me = self.clone();
+        Box::pin(async move {
+            match me.ensure_script(&account, selvedge_workerd::render::D1_SERVICE).await {
+                Ok(Lookup::Ready(live)) => live.sockets.get(selvedge_workerd::render::D1_SERVICE).cloned(),
+                Ok(Lookup::NotFound) => None,
+                Err(e) => {
+                    tracing::warn!(%account, error = %format!("{e:#}"), "starting D1 process failed");
+                    None
+                }
+            }
+        })
+    }
+
+    /// Follows account changes and refreshes affected processes running here,
+    /// so a deploy reaches running processes within about a second plus start
+    /// time. In `worker` isolation mode, unchanged workers of the same account
+    /// are NOT restarted.
     pub async fn watch(self: Arc<Self>) {
         let mut cursor: Option<i64> = None;
         loop {
@@ -298,13 +433,15 @@ impl Manager {
                 else {
                     continue;
                 };
-                let running = self.accounts.lock().expect("poisoned").get(&account).cloned();
-                let Some(state) = running else { continue };
-                let stale = state.slot.lock().await.live.as_ref().is_some_and(|l| l.generation != generation);
+                let shared = self.accounts.lock().expect("poisoned").get(&account).cloned();
+                let Some(shared) = shared else { continue };
+                let stale =
+                    shared.meta.lock().await.meta.as_ref().is_some_and(|m| m.generation != generation)
+                        || !self.account_process_keys(&account).is_empty();
                 if stale {
                     let (me, account) = (self.clone(), account.clone());
                     tokio::spawn(async move {
-                        if let Err(e) = me.rebuild(&account).await {
+                        if let Err(e) = me.refresh_account(&account).await {
                             tracing::warn!(%account, error = %format!("{e:#}"), "applying a deploy failed");
                         }
                     });
@@ -325,22 +462,127 @@ impl Manager {
         }
     }
 
-    /// Checks the account's generation and starts a new process if it changed.
-    /// While the control plane is unreachable, a running process keeps serving.
-    async fn rebuild(self: &Arc<Self>, account: &AccountId) -> Result<Lookup> {
-        let state = self.account(account);
-        let _start = state.start.lock().await;
-        let current = state.slot.lock().await.live.clone();
+    async fn load_meta(self: &Arc<Self>, account: &AccountId, force: bool) -> Result<Option<AccountMeta>> {
+        let shared = self.account_shared(account);
+        let _fetch = shared.fetch.lock().await;
+        if !force
+            && let Some(meta) = shared.meta.lock().await.meta.clone()
+            && meta.checked_at.elapsed() < GENERATION_TTL
+        {
+            return Ok(Some(meta));
+        }
+
+        let Some(generation) = self.generation(account).await? else {
+            shared.meta.lock().await.meta = None;
+            self.stop_account_processes(account, "removed").await;
+            return Ok(None);
+        };
+        if let Some(existing) = shared.meta.lock().await.meta.as_mut()
+            && existing.generation == generation
+        {
+            existing.checked_at = Instant::now();
+            return Ok(Some(existing.clone()));
+        }
+
+        let bundle = Arc::new(self.bundle(account).await?);
+        if bundle.scripts.is_empty() && bundle.d1_databases.is_empty() {
+            shared.meta.lock().await.meta = None;
+            self.stop_account_processes(account, "removed").await;
+            return Ok(None);
+        }
+        let plan = partition_bundle(&bundle);
+        let meta = AccountMeta { generation: bundle.generation, bundle, plan, checked_at: Instant::now() };
+        shared.meta.lock().await.meta = Some(meta.clone());
+        Ok(Some(meta))
+    }
+
+    /// Reconciles all running processes for `account` against the latest bundle
+    /// from the API. Only processes whose content fingerprint changed are
+    /// restarted; removed or re-classified processes are stopped cleanly.
+    async fn refresh_account(self: &Arc<Self>, account: &AccountId) -> Result<()> {
+        let Some(meta) = self.load_meta(account, true).await? else {
+            return Ok(());
+        };
+        let keys = self.account_process_keys(account);
+        for key in keys {
+            let pstate = self.process_state(&key);
+            let live = pstate.slot.lock().await.live.clone();
+            let Some(live) = live else { continue };
+            if !live.alive().await {
+                continue;
+            }
+            let still_valid = match (&self.cfg.isolation_mode, &key) {
+                (IsolationMode::Account, ProcessKey::Account(_)) => true,
+                (IsolationMode::Account, ProcessKey::Worker(_, _)) => false,
+                (IsolationMode::Worker, ProcessKey::Account(_)) => meta.plan.needs_shared_process,
+                (IsolationMode::Worker, ProcessKey::Worker(_, s)) => meta.plan.is_isolated(s),
+            };
+            if !still_valid {
+                stop_current(&pstate, "removed").await;
+                continue;
+            }
+            let Some(fp) = self.fingerprint_for(&key, &meta) else {
+                stop_current(&pstate, "removed").await;
+                continue;
+            };
+            if live.fingerprint == fp {
+                live.set_generation(meta.generation);
+                continue;
+            }
+            let (me, key, meta) = (self.clone(), key, meta.clone());
+            tokio::spawn(async move {
+                if let Err(e) = me.ensure_process(&key, &meta).await {
+                    tracing::warn!(process = %key, error = %format!("{e:#}"), "rebuilding process failed");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn fingerprint_for(&self, key: &ProcessKey, meta: &AccountMeta) -> Option<String> {
+        let sub = match (&self.cfg.isolation_mode, key) {
+            (IsolationMode::Account, ProcessKey::Account(_)) => (*meta.bundle).clone(),
+            (IsolationMode::Worker, ProcessKey::Account(_)) => {
+                if !meta.plan.needs_shared_process {
+                    return None;
+                }
+                shared_subset_bundle(&meta.bundle, &meta.plan)
+            }
+            (IsolationMode::Worker, ProcessKey::Worker(_, script)) => {
+                if !meta.plan.is_isolated(script) {
+                    return None;
+                }
+                isolated_worker_bundle(&meta.bundle, script).ok()?
+            }
+            (IsolationMode::Account, ProcessKey::Worker(_, _)) => return None,
+        };
+        Some(process_fingerprint(&sub))
+    }
+
+    async fn ensure_process(self: &Arc<Self>, key: &ProcessKey, meta: &AccountMeta) -> Result<Lookup> {
+        let pstate = self.process_state(key);
+        let _start = pstate.start.lock().await;
+        let current = pstate.slot.lock().await.live.clone();
         let current = match current {
             Some(live) if live.alive().await => Some(live),
             _ => None,
         };
-        match self.rebuild_locked(account, &state, current.clone()).await {
+        let Some(fp) = self.fingerprint_for(key, meta) else {
+            stop_current(&pstate, "removed").await;
+            return Ok(Lookup::NotFound);
+        };
+        if let Some(live) = &current
+            && live.fingerprint == fp
+        {
+            live.set_generation(meta.generation);
+            return Ok(Lookup::Ready(live.clone()));
+        }
+
+        match self.start_process_locked(key, &pstate, meta, &fp).await {
             Ok(lookup) => Ok(lookup),
             Err(e) => match current {
                 Some(live) => {
-                    tracing::warn!(%account, error = %format!("{e:#}"), "keeping the running generation");
-                    state.slot.lock().await.checked_at = Some(Instant::now());
+                    tracing::warn!(process = %key, error = %format!("{e:#}"), "keeping the running generation");
                     Ok(Lookup::Ready(live))
                 }
                 None => Err(e),
@@ -348,58 +590,49 @@ impl Manager {
         }
     }
 
-    async fn rebuild_locked(
+    async fn start_process_locked(
         self: &Arc<Self>,
-        account: &AccountId,
-        state: &AccountState,
-        current: Option<Arc<Live>>,
+        key: &ProcessKey,
+        pstate: &ProcessState,
+        meta: &AccountMeta,
+        fingerprint: &str,
     ) -> Result<Lookup> {
-        let Some(generation) = self.generation(account).await? else {
-            stop_current(state).await;
-            return Ok(Lookup::NotFound);
-        };
-        if let Some(live) = &current {
-            if live.generation == generation {
-                state.slot.lock().await.checked_at = Some(Instant::now());
-                return Ok(Lookup::Ready(live.clone()));
-            }
-        }
-
+        let account = key.account();
         let starting = Instant::now();
-        let bundle = self.bundle(account).await?;
-        if bundle.scripts.is_empty() && bundle.d1_databases.is_empty() {
-            stop_current(state).await;
-            state.slot.lock().await.checked_at = Some(Instant::now());
-            return Ok(Lookup::NotFound);
-        }
+        let bundle = &meta.bundle;
 
         let uid = self.uids.as_ref().map(|u| u.uid(account)).transpose()?;
         let account_dir = self.cfg.state_dir.join("a").join(account.as_str());
-        for dir in [self.account_run_dir(account), account_dir.clone()] {
-            std::fs::create_dir_all(&dir)?;
+        let account_run = self.account_run_dir(account);
+        let slot_dir_name = key.slot_dir_name();
+        let slot_state_dir = account_dir.join(&slot_dir_name);
+        let slot_run_dir = account_run.join(&slot_dir_name);
+        for dir in [&account_run, &account_dir, &slot_state_dir, &slot_run_dir] {
+            std::fs::create_dir_all(dir)?;
             if let Some(uid) = uid {
-                super::uids::own(&dir, uid, 0o700)?;
+                super::uids::own(dir, uid, 0o700)?;
             }
         }
-        let (binding_socket, starts) = {
-            let mut slot = state.slot.lock().await;
-            if slot.binding_socket.is_none() {
-                let p = self.account_run_dir(account).join("b.sock");
-                super::bindings::serve(
-                    self.cfg.clone(),
-                    account.clone(),
-                    &p,
-                    self.tails.clone(),
-                    self.http.clone(),
-                    uid,
-                )?;
-                slot.binding_socket = Some(p);
-            }
+
+        let binding_socket = self.ensure_binding_socket(account, uid).await?;
+        let starts = {
+            let mut slot = pstate.slot.lock().await;
             slot.starts += 1;
-            (slot.binding_socket.clone().expect("set above"), slot.starts)
+            slot.starts
         };
 
-        let has_do = selvedge_workerd::render::uses_durable_objects(&bundle);
+        let is_isolated_worker =
+            matches!((&self.cfg.isolation_mode, key), (IsolationMode::Worker, ProcessKey::Worker(_, _)));
+        let scope_bundle = match (&self.cfg.isolation_mode, key) {
+            (IsolationMode::Account, ProcessKey::Account(_)) => (**bundle).clone(),
+            (IsolationMode::Worker, ProcessKey::Account(_)) => shared_subset_bundle(bundle, &meta.plan),
+            (IsolationMode::Worker, ProcessKey::Worker(_, script)) => isolated_worker_bundle(bundle, script)?,
+            (IsolationMode::Account, ProcessKey::Worker(_, _)) => {
+                bail!("worker process requested in account isolation mode")
+            }
+        };
+
+        let has_do = !is_isolated_worker && selvedge_workerd::render::uses_durable_objects(&scope_bundle);
         let cluster = if has_do { self.cluster_options(account) } else { None };
         if has_do && cluster.is_none() && !self.cfg.allow_local_durable_objects {
             bail!(
@@ -410,7 +643,7 @@ impl Manager {
         let local_do = has_do && cluster.is_none();
         if local_do {
             // Two processes cannot share local Durable Object files.
-            let old = state.slot.lock().await.live.take();
+            let old = pstate.slot.lock().await.live.take();
             if let Some(old) = old {
                 old.stop(DRAIN_GRACE, "replaced").await;
             }
@@ -418,33 +651,44 @@ impl Manager {
 
         let tag = format!("g{}-{starts}", bundle.generation);
         let do_dir =
-            if local_do { account_dir.join("do-local") } else { account_dir.join(format!("do-{tag}")) };
+            if local_do { account_dir.join("do-local") } else { slot_state_dir.join(format!("do-{tag}")) };
         let opts = RenderOptions {
-            dir: account_dir.join(&tag),
-            socket_dir: self.account_run_dir(account).join(&tag),
+            dir: slot_state_dir.join(&tag),
+            socket_dir: slot_run_dir.join(&tag),
             binding_socket,
             max_compatibility_date: self.max_date.clone(),
             do_storage_dir: do_dir.clone(),
             cluster,
             containers: match &self.shim {
-                Some(shim) if !bundle.containers.is_empty() => Some(selvedge_workerd::ContainerOptions {
-                    socket: self.account_run_dir(account).join(&tag).join("d.sock"),
-                    interceptor_image: shim.config().interceptor_image.clone(),
-                    // Unique to this process, on this runner.
-                    session: format!("{}-{}-{tag}", self.agent_id, &account.as_str()[..12]),
-                }),
+                Some(shim) if !is_isolated_worker && !scope_bundle.containers.is_empty() => {
+                    Some(selvedge_workerd::ContainerOptions {
+                        socket: slot_run_dir.join(&tag).join("d.sock"),
+                        interceptor_image: shim.config().interceptor_image.clone(),
+                        // Unique to this process, on this runner.
+                        session: format!("{}-{}-{tag}", self.agent_id, &account.as_str()[..12]),
+                    })
+                }
                 _ => None,
             },
         };
-        if self.shim.is_none() && !bundle.containers.is_empty() {
+        if self.shim.is_none() && !is_isolated_worker && !scope_bundle.containers.is_empty() {
             tracing::warn!(%account, "the account has container applications, but this agent does not run containers (--containers-url)");
         }
-        self.fetch_blobs(&bundle).await?;
+        self.fetch_blobs(&scope_bundle).await?;
         let blob_dir = self.cfg.state_dir.join("blobs");
         let source = move |sha: &str| -> Result<Vec<u8>> {
             std::fs::read(blob_dir.join(sha)).with_context(|| format!("blob {sha}"))
         };
-        let rendered = render(&bundle, &opts, &source)?;
+        let rendered = match (&self.cfg.isolation_mode, key) {
+            (IsolationMode::Account, ProcessKey::Account(_)) => render(bundle, &opts, &source)?,
+            (IsolationMode::Worker, ProcessKey::Account(_)) => {
+                render_shared_subset(bundle, &meta.plan, &opts, &source)?
+            }
+            (IsolationMode::Worker, ProcessKey::Worker(_, script)) => {
+                render_isolated_worker(bundle, script, &opts, &source)?
+            }
+            (IsolationMode::Account, ProcessKey::Worker(_, _)) => unreachable!(),
+        };
         if let Some(uid) = uid {
             std::fs::create_dir_all(&opts.socket_dir)?;
             super::uids::own(&opts.socket_dir, uid, 0o700)?;
@@ -462,7 +706,7 @@ impl Manager {
                         account: account.clone(),
                         id: c.session.clone(),
                         uid,
-                        classes: render::container_classes(&bundle)
+                        classes: selvedge_workerd::render::container_classes(&scope_bundle)
                             .into_iter()
                             .map(|(key, def)| {
                                 (
@@ -498,7 +742,7 @@ impl Manager {
             }
             _ => None,
         };
-        let label = format!("{account}/{tag}");
+        let label = format!("{key}/{tag}");
         let process = WorkerdProcess::start_as(
             &self.cfg.workerd,
             &rendered,
@@ -523,16 +767,17 @@ impl Manager {
             }
         };
         if let (Some(dir), Some(limits), Some(pid)) = (&self.cgroup_dir, &self.cfg.limits, process.pid()) {
-            if let Err(e) = super::limits::place(dir, account, pid, limits) {
-                tracing::warn!(%account, error = %e, "placing the account process in its cgroup failed");
+            if let Err(e) = super::limits::place(dir, key, pid, limits) {
+                tracing::warn!(process = %key, error = %e, "placing workerd process in its cgroup failed");
             }
         }
-        tracing::info!(%account, generation = bundle.generation, "account process ready");
+        tracing::info!(process = %key, generation = bundle.generation, "workerd process ready");
         crate::metrics::AGENT_PROCESSES.add(&[], 1);
         crate::metrics::AGENT_PROCESS_STARTS.inc(&[]);
         crate::metrics::AGENT_PROCESS_START_DURATION.observe(&[], starting.elapsed());
         let live = Arc::new(Live {
-            generation: bundle.generation,
+            generation: AtomicI64::new(bundle.generation),
+            fingerprint: fingerprint.to_owned(),
             sockets: rendered.sockets.iter().cloned().collect(),
             splits: rendered.splits.iter().map(|(s, p, v)| (s.clone(), (*p, v.clone()))).collect(),
             process: Mutex::new(Some(process)),
@@ -541,25 +786,53 @@ impl Manager {
             do_dir: (!local_do).then_some(do_dir),
             local_do,
             clustered: opts.cluster.is_some(),
-            exited: std::sync::atomic::AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             containers,
             storage: StdMutex::new(storage),
         });
-        let old = {
-            let mut slot = state.slot.lock().await;
-            slot.checked_at = Some(Instant::now());
-            slot.live.replace(live.clone())
-        };
+        let old = pstate.slot.lock().await.live.replace(live.clone());
         if let Some(timeout) = self.cfg.hang_timeout {
-            tokio::spawn(self.clone().monitor(account.clone(), live.clone(), timeout));
+            tokio::spawn(self.clone().monitor(key.clone(), live.clone(), timeout));
         }
         if live.storage.lock().expect("poisoned").is_some() {
-            tokio::spawn(self.clone().watch_exit(account.clone(), live.clone()));
+            tokio::spawn(self.clone().watch_exit(key.clone(), live.clone()));
         }
         if let Some(old) = old {
             tokio::spawn(async move { old.stop(DRAIN_GRACE, "replaced").await });
         }
         Ok(Lookup::Ready(live))
+    }
+
+    async fn ensure_binding_socket(
+        self: &Arc<Self>,
+        account: &AccountId,
+        uid: Option<u32>,
+    ) -> Result<PathBuf> {
+        let shared = self.account_shared(account);
+        let mut guard = shared.binding_socket.lock().await;
+        if let Some(p) = guard.as_ref() {
+            return Ok(p.clone());
+        }
+        let p = self.account_run_dir(account).join("b.sock");
+        let weak: Weak<Manager> = Arc::downgrade(self);
+        let d1_lookup: super::bindings::D1SocketLookup = Arc::new(move |acct| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let mgr = weak.upgrade()?;
+                mgr.d1_socket(acct).await
+            })
+        });
+        super::bindings::serve(
+            self.cfg.clone(),
+            account.clone(),
+            &p,
+            self.tails.clone(),
+            self.http.clone(),
+            uid,
+            d1_lookup,
+        )?;
+        *guard = Some(p.clone());
+        Ok(p)
     }
 
     /// Unix socket paths are limited to ~107 bytes, so the run directory uses a
@@ -615,8 +888,14 @@ impl Manager {
         let dir = self.cfg.state_dir.join("blobs");
         std::fs::create_dir_all(&dir)?;
         let modules = bundle.scripts.iter().flat_map(|s| &s.modules).map(|m| &m.sha256);
+        let canary_modules = bundle
+            .scripts
+            .iter()
+            .filter_map(|s| s.canary.as_ref())
+            .flat_map(|c| &c.script.modules)
+            .map(|m| &m.sha256);
         let manifests = bundle.scripts.iter().filter_map(|s| s.assets.as_ref()).map(|a| &a.manifest);
-        for sha in modules.chain(manifests) {
+        for sha in modules.chain(canary_modules).chain(manifests) {
             let path = dir.join(sha);
             if path.exists() {
                 continue;
@@ -629,30 +908,27 @@ impl Manager {
         Ok(())
     }
 
-    /// Every running account process: `(account, pid)`.
-    pub async fn live_pids(&self) -> Vec<(AccountId, u32)> {
+    /// Every running process: `(key, pid)`.
+    pub async fn live_pids(&self) -> Vec<(ProcessKey, u32)> {
         let states: Vec<_> =
-            self.accounts.lock().expect("poisoned").iter().map(|(a, s)| (a.clone(), s.clone())).collect();
+            self.processes.lock().expect("poisoned").iter().map(|(k, s)| (k.clone(), s.clone())).collect();
         let mut out = Vec::new();
-        for (account, state) in states {
+        for (key, state) in states {
             let live = state.slot.lock().await.live.clone();
             if let Some(live) = live
                 && let Some(pid) = live.process.lock().await.as_ref().and_then(WorkerdProcess::pid)
             {
-                out.push((account, pid));
+                out.push((key, pid));
             }
         }
         out
     }
 
-    /// Restarts an account's process that went over its limits, if `pid` is
-    /// still its process: SIGTERM, then SIGKILL after a grace period; the next
-    /// request starts a new one. In cluster mode the old process hands its
-    /// Durable Objects off meanwhile, and the new one takes each over as it is
-    /// released, so starts need not wait. With local Durable Objects they do,
-    /// since two processes cannot share the SQLite files.
-    pub async fn restart_over_limit(&self, account: &AccountId, pid: u32) {
-        let Some(state) = self.accounts.lock().expect("poisoned").get(account).cloned() else { return };
+    /// Restarts a process that went over its limits, if `pid` is still its
+    /// process: SIGTERM, then SIGKILL after a grace period; the next request
+    /// starts a new one.
+    pub async fn restart_over_limit(&self, key: &ProcessKey, pid: u32) {
+        let Some(state) = self.processes.lock().expect("poisoned").get(key).cloned() else { return };
         let start = state.start.lock().await;
         let live = {
             let mut slot = state.slot.lock().await;
@@ -670,18 +946,16 @@ impl Manager {
     }
 
     /// Probes a process's health worker until the process is replaced or
-    /// stopped. workerd runs all of a process's Workers on one thread and does
-    /// not limit CPU time, so a request stuck in a loop stops every Worker of
-    /// the account, and SIGTERM with them. A process that has not answered for
-    /// `timeout` is killed; the next request starts a new one.
-    async fn monitor(self: Arc<Self>, account: AccountId, live: Arc<Live>, timeout: Duration) {
+    /// stopped. A hung process is killed independently without affecting other
+    /// workers in the same account.
+    async fn monitor(self: Arc<Self>, key: ProcessKey, live: Arc<Live>, timeout: Duration) {
         let Some(socket) = live.sockets.get(selvedge_workerd::render::HEALTH_SERVICE).cloned() else {
             return;
         };
         let mut answered = Instant::now();
         loop {
             tokio::time::sleep(PROBE_INTERVAL).await;
-            if !self.is_current(&account, &live).await || !live.alive().await {
+            if !self.is_current(&key, &live).await || !live.alive().await {
                 return;
             }
             // Waits up to the deadline, so a process busy with long but finite
@@ -690,15 +964,15 @@ impl Manager {
             if tokio::time::timeout(left, selvedge_workerd::supervisor::probe(&socket)).await == Ok(true) {
                 answered = Instant::now();
             } else if answered.elapsed() >= timeout {
-                tracing::warn!(%account, generation = live.generation, ?timeout, "account process stopped responding; killing it");
-                self.stop_if_current(&account, &live, "hung").await;
+                tracing::warn!(process = %key, generation = live.generation(), ?timeout, "workerd process stopped responding; killing it");
+                self.stop_if_current(&key, &live, "hung").await;
                 return;
             }
         }
     }
 
-    async fn is_current(&self, account: &AccountId, live: &Arc<Live>) -> bool {
-        let state = self.accounts.lock().expect("poisoned").get(account).cloned();
+    async fn is_current(&self, key: &ProcessKey, live: &Arc<Live>) -> bool {
+        let state = self.processes.lock().expect("poisoned").get(key).cloned();
         match state {
             Some(state) => state.slot.lock().await.live.as_ref().is_some_and(|l| Arc::ptr_eq(l, live)),
             None => false,
@@ -707,10 +981,8 @@ impl Manager {
 
     /// Notices a cluster process that exited on its own (a crash, a kernel OOM
     /// kill) or was fenced by the S3 proxy (clock skew against the bucket) as
-    /// it happens rather than at the account's next request, so that it stops
-    /// serving before its lease expires and peers take its Durable Objects over
-    /// cleanly without overlap.
-    async fn watch_exit(self: Arc<Self>, account: AccountId, live: Arc<Live>) {
+    /// it happens rather than at the next request.
+    async fn watch_exit(self: Arc<Self>, key: ProcessKey, live: Arc<Live>) {
         let mut fence_rx = {
             let guard = live.storage.lock().expect("poisoned");
             guard.as_ref().and_then(|s| s.proxy.subscribe_fence(&s.access_key_id))
@@ -725,20 +997,20 @@ impl Manager {
             tokio::select! {
                 reason = fenced => {
                     if let Some(reason) = reason {
-                        tracing::warn!(%account, generation = live.generation, %reason, "fencing account process");
-                        self.stop_if_current(&account, &live, "clock-skew").await;
+                        tracing::warn!(process = %key, generation = live.generation(), %reason, "fencing workerd process");
+                        self.stop_if_current(&key, &live, "clock-skew").await;
                         return;
                     }
                     // Channel closed (process retired elsewhere).
                     fence_rx = None;
                 }
                 () = tokio::time::sleep(EXIT_POLL) => {
-                    if !self.is_current(&account, &live).await {
+                    if !self.is_current(&key, &live).await {
                         return;
                     }
                     if !live.alive().await {
-                        tracing::warn!(%account, generation = live.generation, "account process exited");
-                        self.stop_if_current(&account, &live, "exited").await;
+                        tracing::warn!(process = %key, generation = live.generation(), "workerd process exited");
+                        self.stop_if_current(&key, &live, "exited").await;
                         return;
                     }
                 }
@@ -747,11 +1019,9 @@ impl Manager {
     }
 
     /// Stops a process at once, such as a hung one: it cannot drain, since
-    /// draining needs the thread that is stuck. In cluster mode the agent then
-    /// gives up its lease, so its Durable Objects move at once. Does nothing
-    /// if `live` was replaced meanwhile.
-    async fn stop_if_current(&self, account: &AccountId, live: &Arc<Live>, reason: &'static str) {
-        let state = self.accounts.lock().expect("poisoned").get(account).cloned();
+    /// draining needs the thread that is stuck.
+    async fn stop_if_current(&self, key: &ProcessKey, live: &Arc<Live>, reason: &'static str) {
+        let state = self.processes.lock().expect("poisoned").get(key).cloned();
         let Some(state) = state else { return };
         let _start = state.start.lock().await;
         let taken = {
@@ -763,34 +1033,39 @@ impl Manager {
         }
     }
 
+    async fn stop_account_processes(&self, account: &AccountId, reason: &'static str) {
+        for key in self.account_process_keys(account) {
+            let state = self.process_state(&key);
+            stop_current(&state, reason).await;
+        }
+    }
+
     /// Stops processes unused for longer than the idle timeout.
     pub async fn evict_idle(&self) {
-        let idle: Vec<AccountId> = self
+        let idle: Vec<ProcessKey> = self
             .last_used
             .lock()
             .expect("poisoned")
             .iter()
             .filter(|(_, t)| t.elapsed() > self.cfg.idle_timeout)
-            .map(|(a, _)| a.clone())
+            .map(|(k, _)| k.clone())
             .collect();
-        for account in idle {
-            let state = self.account(&account);
+        for key in idle {
+            let state = self.process_state(&key);
             let start = state.start.lock().await;
             let live = {
                 let mut slot = state.slot.lock().await;
                 // Re-check under the lock: a request may have just used it.
                 let mut last_used = self.last_used.lock().expect("poisoned");
-                let still_idle = last_used.get(&account).is_some_and(|t| t.elapsed() > self.cfg.idle_timeout);
+                let still_idle = last_used.get(&key).is_some_and(|t| t.elapsed() > self.cfg.idle_timeout);
                 if !still_idle {
                     continue;
                 }
-                last_used.remove(&account);
+                last_used.remove(&key);
                 slot.live.take()
             };
             let Some(live) = live else { continue };
-            tracing::info!(%account, "stopping idle account process");
-            // A request arriving meanwhile starts a new process, unless local
-            // Durable Object files make it wait for this one to stop.
+            tracing::info!(process = %key, "stopping idle workerd process");
             if live.local_do {
                 live.stop(DRAIN_GRACE, "idle").await;
                 drop(start);
@@ -803,7 +1078,7 @@ impl Manager {
 
     /// Stops every process (agent shutdown).
     pub async fn stop_all(&self) {
-        let states: Vec<_> = self.accounts.lock().expect("poisoned").values().cloned().collect();
+        let states: Vec<_> = self.processes.lock().expect("poisoned").values().cloned().collect();
         let mut stops = Vec::new();
         for state in states {
             if let Some(live) = state.slot.lock().await.live.take() {
@@ -842,21 +1117,21 @@ async fn retire(storage: Storage, exited: bool) {
     match proxy.retire(&access_key_id).await {
         Ok(Retired::Expired { node }) => {
             crate::metrics::AGENT_LEASES_GIVEN_UP.inc(&[]);
-            tracing::info!(%account, %node, "gave up the cluster lease of an account process that ended without leaving the cluster; peers take its Durable Objects over now");
+            tracing::info!(%account, %node, "gave up the cluster lease of a workerd process that ended without leaving the cluster; peers take its Durable Objects over now");
         }
         Ok(Retired::NoRecord | Retired::AlreadyGone) => {}
         Err(e) => tracing::warn!(
             %account,
             error = %format!("{e:#}"),
-            "giving up an ended account process's cluster lease failed; its Durable Objects move when the lease expires"
+            "giving up an ended workerd process's cluster lease failed; its Durable Objects move when the lease expires"
         ),
     }
 }
 
-async fn stop_current(state: &AccountState) {
+async fn stop_current(state: &ProcessState, reason: &'static str) {
     let old = state.slot.lock().await.live.take();
     if let Some(old) = old {
-        tokio::spawn(async move { old.stop(DRAIN_GRACE, "removed").await });
+        tokio::spawn(async move { old.stop(DRAIN_GRACE, reason).await });
     }
 }
 

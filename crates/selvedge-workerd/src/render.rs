@@ -49,6 +49,9 @@ pub const CF_HEADER: &str = "x-selvedge-cf";
 pub const TAIL_HEADER: &str = "x-selvedge-tail";
 /// The header marking `caches.default` / `caches.open()` requests on the binding socket.
 pub const CACHE_HEADER: &str = "x-selvedge-cache";
+/// The header marking D1 binding requests forwarded over the binding socket
+/// from an isolated worker process to the account's `selvedge-d1` process.
+pub const D1_PROXY_HEADER: &str = "x-selvedge-d1";
 /// The workerd external service name backing `cacheApiOutbound`.
 pub const CACHE_SERVICE: &str = "selvedge-cache";
 /// The tail worker every script with code reports to (`wrangler tail`).
@@ -262,7 +265,194 @@ pub fn durable_object_key(account: &str, script: &str, class: &str) -> String {
     format!("do-{}", &digest[..40])
 }
 
+/// Partitioning of an account's scripts into per-worker isolated processes vs.
+/// the account's shared cluster process (hybrid worker-level isolation).
+///
+/// Scripts that host/bind Durable Objects, host/bind Workflows, or participate
+/// in cross-script Service Bindings stay in the account's shared cluster
+/// process so DO cluster storage (`s3://bucket/do/<account>`) and native
+/// in-process JS RPC remain 100% compatible with zero data migration.
+/// Every other script (including those using KV, R2, Queues, Cron, Assets,
+/// D1 via binding proxy, `worker_loader`, `caches`, and gradual canary splits)
+/// runs in its own isolated `workerd` process with independent memory, CPU,
+/// hang-timeout, deploy reload, and idle eviction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsolationPlan {
+    pub isolated_scripts: BTreeSet<String>,
+    pub shared_scripts: BTreeSet<String>,
+    pub needs_shared_process: bool,
+}
+
+impl IsolationPlan {
+    pub fn is_isolated(&self, script: &str) -> bool {
+        self.isolated_scripts.contains(script)
+    }
+
+    pub fn has_script(&self, script: &str) -> bool {
+        self.isolated_scripts.contains(script) || self.shared_scripts.contains(script)
+    }
+}
+
+pub fn partition_bundle(bundle: &AccountBundle) -> IsolationPlan {
+    let deployed: BTreeSet<&str> = bundle.scripts.iter().map(|s| s.name.as_str()).collect();
+    let mut shared: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Containers and Workflows bind their host scripts into the cluster process.
+    for c in &bundle.containers {
+        if deployed.contains(c.script_name.as_str()) {
+            shared.insert(c.script_name.clone());
+        }
+    }
+    for w in workflows(bundle) {
+        if deployed.contains(w.script_name.as_str()) {
+            shared.insert(w.script_name);
+        }
+    }
+
+    // 2. Durable Object hosts/binders, Workflow binders, and cross-script Service Bindings.
+    for s in &bundle.scripts {
+        let mut all_bindings: Vec<&Binding> = s.bindings.iter().collect();
+        let mut has_do_classes = !s.do_classes.is_empty();
+        if let Some(c) = &s.canary {
+            all_bindings.extend(c.script.bindings.iter());
+            has_do_classes |= !c.script.do_classes.is_empty();
+        }
+        if has_do_classes {
+            shared.insert(s.name.clone());
+        }
+        for b in all_bindings {
+            match b {
+                Binding::DurableObjectNamespace { script_name, .. } => {
+                    shared.insert(s.name.clone());
+                    if let Some(target) = script_name
+                        && deployed.contains(target.as_str())
+                    {
+                        shared.insert(target.clone());
+                    }
+                }
+                Binding::Workflow { .. } => {
+                    shared.insert(s.name.clone());
+                }
+                Binding::Service { service, .. } => {
+                    // Self-bindings stay in-process even when isolated; bindings
+                    // to another deployed script stay together in the shared
+                    // process so named entrypoints / JS RPC work natively.
+                    if service != &s.name && deployed.contains(service.as_str()) {
+                        shared.insert(s.name.clone());
+                        shared.insert(service.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut isolated = BTreeSet::new();
+    for s in &bundle.scripts {
+        if !shared.contains(&s.name) {
+            isolated.insert(s.name.clone());
+        }
+    }
+    let needs_shared_process = !shared.is_empty() || uses_d1(bundle) || !workflows(bundle).is_empty();
+    IsolationPlan { isolated_scripts: isolated, shared_scripts: shared, needs_shared_process }
+}
+
+/// Builds a single-script bundle for an isolated worker process.
+pub fn isolated_worker_bundle(bundle: &AccountBundle, script_name: &str) -> Result<AccountBundle> {
+    let script = bundle
+        .scripts
+        .iter()
+        .find(|s| s.name == script_name)
+        .cloned()
+        .with_context(|| format!("script `{script_name}` not found in bundle"))?;
+    Ok(AccountBundle {
+        account_id: bundle.account_id.clone(),
+        generation: bundle.generation,
+        scripts: vec![script],
+        d1_databases: vec![],
+        workflows: vec![],
+        containers: vec![],
+    })
+}
+
+/// Builds the account's shared-process bundle containing stateful/coupled scripts
+/// plus D1, Workflows, and Containers. Any D1 database bound by isolated scripts
+/// is retained in `d1_databases` so `selvedge-d1` is always rendered.
+pub fn shared_subset_bundle(bundle: &AccountBundle, plan: &IsolationPlan) -> AccountBundle {
+    let mut d1_ids: BTreeSet<String> = bundle.d1_databases.iter().cloned().collect();
+    for s in &bundle.scripts {
+        for b in &s.bindings {
+            if let Binding::D1 { id, .. } = b {
+                d1_ids.insert(id.clone());
+            }
+        }
+        if let Some(c) = &s.canary {
+            for b in &c.script.bindings {
+                if let Binding::D1 { id, .. } = b {
+                    d1_ids.insert(id.clone());
+                }
+            }
+        }
+    }
+    AccountBundle {
+        account_id: bundle.account_id.clone(),
+        generation: bundle.generation,
+        scripts: bundle.scripts.iter().filter(|s| plan.shared_scripts.contains(&s.name)).cloned().collect(),
+        d1_databases: d1_ids.into_iter().collect(),
+        workflows: bundle.workflows.clone(),
+        containers: bundle.containers.clone(),
+    }
+}
+
+/// Stable content fingerprint of a rendered-scope bundle, ignoring `generation`
+/// so deploying an unrelated script in the same account does not restart
+/// unchanged isolated worker processes.
+pub fn process_fingerprint(bundle: &AccountBundle) -> String {
+    let mut normalized = bundle.clone();
+    normalized.generation = 0;
+    let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
+    selvedge_core::sha256_hex(&bytes)
+}
+
 pub fn render(bundle: &AccountBundle, opts: &RenderOptions, modules: &dyn ModuleSource) -> Result<Rendered> {
+    render_inner(bundle, opts, modules, false)
+}
+
+/// Renders one isolated worker into its own workerd configuration. D1 bindings
+/// (if any) are routed over the agent's binding socket to the account's
+/// `selvedge-d1` process.
+pub fn render_isolated_worker(
+    bundle: &AccountBundle,
+    script_name: &str,
+    opts: &RenderOptions,
+    modules: &dyn ModuleSource,
+) -> Result<Rendered> {
+    let sub = isolated_worker_bundle(bundle, script_name)?;
+    render_inner(&sub, opts, modules, true)
+}
+
+/// Renders the account's shared cluster process subset (DOs, D1, Workflows,
+/// Containers, and scripts coupled via Service Bindings).
+pub fn render_shared_subset(
+    bundle: &AccountBundle,
+    plan: &IsolationPlan,
+    opts: &RenderOptions,
+    modules: &dyn ModuleSource,
+) -> Result<Rendered> {
+    let sub = shared_subset_bundle(bundle, plan);
+    render_inner(&sub, opts, modules, false)
+}
+
+fn d1_external_service(id: &str) -> String {
+    format!("d1-{id}")
+}
+
+fn render_inner(
+    bundle: &AccountBundle,
+    opts: &RenderOptions,
+    modules: &dyn ModuleSource,
+    d1_external: bool,
+) -> Result<Rendered> {
     std::fs::create_dir_all(opts.dir.join("m"))
         .with_context(|| format!("creating {}", opts.dir.display()))?;
     // Service bindings reach a script's code directly, or its router when it
@@ -312,6 +502,7 @@ pub fn render(bundle: &AccountBundle, opts: &RenderOptions, modules: &dyn Module
     let mut kv_namespaces = BTreeSet::new();
     let mut r2_buckets = BTreeSet::new();
     let mut queues = BTreeSet::new();
+    let mut external_d1s = BTreeSet::new();
     let mut need_missing = false;
 
     let mut need_assets_kv = false;
@@ -372,9 +563,16 @@ pub fn render(bundle: &AccountBundle, opts: &RenderOptions, modules: &dyn Module
             }
             continue;
         }
-        let (worker, kvs, missing) = render_worker(bundle, script, opts, modules, &targets, &do_classes)?;
+        let (worker, kvs, missing) =
+            render_worker(bundle, script, opts, modules, &targets, &do_classes, d1_external)?;
         need_missing |= missing;
         kv_namespaces.extend(kvs);
+        if d1_external {
+            external_d1s.extend(script.bindings.iter().filter_map(|b| match b {
+                Binding::D1 { id, .. } => Some(id.clone()),
+                _ => None,
+            }));
+        }
         r2_buckets.extend(script.bindings.iter().filter_map(|b| match b {
             Binding::R2Bucket { bucket_name, .. } => Some(bucket_name.clone()),
             _ => None,
@@ -404,9 +602,16 @@ pub fn render(bundle: &AccountBundle, opts: &RenderOptions, modules: &dyn Module
         // assets, so it hosts neither.
         if let Some(c) = &script.canary {
             let none = BTreeSet::new();
-            let (worker, kvs, missing) = render_worker(bundle, &c.script, opts, modules, &targets, &none)?;
+            let (worker, kvs, missing) =
+                render_worker(bundle, &c.script, opts, modules, &targets, &none, d1_external)?;
             need_missing |= missing;
             kv_namespaces.extend(kvs);
+            if d1_external {
+                external_d1s.extend(c.script.bindings.iter().filter_map(|b| match b {
+                    Binding::D1 { id, .. } => Some(id.clone()),
+                    _ => None,
+                }));
+            }
             r2_buckets.extend(c.script.bindings.iter().filter_map(|b| match b {
                 Binding::R2Bucket { bucket_name, .. } => Some(bucket_name.clone()),
                 _ => None,
@@ -464,6 +669,15 @@ pub fn render(bundle: &AccountBundle, opts: &RenderOptions, modules: &dyn Module
             quote(&format!("unix:{}", opts.binding_socket.display())),
             quote(R2_BUCKET_HEADER),
             quote(bucket),
+        ));
+    }
+    for db_id in &external_d1s {
+        services.push(format!(
+            "(name = {}, external = (address = {}, http = (injectRequestHeaders = [(name = {}, value = {})])))",
+            quote(&d1_external_service(db_id)),
+            quote(&format!("unix:{}", opts.binding_socket.display())),
+            quote(D1_PROXY_HEADER),
+            quote(db_id),
         ));
     }
     if need_missing {
@@ -576,7 +790,7 @@ pub fn render(bundle: &AccountBundle, opts: &RenderOptions, modules: &dyn Module
         ));
         sockets.push((WORKFLOWS_SERVICE.to_owned(), socket));
     }
-    let d1 = uses_d1(bundle);
+    let d1 = !d1_external && uses_d1(bundle);
     if d1 {
         std::fs::write(opts.dir.join("m").join("selvedge-d1.js"), D1_WORKER)?;
         services.push(format!(
@@ -681,6 +895,7 @@ fn render_worker(
     modules: &dyn ModuleSource,
     targets: &std::collections::BTreeMap<&str, String>,
     do_classes: &BTreeSet<(String, String)>,
+    d1_external: bool,
 ) -> Result<(String, Vec<String>, bool)> {
     let main =
         script.modules.iter().position(|m| m.name == script.main_module).with_context(|| {
@@ -744,12 +959,22 @@ fn render_worker(
                 }
             }
             Binding::Queue { queue_name, .. } => format!("queue = {}", quote(&format!("q-{queue_name}"))),
-            Binding::D1 { id, .. } => format!(
-                "wrapped = (moduleName = \"cloudflare-internal:d1-api\", innerBindings = [(name = \"fetcher\", \
-                 service = (name = {}, props = (json = {})))])",
-                quote(D1_SERVICE),
-                quote(&serde_json::json!({ "db": id }).to_string()),
-            ),
+            Binding::D1 { id, .. } => {
+                if d1_external {
+                    format!(
+                        "wrapped = (moduleName = \"cloudflare-internal:d1-api\", innerBindings = [(name = \"fetcher\", \
+                         service = {})])",
+                        quote(&d1_external_service(id)),
+                    )
+                } else {
+                    format!(
+                        "wrapped = (moduleName = \"cloudflare-internal:d1-api\", innerBindings = [(name = \"fetcher\", \
+                         service = (name = {}, props = (json = {})))])",
+                        quote(D1_SERVICE),
+                        quote(&serde_json::json!({ "db": id }).to_string()),
+                    )
+                }
+            }
             Binding::R2Bucket { bucket_name, .. } => {
                 format!("r2Bucket = {}", quote(&r2_service(bucket_name)))
             }
@@ -1158,5 +1383,97 @@ mod tests {
         opts2.dir = dir.path().join("g2");
         let text2 = std::fs::read_to_string(render(&legacy, &opts2, &src).unwrap().config_path).unwrap();
         assert!(text2.contains("\"enable_ctx_exports\""), "{text2}");
+    }
+
+    #[test]
+    fn partitions_bundle_and_renders_isolated_worker_with_external_d1() {
+        let dir = tempfile::tempdir().unwrap();
+        let account: selvedge_core::AccountId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+        let mk_script = |name: &str, bindings: Vec<Binding>, do_classes: Vec<String>| BundleScript {
+            name: name.into(),
+            version_id: selvedge_core::new_version_id(),
+            main_module: "index.js".into(),
+            compatibility_date: "2026-01-01".into(),
+            compatibility_flags: vec![],
+            modules: vec![Module {
+                name: "index.js".into(),
+                kind: ModuleKind::EsModule,
+                sha256: format!("sha-{name}"),
+            }],
+            bindings,
+            assets: None,
+            canary: None,
+            do_classes,
+            has_exports: false,
+        };
+        let bundle = AccountBundle {
+            account_id: account,
+            generation: 1,
+            scripts: vec![
+                mk_script("stateless", vec![Binding::D1 { name: "DB".into(), id: "db-1".into() }], vec![]),
+                mk_script("do-host", vec![], vec!["Counter".into()]),
+                mk_script(
+                    "rpc-caller",
+                    vec![Binding::Service {
+                        name: "SVC".into(),
+                        service: "rpc-target".into(),
+                        entrypoint: Some("Admin".into()),
+                    }],
+                    vec![],
+                ),
+                mk_script("rpc-target", vec![], vec![]),
+            ],
+            d1_databases: vec!["db-1".into()],
+            workflows: vec![],
+            containers: vec![],
+        };
+
+        let plan = partition_bundle(&bundle);
+        assert!(plan.is_isolated("stateless"));
+        assert!(!plan.is_isolated("do-host"));
+        assert!(!plan.is_isolated("rpc-caller"));
+        assert!(!plan.is_isolated("rpc-target"));
+        assert!(plan.needs_shared_process);
+
+        let opts = RenderOptions {
+            dir: dir.path().join("iso"),
+            socket_dir: dir.path().join("s-iso"),
+            binding_socket: dir.path().join("b.sock"),
+            max_compatibility_date: "2026-11-29".into(),
+            do_storage_dir: dir.path().join("do-iso"),
+            cluster: None,
+            containers: None,
+        };
+        let src = |sha: &str| Ok(format!("// {sha}").into_bytes());
+        let rendered = render_isolated_worker(&bundle, "stateless", &opts, &src).unwrap();
+        assert!(!rendered.experimental);
+        let text = std::fs::read_to_string(&rendered.config_path).unwrap();
+        assert!(text.contains("name = \"w-stateless\""), "{text}");
+        assert!(!text.contains("name = \"w-do-host\""), "{text}");
+        assert!(text.contains("name = \"d1-db-1\""), "{text}");
+        assert!(text.contains("x-selvedge-d1"), "{text}");
+        assert!(!text.contains("name = \"selvedge-d1\""), "{text}");
+
+        let shared_opts = RenderOptions {
+            dir: dir.path().join("shared"),
+            socket_dir: dir.path().join("s-shared"),
+            binding_socket: dir.path().join("b.sock"),
+            max_compatibility_date: "2026-11-29".into(),
+            do_storage_dir: dir.path().join("do-shared"),
+            cluster: None,
+            containers: None,
+        };
+        let shared = render_shared_subset(&bundle, &plan, &shared_opts, &src).unwrap();
+        let shared_text = std::fs::read_to_string(&shared.config_path).unwrap();
+        assert!(!shared_text.contains("name = \"w-stateless\""), "{shared_text}");
+        assert!(shared_text.contains("name = \"w-do-host\""), "{shared_text}");
+        assert!(shared_text.contains("name = \"selvedge-d1\""), "{shared_text}");
+
+        // Fingerprint ignores generation bumps when script content is unchanged.
+        let iso_a = isolated_worker_bundle(&bundle, "stateless").unwrap();
+        let mut bundle2 = bundle.clone();
+        bundle2.generation = 99;
+        let iso_b = isolated_worker_bundle(&bundle2, "stateless").unwrap();
+        assert_eq!(process_fingerprint(&iso_a), process_fingerprint(&iso_b));
     }
 }

@@ -144,6 +144,10 @@ pub async fn forward(target: Target<'_>, req: Request<Incoming>) -> Result<Respo
     send(connect(target).await?, req.map(BodyExt::boxed)).await
 }
 
+pub async fn forward_body(target: Target<'_>, req: Request<Body>) -> Result<Response<Body>, String> {
+    send(connect(target).await?, req).await
+}
+
 /// Why a pooled request failed.
 pub enum Failed {
     /// Nothing was sent (no connection could be opened): the request comes

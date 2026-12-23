@@ -21,6 +21,15 @@ pub fn routes() -> Router<State> {
         .route("/internal/v1/logpush/http", post(ingest_http_logpush))
         .route("/internal/v1/observability/ingest-logs", post(ingest_worker_logs))
         .route("/internal/v1/observability/ingest-spans", post(ingest_worker_spans))
+        .route("/internal/v1/ai-gateway/snapshot", get(ai_gateway_snapshot))
+        .route("/internal/v1/ai-gateway/ingest-logs", post(ingest_ai_logs))
+        .route("/internal/v1/ai-gateway/ingest-analytics", post(ingest_ai_analytics))
+        .route("/internal/v1/ai-gateway/settle-credits", post(settle_ai_credits))
+        .route(
+            "/internal/v1/ai-gateway/accounts/{account}/gateways/{gateway}/logs/{log_id}",
+            get(internal_get_ai_log).patch(internal_patch_ai_log),
+        )
+        .route("/internal/v1/ai-gateway/proxy/{*rest}", axum::routing::any(internal_proxy_ai_gateway))
         .route("/internal/v1/access/service-jwt", post(access_service_jwt))
         .route("/internal/v1/accounts/{account}/generation", get(generation))
         .route("/internal/v1/generations", get(generations))
@@ -187,6 +196,149 @@ async fn ingest_worker_spans(
         });
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Syncs AI Gateway configuration, BYOK keys, Wholesale providers, credits, pricing & routes to gateways.
+async fn ai_gateway_snapshot(
+    AxState(state): AxState<State>,
+    _: Internal,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let snap = state.db.gateway_ai_snapshot(&state.secrets).await?;
+    let body = serde_json::to_vec(&snap).map_err(anyhow::Error::from)?;
+    let etag = format!("\"{}\"", &selvedge_core::sha256_hex(&body)[..32]);
+    if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+        return Ok((StatusCode::NOT_MODIFIED, [("etag", etag)]).into_response());
+    }
+    Ok(([("etag", etag), ("content-type", "application/json".to_owned())], body).into_response())
+}
+
+async fn ingest_ai_logs(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Json(batch): Json<Vec<selvedge_store::ai_gateway::AiGatewayLogInput>>,
+) -> ApiResult<Response> {
+    if batch.len() > 4_000 {
+        return Err(ApiError::bad_request("AI log batch exceeds maximum size"));
+    }
+    if !batch.is_empty() {
+        state.db.insert_ai_gateway_logs(&batch).await?;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn ingest_ai_analytics(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Json(batch): Json<Vec<selvedge_store::ai_gateway::AiAnalyticsDelta>>,
+) -> ApiResult<Response> {
+    if batch.len() > 10_000 {
+        return Err(ApiError::bad_request("AI analytics batch exceeds maximum size"));
+    }
+    if !batch.is_empty() {
+        state.db.ingest_ai_analytics(&batch).await?;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn settle_ai_credits(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Json(batch): Json<Vec<selvedge_store::ai_gateway::AiCreditSettlementDelta>>,
+) -> ApiResult<Response> {
+    if batch.len() > 5_000 {
+        return Err(ApiError::bad_request("AI credit settlement batch exceeds maximum size"));
+    }
+    if !batch.is_empty() {
+        state.db.settle_ai_usage_batch(&batch).await?;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn internal_get_ai_log(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Path((account, gateway, log_id)): Path<(String, String, String)>,
+) -> ApiResult<Response> {
+    let log = state
+        .db
+        .get_ai_gateway_log(&account, &gateway, &log_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("AI Gateway log not found"))?;
+    Ok(Json(log).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct InternalPatchAiLog {
+    score: Option<i16>,
+    metadata: Option<serde_json::Value>,
+}
+
+async fn internal_patch_ai_log(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Path((account, gateway, log_id)): Path<(String, String, String)>,
+    Json(body): Json<InternalPatchAiLog>,
+) -> ApiResult<Response> {
+    let log = state
+        .db
+        .patch_ai_gateway_log(&account, &gateway, &log_id, body.score, body.metadata.as_ref())
+        .await?
+        .ok_or_else(|| ApiError::not_found("AI Gateway log not found"))?;
+    Ok(Json(log).into_response())
+}
+
+/// Relays internal `env.AI` binding calls from runners over mTLS to `gateway-internal`
+/// so runners never need direct `GATEWAY_INTERNAL_CLIENTS` access.
+async fn internal_proxy_ai_gateway(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Path(rest): Path<String>,
+    req: axum::extract::Request,
+) -> ApiResult<Response> {
+    let Some(gw) = state.gateway_url.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            2006,
+            "SELVEDGE_GATEWAY_URL is not configured on API",
+        ));
+    };
+    let method = req.method().clone();
+    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    let url = format!("{}/{rest}{query}", gw.trim_end_matches('/'));
+    let headers = req.headers().clone();
+    let body = axum::body::to_bytes(req.into_body(), 16 << 20)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let mut out = state
+        .http
+        .request(method, url)
+        .header(crate::agent::TOKEN_HEADER, &state.internal_token)
+        .header(crate::ai_gateway::AI_INTERNAL_HEADER, "1");
+    for (k, v) in &headers {
+        let name = k.as_str().to_ascii_lowercase();
+        if name == "content-type" || name.starts_with("cf-aig-") {
+            out = out.header(k, v);
+        }
+    }
+    if !body.is_empty() {
+        out = out.body(body);
+    }
+    let resp = out
+        .send()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, 2006, format!("AI Gateway relay failed: {e}")))?;
+    let status = resp.status();
+    let mut builder = Response::builder().status(status);
+    for (k, v) in resp.headers() {
+        let name = k.as_str().to_ascii_lowercase();
+        if name == "content-type" || name.starts_with("cf-aig-") {
+            builder = builder.header(k, v);
+        }
+    }
+    let bytes = resp.bytes().await.unwrap_or_default();
+    Ok(builder.body(axum::body::Body::from(bytes)).map_err(anyhow::Error::from)?)
 }
 
 #[derive(serde::Deserialize)]

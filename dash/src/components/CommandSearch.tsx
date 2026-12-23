@@ -105,6 +105,7 @@ export function CommandSearch({
         { id: "nav-do", group: navGroup, label: t("nav.durableObjects"), to: `${base}/durable-objects`, icon: ShapesIcon },
         { id: "nav-containers", group: navGroup, label: t("nav.containers"), to: `${base}/containers`, icon: CubeIcon },
         { id: "nav-workflows", group: navGroup, label: t("nav.workflows"), to: `${base}/workflows`, icon: FlowArrowIcon },
+        { id: "nav-ai-gateway", group: navGroup, label: t("nav.aiGateway"), to: `${base}/ai-gateway`, icon: FunnelIcon },
         { id: "nav-kv", group: navGroup, label: t("nav.kv"), to: `${base}/kv`, icon: KeyIcon },
         { id: "nav-d1", group: navGroup, label: t("nav.d1"), to: `${base}/d1`, icon: DatabaseIcon },
         { id: "nav-r2", group: navGroup, label: t("nav.r2"), to: `${base}/r2`, icon: PackageIcon },

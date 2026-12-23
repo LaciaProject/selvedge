@@ -114,6 +114,8 @@ impl AgentCluster {
 pub struct AgentConfig {
     pub listen: SocketAddr,
     pub api_url: String,
+    /// Optional internal gateway URL for `env.AI` / `env.AI.gateway(id)` forwarding (RFC 0014).
+    pub ai_gateway_url: Option<String>,
     /// The data service, `host:port`.
     pub data_addr: String,
     pub internal_token: String,

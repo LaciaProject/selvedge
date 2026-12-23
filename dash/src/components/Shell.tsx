@@ -47,6 +47,7 @@ const COMPUTE_SECTIONS = [
   { path: "/durable-objects", icon: ShapesIcon, label: "nav.durableObjects" },
   { path: "/containers", icon: CubeIcon, label: "nav.containers" },
   { path: "/workflows", icon: FlowArrowIcon, label: "nav.workflows" },
+  { path: "/ai-gateway", icon: FunnelIcon, label: "nav.aiGateway" },
 ] as const;
 
 const STORAGE_SECTIONS = [

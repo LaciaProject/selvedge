@@ -17,6 +17,7 @@ import { Async, EmptyState, Loading, Mono, Page, Section, Time } from "../../com
 import { api } from "../../lib/api";
 import { useChange } from "../../lib/hooks";
 import type { Account, AccountQuotas, QuotaOverrides, User, Zone } from "../../lib/types";
+import { AiWholesaleTab } from "./AiWholesaleTab";
 
 const accountsQuery = { queryKey: ["admin", "accounts"], queryFn: () => api<Account[]>("/client/v4/accounts") };
 
@@ -31,6 +32,7 @@ export function Admin() {
           { value: "accounts", label: t("admin.tabs.accounts"), render: () => <Accounts /> },
           { value: "users", label: t("admin.tabs.users"), render: () => <Users /> },
           { value: "zones", label: t("admin.tabs.zones"), render: () => <Zones /> },
+          { value: "ai-wholesale", label: t("admin.tabs.aiWholesale"), render: () => <AiWholesaleTab /> },
           {
             value: "audit",
             label: t("admin.tabs.audit"),

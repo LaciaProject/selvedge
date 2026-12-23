@@ -244,6 +244,11 @@ gateway:
   geoipDb: []
   # In-memory HTTP edge cache budget per gateway pod in MiB (0 disables).
   edgeCacheMb: 64
+  # Dedicated Selvedge AI Gateway host & streaming timeout settings (RFC 0014).
+  aiGateway:
+    enabled: true
+    host: ""
+    idleReadTimeoutSeconds: 120
   service:
     type: LoadBalancer
     port: 80

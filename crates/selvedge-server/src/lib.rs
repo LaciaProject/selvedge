@@ -7,6 +7,7 @@
 
 pub mod access;
 pub mod agent;
+pub mod ai_gateway;
 pub mod api;
 pub mod containers;
 pub mod dash;

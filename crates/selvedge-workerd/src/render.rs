@@ -52,6 +52,11 @@ pub const CACHE_HEADER: &str = "x-selvedge-cache";
 /// The header marking D1 binding requests forwarded over the binding socket
 /// from an isolated worker process to the account's `selvedge-d1` process.
 pub const D1_PROXY_HEADER: &str = "x-selvedge-d1";
+/// The header marking `env.AI` / `env.AI.gateway(id)` binding requests on the binding socket (RFC 0014).
+pub const AI_HEADER: &str = "x-selvedge-ai";
+/// The system worker implementing `env.AI` and `env.AI.gateway(id)` (RFC 0014).
+pub const AI_SERVICE: &str = "selvedge-ai";
+const AI_WORKER: &str = include_str!("ai.js");
 /// The workerd external service name backing `cacheApiOutbound`.
 pub const CACHE_SERVICE: &str = "selvedge-cache";
 /// The tail worker every script with code reports to (`wrangler tail`).
@@ -737,6 +742,26 @@ fn render_inner(
             quote(CACHE_HEADER),
         ));
     }
+    let uses_ai = bundle.scripts.iter().any(|s| {
+        s.bindings.iter().any(|b| matches!(b, Binding::Ai { .. }))
+            || s.canary
+                .as_ref()
+                .is_some_and(|c| c.script.bindings.iter().any(|b| matches!(b, Binding::Ai { .. })))
+    });
+    if uses_ai {
+        std::fs::write(opts.dir.join("m").join("selvedge-ai.js"), AI_WORKER)?;
+        services.push(format!(
+            "(name = {}, worker = (modules = [(name = \"ai.js\", esModule = embed \"m/selvedge-ai.js\")], \
+             compatibilityDate = \"2025-09-01\", bindings = [(name = \"SINK\", service = \"selvedge-ai-sink\")]))",
+            quote(AI_SERVICE),
+        ));
+        services.push(format!(
+            "(name = \"selvedge-ai-sink\", external = (address = {}, http = (injectRequestHeaders = \
+             [(name = {}, value = \"1\")])))",
+            quote(&format!("unix:{}", opts.binding_socket.display())),
+            quote(AI_HEADER),
+        ));
+    }
     let wfs = workflows(bundle);
     if !wfs.is_empty() {
         std::fs::write(opts.dir.join("m").join("selvedge-workflows.js"), WORKFLOWS_WORKER)?;
@@ -1009,6 +1034,7 @@ fn render_worker(
                 Some(loader_id) => format!("workerLoader = (id = {})", quote(loader_id)),
                 None => "workerLoader = ()".to_owned(),
             },
+            Binding::Ai { .. } => format!("service = {}", quote(AI_SERVICE)),
             Binding::DurableObjectNamespace { class_name, script_name, .. } => {
                 let host = script_name.clone().unwrap_or_else(|| script.name.clone());
                 if !targets.get(host.as_str()).is_some_and(|t| t.starts_with("w-")) {

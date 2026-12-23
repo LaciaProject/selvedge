@@ -470,6 +470,9 @@ struct AgentArgs {
     listen: SocketAddr,
     #[arg(long, env = "SELVEDGE_API_URL", default_value = "http://127.0.0.1:8787")]
     api_url: String,
+    /// Optional direct gateway URL for `env.AI` bindings (RFC 0014; defaults to API mTLS relay).
+    #[arg(long, env = "SELVEDGE_AI_GATEWAY_URL")]
+    ai_gateway_url: Option<String>,
     /// The data service, host:port.
     #[arg(long, env = "SELVEDGE_DATA_ADDR", default_value = "127.0.0.1:8788")]
     data_addr: String,
@@ -579,6 +582,12 @@ struct GatewayArgs {
     /// Seconds to keep serving, unhealthy, after SIGTERM before draining.
     #[arg(long, env = "SELVEDGE_DRAIN_DELAY", default_value_t = 5)]
     drain_delay: u64,
+    /// Dedicated AI Gateway hostname (e.g. `ai.example.com`, RFC 0014).
+    #[arg(long, env = "SELVEDGE_AI_GATEWAY_HOST")]
+    ai_gateway_host: Option<String>,
+    /// Idle read timeout in seconds between SSE chunks for upstream LLMs (RFC 0014).
+    #[arg(long, env = "SELVEDGE_AI_GATEWAY_IDLE_READ_TIMEOUT", default_value_t = 120)]
+    ai_gateway_idle_read_timeout: u64,
 }
 
 #[derive(Args, Clone)]
@@ -594,6 +603,12 @@ struct AllArgs {
     r2_s3_listen: Option<SocketAddr>,
     #[arg(long, env = "SELVEDGE_GATEWAY_LISTEN", default_value = "0.0.0.0:8080")]
     gateway_listen: SocketAddr,
+    /// Dedicated AI Gateway hostname (e.g. `ai.example.com`, RFC 0014).
+    #[arg(long, env = "SELVEDGE_AI_GATEWAY_HOST")]
+    ai_gateway_host: Option<String>,
+    /// Idle read timeout in seconds between SSE chunks for upstream LLMs (RFC 0014).
+    #[arg(long, env = "SELVEDGE_AI_GATEWAY_IDLE_READ_TIMEOUT", default_value_t = 120)]
+    ai_gateway_idle_read_timeout: u64,
     /// Trust X-Forwarded-For/-Proto from a reverse proxy (e.g. Caddy / Nginx) in front.
     #[arg(long, env = "SELVEDGE_TRUST_FORWARDED")]
     trust_forwarded: bool,
@@ -943,6 +958,7 @@ fn agent_config(a: &AgentArgs) -> Result<AgentConfig> {
     Ok(AgentConfig {
         listen: a.listen,
         api_url: a.api_url.trim_end_matches('/').to_owned(),
+        ai_gateway_url: a.ai_gateway_url.as_ref().map(|u| u.trim_end_matches('/').to_owned()),
         data_addr: a.data_addr.clone(),
         internal_token: a.internal.internal_token.clone(),
         workerd: a.workerd.clone(),
@@ -1143,6 +1159,10 @@ async fn main() -> Result<()> {
                     geoip_dbs: args.geoip_dbs.into_iter().filter(|p| !p.as_os_str().is_empty()).collect(),
                     edge_cache_mb: args.edge_cache_mb,
                     drain_delay: std::time::Duration::from_secs(args.drain_delay),
+                    ai_gateway_host: args.ai_gateway_host.filter(|h| !h.trim().is_empty()),
+                    ai_gateway_idle_read_timeout: std::time::Duration::from_secs(
+                        args.ai_gateway_idle_read_timeout.max(5),
+                    ),
                 },
                 shutdown_signal(),
             )
@@ -1219,6 +1239,15 @@ async fn maintain_observability_partitions(db: Db, retention_days: i32) {
                 "dropped expired observability daily partitions"
             ),
             Err(e) => tracing::warn!(error = %e, "maintaining observability partitions failed"),
+        }
+        match db.maintain_ai_gateway_partitions(retention_days).await {
+            Ok(0) => {}
+            Ok(dropped) => tracing::info!(
+                dropped_ai_log_partitions = dropped,
+                retention_days,
+                "dropped expired AI Gateway daily partitions"
+            ),
+            Err(e) => tracing::warn!(error = %e, "maintaining AI Gateway partitions failed"),
         }
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
@@ -1388,6 +1417,7 @@ async fn run_all(mut args: AllArgs) -> Result<()> {
         internal: args.api.internal.clone(),
         listen: args.agent_listen,
         api_url: api_url.clone(),
+        ai_gateway_url: Some(format!("http://{}", loopback(args.gateway_listen))),
         data_addr: loopback(args.data_listen).to_string(),
         workerd: args.workerd,
         state_dir: args.state_dir,
@@ -1430,6 +1460,10 @@ async fn run_all(mut args: AllArgs) -> Result<()> {
             edge_cache_mb: args.edge_cache_mb,
             // One process: nothing in front of it to move away first.
             drain_delay: std::time::Duration::ZERO,
+            ai_gateway_host: args.ai_gateway_host.filter(|h| !h.trim().is_empty()),
+            ai_gateway_idle_read_timeout: std::time::Duration::from_secs(
+                args.ai_gateway_idle_read_timeout.max(5),
+            ),
         },
         stop(&tx),
     ));

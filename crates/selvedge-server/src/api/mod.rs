@@ -55,6 +55,8 @@ pub struct ApiState {
     pub dash_url: Option<String>,
     /// Platform-wide default per-account quotas (RFC 0006).
     pub default_quotas: selvedge_store::quotas::DefaultQuotas,
+    /// Per-account daily persisted Workers Logs quota tracker (RFC 0013).
+    pub observability_quota: Arc<crate::workers_obs::DailyLogQuotaTracker>,
 }
 
 impl ApiState {

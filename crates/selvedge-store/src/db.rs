@@ -37,6 +37,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (29, include_str!("../migrations/0029_phase1_r2_cors_access_logs.sql")),
     (30, include_str!("../migrations/0030_phase2_edge_cache_observability.sql")),
     (31, include_str!("../migrations/0031_runtime_exports_rs256.sql")),
+    (32, include_str!("../migrations/0032_workers_observability.sql")),
 ];
 
 /// An arbitrary constant identifying Selvedge's migration lock.

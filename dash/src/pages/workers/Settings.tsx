@@ -3,6 +3,7 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Input, InputArea } from "@cloudflare/kumo/components/input";
 import { Link } from "@cloudflare/kumo/components/link";
 import { Select } from "@cloudflare/kumo/components/select";
+import { Switch } from "@cloudflare/kumo/components/switch";
 import { Table } from "@cloudflare/kumo/components/table";
 import { PencilSimpleIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
 import { useState } from "react";
@@ -16,6 +17,8 @@ import type {
   Bucket,
   D1Database,
   KvNamespace,
+  ObservabilityConfig,
+  ObservabilityDestination,
   Queue,
   Script,
   ScriptSettings,
@@ -79,6 +82,7 @@ export function Settings({ script }: { script: string }) {
   const [secretDialog, setSecretDialog] = useState<{ mode: "add" } | { mode: "edit"; name: string }>();
   const [bindingDialog, setBindingDialog] = useState<{ mode: "add" } | { mode: "edit"; binding: Binding }>();
   const [editingRuntime, setEditingRuntime] = useState(false);
+  const [editingObs, setEditingObs] = useState(false);
   const [removingSecret, setRemovingSecret] = useState<string>();
   const [removingBinding, setRemovingBinding] = useState<string>();
   const latest = versions.data?.items[0];
@@ -266,6 +270,78 @@ export function Settings({ script }: { script: string }) {
           )}
         </Async>
       </Section>
+
+      <Section
+        title={t("obs.title")}
+        description={t("obs.workerObsHelp")}
+        actions={
+          <Button size="sm" variant="secondary" icon={PencilSimpleIcon} onClick={() => setEditingObs(true)}>
+            {t("common.edit")}
+          </Button>
+        }
+      >
+        <Async query={settings}>
+          {(s) => {
+            const obs = s.observability;
+            const logsOn = obs?.logs ? obs.logs.enabled : Boolean(obs?.enabled);
+            const tracesOn = Boolean(obs?.traces?.enabled);
+            const logsRate = obs?.logs?.head_sampling_rate ?? obs?.head_sampling_rate ?? 1.0;
+            const tracesRate = obs?.traces?.head_sampling_rate ?? obs?.head_sampling_rate ?? 1.0;
+            return (
+              <Facts
+                items={[
+                  [
+                    "Workers Logs",
+                    <span key="l" className="flex flex-wrap items-center gap-2">
+                      <Badge variant={logsOn ? "success" : "neutral"}>{logsOn ? t("edge.enabled") : t("edge.disabled")}</Badge>
+                      {logsOn && (
+                        <Mono className="text-xs text-kumo-subtle">
+                          {`rate=${logsRate} · persist=${String(obs?.logs?.persist ?? true)} · errors=${String(obs?.logs?.always_sample_errors ?? true)}`}
+                        </Mono>
+                      )}
+                    </span>,
+                  ],
+                  [
+                    "Workers Traces",
+                    <span key="tr" className="flex flex-wrap items-center gap-2">
+                      <Badge variant={tracesOn ? "success" : "neutral"}>{tracesOn ? t("edge.enabled") : t("edge.disabled")}</Badge>
+                      {tracesOn && (
+                        <Mono className="text-xs text-kumo-subtle">
+                          {`rate=${tracesRate} · persist=${String(obs?.traces?.persist ?? true)}`}
+                        </Mono>
+                      )}
+                    </span>,
+                  ],
+                  [
+                    "OTLP Destinations",
+                    <span key="d" className="flex flex-wrap gap-1">
+                      {[...(obs?.logs?.destinations ?? []), ...(obs?.traces?.destinations ?? [])].length > 0
+                        ? Array.from(new Set([...(obs?.logs?.destinations ?? []), ...(obs?.traces?.destinations ?? [])])).map(
+                            (slug) => (
+                              <Badge key={slug} variant="info">
+                                {slug}
+                              </Badge>
+                            ),
+                          )
+                        : "—"}
+                    </span>,
+                  ],
+                ]}
+              />
+            );
+          }}
+        </Async>
+      </Section>
+
+      {editingObs && (
+        <EditObservabilityDialog
+          initial={settings.data?.observability}
+          onClose={() => setEditingObs(false)}
+          onSave={async (observability) => {
+            await patchSettings.mutateAsync({ observability });
+          }}
+        />
+      )}
 
       {bindingDialog && (
         <BindingEditorDialog
@@ -588,6 +664,130 @@ function SecretDialog({
         autoComplete="off"
       />
       <InputArea label={t("workers.secretValue")} value={value} onValueChange={setValue} rows={3} autoComplete="off" spellCheck={false} />
+    </FormDialog>
+  );
+}
+
+function EditObservabilityDialog({
+  initial,
+  onClose,
+  onSave,
+}: {
+  initial?: ObservabilityConfig;
+  onClose: () => void;
+  onSave: (obs: ObservabilityConfig) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const dests = useAccountQuery<ObservabilityDestination[]>(
+    ["obs-destinations"],
+    "/workers/observability/destinations",
+  );
+  const [logsEnabled, setLogsEnabled] = useState(initial?.logs ? initial.logs.enabled : Boolean(initial?.enabled));
+  const [logsRate, setLogsRate] = useState(String(initial?.logs?.head_sampling_rate ?? initial?.head_sampling_rate ?? 1.0));
+  const [logsPersist, setLogsPersist] = useState(initial?.logs?.persist ?? true);
+  const [alwaysSampleErrors, setAlwaysSampleErrors] = useState(initial?.logs?.always_sample_errors ?? true);
+  const [tracesEnabled, setTracesEnabled] = useState(Boolean(initial?.traces?.enabled));
+  const [tracesRate, setTracesRate] = useState(String(initial?.traces?.head_sampling_rate ?? initial?.head_sampling_rate ?? 0.1));
+  const [tracesPersist, setTracesPersist] = useState(initial?.traces?.persist ?? true);
+  const [issuesEnabled, setIssuesEnabled] = useState(initial?.issues?.enabled ?? true);
+  const [selectedDests, setSelectedDests] = useState<string[]>(
+    Array.from(new Set([...(initial?.logs?.destinations ?? []), ...(initial?.traces?.destinations ?? [])])),
+  );
+
+  const toggleDest = (slug: string) =>
+    setSelectedDests((prev) => (prev.includes(slug) ? prev.filter((s) => s !== slug) : [...prev, slug]));
+
+  return (
+    <FormDialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={t("obs.editWorkerObs")}
+      description={t("obs.workerObsHelp")}
+      submitLabel={t("common.save")}
+      onSubmit={async () => {
+        const lr = Math.min(1, Math.max(0, Number(logsRate) || 0));
+        const tr = Math.min(1, Math.max(0, Number(tracesRate) || 0));
+        await onSave({
+          enabled: logsEnabled,
+          head_sampling_rate: lr,
+          logs: {
+            enabled: logsEnabled,
+            invocation_logs: true,
+            head_sampling_rate: lr,
+            persist: logsPersist,
+            always_sample_errors: alwaysSampleErrors,
+            destinations: selectedDests,
+          },
+          traces: {
+            enabled: tracesEnabled,
+            head_sampling_rate: tr,
+            persist: tracesPersist,
+            destinations: selectedDests,
+          },
+          issues: { enabled: issuesEnabled },
+        });
+      }}
+    >
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-2 rounded-lg border border-kumo-hairline p-3">
+          <Switch label="Workers Logs" checked={logsEnabled} onCheckedChange={setLogsEnabled} />
+          {logsEnabled && (
+            <div className="flex flex-col gap-2 pt-1">
+              <Input
+                label={t("obs.logsSampleRate")}
+                type="number"
+                step="0.01"
+                min="0"
+                max="1"
+                value={logsRate}
+                onChange={(e) => setLogsRate(e.target.value)}
+              />
+              <Switch label={t("obs.persistLocal")} checked={logsPersist} onCheckedChange={setLogsPersist} />
+              <Switch
+                label={t("obs.alwaysSampleErrors")}
+                checked={alwaysSampleErrors}
+                onCheckedChange={setAlwaysSampleErrors}
+              />
+              <Switch label={t("obs.issuesGrouping")} checked={issuesEnabled} onCheckedChange={setIssuesEnabled} />
+            </div>
+          )}
+        </div>
+        <div className="flex flex-col gap-2 rounded-lg border border-kumo-hairline p-3">
+          <Switch label="Workers Traces (W3C traceparent)" checked={tracesEnabled} onCheckedChange={setTracesEnabled} />
+          {tracesEnabled && (
+            <div className="flex flex-col gap-2 pt-1">
+              <Input
+                label={t("obs.tracesSampleRate")}
+                type="number"
+                step="0.01"
+                min="0"
+                max="1"
+                value={tracesRate}
+                onChange={(e) => setTracesRate(e.target.value)}
+              />
+              <Switch label={t("obs.persistLocal")} checked={tracesPersist} onCheckedChange={setTracesPersist} />
+            </div>
+          )}
+        </div>
+        {dests.data && dests.data.length > 0 && (
+          <div className="flex flex-col gap-2">
+            <span className="text-sm font-medium">{t("obs.tabs.destinations")}</span>
+            <div className="flex flex-wrap gap-2">
+              {dests.data.map((d) => (
+                <Button
+                  key={d.slug}
+                  type="button"
+                  size="sm"
+                  variant={selectedDests.includes(d.slug) ? "primary" : "secondary"}
+                  onClick={() => toggleDest(d.slug)}
+                >
+                  {d.slug}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
     </FormDialog>
   );
 }

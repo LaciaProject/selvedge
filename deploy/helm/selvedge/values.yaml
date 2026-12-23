@@ -103,6 +103,8 @@ quotas:
   maxQueues: 0
   maxAccessApps: 0
   requestsPerMinute: 0
+  # Per-account daily persisted Workers Logs limit (0 = unlimited, RFC 0013).
+  maxLogEventsPerDay: 0
 
 # Platform secrets. Leave empty to generate them on install; they are kept in
 # a Secret that `helm uninstall` does not delete. Or name an existing Secret
@@ -155,6 +157,9 @@ api:
   service:
     type: ClusterIP
     port: 8787
+  observability:
+    # Days to retain persisted Workers Logs & Trace Spans (dropped via O(1) partition DROP).
+    retentionDays: 7
 
 # The web dashboard (RFC 0003, docs/dashboard.md), served by the API pods on
 # their own port for its own domain. It is on once `url` is set: route that

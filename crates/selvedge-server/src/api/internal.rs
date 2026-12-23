@@ -19,6 +19,8 @@ pub fn routes() -> Router<State> {
         .route("/internal/v1/analytics", post(ingest_analytics))
         .route("/internal/v1/access/logs", post(ingest_access_logs))
         .route("/internal/v1/logpush/http", post(ingest_http_logpush))
+        .route("/internal/v1/observability/ingest-logs", post(ingest_worker_logs))
+        .route("/internal/v1/observability/ingest-spans", post(ingest_worker_spans))
         .route("/internal/v1/access/service-jwt", post(access_service_jwt))
         .route("/internal/v1/accounts/{account}/generation", get(generation))
         .route("/internal/v1/generations", get(generations))
@@ -56,12 +58,20 @@ async fn routes_table(
     };
     let governance = state.db.gateway_governance(&state.default_quotas).await?;
     let edge = state.db.gateway_edge_table().await?;
+    let trace_configs: Vec<(String, String, f64)> = state
+        .db
+        .all_script_trace_configs()
+        .await?
+        .into_iter()
+        .map(|(a, s, obs)| (a, s, obs.traces_sample_rate()))
+        .collect();
     let body = serde_json::to_vec(&json!({
         "routes": routes,
         "patterns": patterns,
         "access": access,
         "governance": governance,
         "edge": edge,
+        "trace_configs": trace_configs,
     }))
     .map_err(anyhow::Error::from)?;
     let etag = format!("\"{}\"", &selvedge_core::sha256_hex(&body)[..32]);
@@ -122,6 +132,58 @@ async fn ingest_http_logpush(
         let http = state.http.clone();
         tokio::spawn(async move {
             crate::observability::dispatch_http_logpush_batch(db, blobs, secrets, http, batch).await;
+        });
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Receives periodic Workers Logs batches from runner agents (RFC 0013).
+async fn ingest_worker_logs(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Json(batch): Json<Vec<crate::workers_obs::IngestLogBatchItem>>,
+) -> ApiResult<Response> {
+    if batch.len() > 2_000 {
+        return Err(ApiError::bad_request("observability log batch exceeds maximum size"));
+    }
+    if !batch.is_empty() {
+        let db = state.db.clone();
+        let blobs = state.blobs.clone();
+        let secrets = state.secrets.clone();
+        let http = state.http.clone();
+        let default_quotas = state.default_quotas.clone();
+        let quota_tracker = state.observability_quota.clone();
+        tokio::spawn(async move {
+            crate::workers_obs::process_ingested_logs(
+                db,
+                blobs,
+                secrets,
+                http,
+                default_quotas,
+                quota_tracker,
+                batch,
+            )
+            .await;
+        });
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Receives periodic distributed trace span batches from gateways and runner agents (RFC 0013).
+async fn ingest_worker_spans(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Json(batch): Json<Vec<selvedge_store::workers_obs::WorkerTraceSpanInput>>,
+) -> ApiResult<Response> {
+    if batch.len() > 4_000 {
+        return Err(ApiError::bad_request("observability span batch exceeds maximum size"));
+    }
+    if !batch.is_empty() {
+        let db = state.db.clone();
+        let secrets = state.secrets.clone();
+        let http = state.http.clone();
+        tokio::spawn(async move {
+            crate::workers_obs::process_ingested_spans(db, secrets, http, batch).await;
         });
     }
     Ok(StatusCode::NO_CONTENT.into_response())

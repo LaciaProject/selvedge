@@ -169,7 +169,10 @@ const accountRoutes = [
   createRoute({
     getParentRoute: () => account,
     path: "/observability",
-    validateSearch: tabSearch,
+    validateSearch: (s: Record<string, unknown>) => ({
+      tab: typeof s.tab === "string" ? s.tab : undefined,
+      trace: typeof s.trace === "string" ? s.trace : undefined,
+    }),
     component: lazyRouteComponent(() => import("./pages/Observability"), "Observability"),
   }),
   createRoute({

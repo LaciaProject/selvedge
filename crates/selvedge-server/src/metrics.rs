@@ -263,6 +263,21 @@ pub static AGENT_CONTAINER_EGRESS_REFUSED: Family = Family::counter(
     "Connections to the egress relay from addresses that are not this runner's containers.",
     &[],
 );
+pub static OBSERVABILITY_INGESTED: Family = Family::counter(
+    "selvedge_observability_ingested_total",
+    "Workers Observability telemetry items ingested, by signal (logs, traces).",
+    &["signal"],
+);
+pub static OBSERVABILITY_DROPPED: Family = Family::counter(
+    "selvedge_observability_dropped_total",
+    "Workers Observability telemetry items dropped, by reason (queue_full, quota).",
+    &["reason"],
+);
+pub static OTLP_EXPORTS: Family = Family::counter(
+    "selvedge_otlp_exports_total",
+    "OTLP destination export batches attempted, by signal and status.",
+    &["signal", "status"],
+);
 
 static ALL: &[&Family] = &[
     &HTTP_REQUESTS,
@@ -288,6 +303,9 @@ static ALL: &[&Family] = &[
     &AGENT_CONTAINER_START_DURATION,
     &AGENT_CONTAINER_UNSUPPORTED,
     &AGENT_CONTAINER_EGRESS_REFUSED,
+    &OBSERVABILITY_INGESTED,
+    &OBSERVABILITY_DROPPED,
+    &OTLP_EXPORTS,
 ];
 
 /// A status's class label: `2xx`, `4xx`, ...

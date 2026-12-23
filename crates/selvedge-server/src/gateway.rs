@@ -291,6 +291,10 @@ struct Shared {
     cache: crate::edge_cache::EdgeCache,
     /// Bounded buffer of HTTP request logs for enabled Logpush accounts (RFC 0011).
     http_logs: Mutex<Vec<crate::observability::HttpRequestLog>>,
+    /// Per-script trace head-sampling rates synced from API (`(account_id, script) -> rate`, RFC 0013).
+    trace_configs: RwLock<HashMap<(String, String), f64>>,
+    /// Bounded buffer of gateway root trace spans flushed periodically to the API (RFC 0013).
+    trace_spans: Mutex<Vec<selvedge_store::workers_obs::WorkerTraceSpanInput>>,
     /// Optional built-in MaxMind GeoIP lookup tables (RFC 0010).
     geoip: crate::geoip::GeoIp,
     /// Runner addresses that passed their last health check, sorted.
@@ -369,6 +373,7 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
                     flush_analytics(&http, &cfg, &shared).await;
                     flush_access_logs(&http, &cfg, &shared).await;
                     flush_http_logs(&http, &cfg, &shared).await;
+                    flush_trace_spans(&http, &cfg, &shared).await;
                 }
             }
         }),
@@ -449,6 +454,7 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
     flush_analytics(&http, &cfg, &shared).await;
     flush_access_logs(&http, &cfg, &shared).await;
     flush_http_logs(&http, &cfg, &shared).await;
+    flush_trace_spans(&http, &cfg, &shared).await;
     for t in tasks {
         t.abort();
     }
@@ -482,6 +488,8 @@ async fn refresh_routes(
         governance: selvedge_store::quotas::GatewayGovernance,
         #[serde(default)]
         edge: selvedge_store::edge::GatewayEdgeTable,
+        #[serde(default)]
+        trace_configs: Vec<(String, String, f64)>,
     }
     let table: Table = resp.json().await?;
     let map = table.routes.into_iter().map(|r| (r.hostname.clone(), r)).collect();
@@ -499,6 +507,8 @@ async fn refresh_routes(
         .expect("poisoned")
         .retain(|k, _| k.split(':').next().is_some_and(|id| active_rule_ids.contains(id)));
     *shared.edge.write().expect("poisoned") = table.edge;
+    *shared.trace_configs.write().expect("poisoned") =
+        table.trace_configs.into_iter().map(|(a, s, r)| ((a, s), r)).collect();
     *etag = new_etag;
     shared.routes_loaded.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
@@ -1216,6 +1226,18 @@ async fn route(
     ) else {
         return proxy::full(StatusCode::INTERNAL_SERVER_ERROR, "bad route");
     };
+    let trace_sample_rate = shared
+        .trace_configs
+        .read()
+        .expect("poisoned")
+        .get(&(route.account_id.as_str().to_owned(), route.service.clone()))
+        .copied();
+    let incoming_tp = headers.get("traceparent").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let trace_ctx = crate::workers_obs::start_gateway_trace(incoming_tp.as_deref(), trace_sample_rate);
+    let trace_start_us = crate::workers_obs::now_unix_us();
+    if let Ok(v) = HeaderValue::from_str(&trace_ctx.to_header()) {
+        headers.insert(crate::workers_obs::TRACEPARENT_HEADER, v);
+    }
     headers.insert(ACCOUNT_HEADER, account);
     headers.insert(SCRIPT_HEADER, script);
     if let Some(ev) = &event_script
@@ -1341,6 +1363,34 @@ async fn route(
                 }
 
                 if !internal {
+                    if trace_ctx.sampled {
+                        record_trace_span(
+                            shared,
+                            selvedge_store::workers_obs::WorkerTraceSpanInput {
+                                trace_id: trace_ctx.trace_id.clone(),
+                                span_id: trace_ctx.span_id.clone(),
+                                parent_span_id: trace_ctx.parent_span_id.clone(),
+                                account_id: route.account_id.as_str().to_owned(),
+                                script_name: route.service.clone(),
+                                service_name: "gateway".into(),
+                                operation: format!("{} {}", method.as_str(), req_path),
+                                status_code: if r.status().is_server_error() {
+                                    "error".into()
+                                } else {
+                                    "ok".into()
+                                },
+                                start_time_us: trace_start_us,
+                                duration_us: start.elapsed().as_micros() as i64,
+                                attributes: serde_json::json!({
+                                    "http.request.method": method.as_str(),
+                                    "url.path": req_path,
+                                    "server.address": req_host.as_deref().unwrap_or(""),
+                                    "http.response.status_code": r.status().as_u16(),
+                                    "cf.cache_status": cache_status.unwrap_or("DYNAMIC"),
+                                }),
+                            },
+                        );
+                    }
                     record_analytics(
                         shared,
                         route.account_id.as_str(),
@@ -1375,6 +1425,29 @@ async fn route(
                 tracing::warn!(runner = %addr, error = %e, "runner request failed");
                 let resp = proxy::full(StatusCode::BAD_GATEWAY, "Worker unavailable");
                 if !internal {
+                    if trace_ctx.sampled {
+                        record_trace_span(
+                            shared,
+                            selvedge_store::workers_obs::WorkerTraceSpanInput {
+                                trace_id: trace_ctx.trace_id.clone(),
+                                span_id: trace_ctx.span_id.clone(),
+                                parent_span_id: trace_ctx.parent_span_id.clone(),
+                                account_id: route.account_id.as_str().to_owned(),
+                                script_name: route.service.clone(),
+                                service_name: "gateway".into(),
+                                operation: format!("{} {}", method.as_str(), req_path),
+                                status_code: "error".into(),
+                                start_time_us: trace_start_us,
+                                duration_us: start.elapsed().as_micros() as i64,
+                                attributes: serde_json::json!({
+                                    "http.request.method": method.as_str(),
+                                    "url.path": req_path,
+                                    "server.address": req_host.as_deref().unwrap_or(""),
+                                    "http.response.status_code": resp.status().as_u16(),
+                                }),
+                            },
+                        );
+                    }
                     record_analytics(
                         shared,
                         route.account_id.as_str(),
@@ -1413,6 +1486,39 @@ async fn route(
 const ANALYTICS_MAX_KEYS: usize = 10_000;
 const ACCESS_LOG_MAX_BUFFERED: usize = 2_000;
 const HTTP_LOG_MAX_BUFFERED: usize = 2_000;
+const TRACE_SPANS_MAX_BUFFERED: usize = 4_000;
+
+fn record_trace_span(shared: &Shared, span: selvedge_store::workers_obs::WorkerTraceSpanInput) {
+    let mut buf = shared.trace_spans.lock().expect("poisoned");
+    if buf.len() >= TRACE_SPANS_MAX_BUFFERED {
+        crate::metrics::OBSERVABILITY_DROPPED.inc(&["queue_full"]);
+        return;
+    }
+    buf.push(span);
+}
+
+async fn flush_trace_spans(http: &reqwest::Client, cfg: &GatewayConfig, shared: &Shared) {
+    let batch = {
+        let mut buf = shared.trace_spans.lock().expect("poisoned");
+        if buf.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *buf)
+    };
+    let resp = http
+        .post(format!("{}/internal/v1/observability/ingest-spans", cfg.api_url))
+        .bearer_auth(&cfg.internal_token)
+        .json(&batch)
+        .send()
+        .await;
+    if let Err(e) = resp.and_then(|r| r.error_for_status().map(|_| ())) {
+        tracing::debug!(
+            error = %format!("{e:#}"),
+            count = batch.len(),
+            "flushing gateway trace spans failed; dropping batch"
+        );
+    }
+}
 
 fn apply_response_transforms(
     headers: &mut http::HeaderMap,

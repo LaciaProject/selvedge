@@ -11,9 +11,13 @@ pub mod model;
 pub mod routes;
 
 pub use containers::ContainerDef;
-pub use ids::{AccountId, HexId, NamespaceId, VersionId, new_version_id, validate_script_name};
+pub use ids::{
+    AccountId, HexId, NamespaceId, VersionId, new_uuid_v7, new_uuid_v7_at, new_version_id,
+    uuid_v7_timestamp_ms, validate_script_name,
+};
 pub use model::{
-    AccountBundle, Binding, BundleScript, Canary, Module, ModuleKind, ScriptMetadata, WorkflowDef,
+    AccountBundle, Binding, BundleScript, Canary, IssuesObservabilityConfig, LogsObservabilityConfig, Module,
+    ModuleKind, ObservabilityConfig, ScriptMetadata, TracesObservabilityConfig, WorkflowDef,
 };
 
 /// Content hash of a blob, as lowercase hex SHA-256.

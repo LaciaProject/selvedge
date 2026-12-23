@@ -5,7 +5,9 @@ use axum::extract::{Multipart, Path, State as AxState};
 use axum::response::Response;
 use axum::routing::{get, put};
 use bytes::Bytes;
-use selvedge_core::{AccountId, Binding, Module, ModuleKind, ScriptMetadata, validate_script_name};
+use selvedge_core::{
+    AccountId, Binding, Module, ModuleKind, ObservabilityConfig, ScriptMetadata, validate_script_name,
+};
 use selvedge_store::{NewVersion, ScriptInfo};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -158,6 +160,7 @@ async fn worker(
     let s = state.db.script(&id, &script).await?.ok_or_else(|| {
         ApiError::new(http::StatusCode::NOT_FOUND, 10007, "This Worker does not exist on your account.")
     })?;
+    let obs = state.db.current_observability(&id, &script).await?.unwrap_or_default();
     Ok(ok(json!({
         "id": s.id,
         "name": s.id,
@@ -165,7 +168,7 @@ async fn worker(
         "updated_on": s.modified_on,
         "subdomain": { "enabled": s.workers_dev, "previews_enabled": false },
         "logpush": false,
-        "observability": { "enabled": false },
+        "observability": obs,
         "tags": [],
         "tail_consumers": [],
     })))
@@ -270,6 +273,9 @@ pub(super) async fn create_version(
     let (prev_do_classes, _) = state.db.current_do_classes_and_exports(&id, script).await?;
     let do_classes = meta.resolve_do_classes(&prev_do_classes).map_err(ApiError::bad_request)?;
 
+    let observability = meta.observability.clone().unwrap_or_default();
+    observability.validate().map_err(ApiError::bad_request)?;
+
     let mut modules = Vec::new();
     for (name, kind, bytes) in parts {
         let sha256 = state.blobs.put(bytes).await?;
@@ -293,6 +299,7 @@ pub(super) async fn create_version(
                 keep_assets: meta.keep_assets,
                 do_classes,
                 exports: meta.exports.clone(),
+                observability,
             },
             make_current,
         )
@@ -480,7 +487,13 @@ async fn settings(
         .current_bindings(&id, &script)
         .await?
         .ok_or_else(|| ApiError::not_found("This Worker does not exist on your account."))?;
-    Ok(ok(json!({ "bindings": bindings, "logpush": false, "tail_consumers": [] })))
+    let observability = state.db.current_observability(&id, &script).await?.unwrap_or_default();
+    Ok(ok(json!({
+        "bindings": bindings,
+        "observability": observability,
+        "logpush": false,
+        "tail_consumers": []
+    })))
 }
 
 #[derive(Deserialize)]
@@ -488,11 +501,12 @@ struct PatchSettingsBody {
     bindings: Option<Vec<Value>>,
     compatibility_date: Option<String>,
     compatibility_flags: Option<Vec<String>>,
+    observability: Option<ObservabilityConfig>,
 }
 
-/// Updates a Worker's non-secret bindings and/or runtime compatibility settings
-/// when given a JSON body; falls back to returning current settings otherwise
-/// (preserving wrangler's compatibility).
+/// Updates a Worker's non-secret bindings, runtime compatibility settings,
+/// and/or observability settings when given a JSON body; falls back to
+/// returning current settings otherwise (preserving wrangler's compatibility).
 async fn patch_settings(
     AxState(state): AxState<State>,
     caller: Caller,
@@ -510,7 +524,13 @@ async fn patch_settings(
             .current_bindings(&id, &script)
             .await?
             .ok_or_else(|| ApiError::not_found("This Worker does not exist on your account."))?;
-        return Ok(ok(json!({ "bindings": bindings, "logpush": false, "tail_consumers": [] })));
+        let observability = state.db.current_observability(&id, &script).await?.unwrap_or_default();
+        return Ok(ok(json!({
+            "bindings": bindings,
+            "observability": observability,
+            "logpush": false,
+            "tail_consumers": []
+        })));
     }
     let patch: PatchSettingsBody =
         serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")))?;
@@ -547,6 +567,13 @@ async fn patch_settings(
             (cur, Vec::new())
         }
     };
+    let observability = match patch.observability {
+        Some(obs) => {
+            obs.validate().map_err(ApiError::bad_request)?;
+            obs
+        }
+        None => state.db.current_observability(&id, &script).await?.unwrap_or_default(),
+    };
     let (do_classes, exports) = state.db.current_do_classes_and_exports(&id, &script).await?;
     state
         .db
@@ -566,12 +593,18 @@ async fn patch_settings(
                 keep_assets: true,
                 do_classes,
                 exports,
+                observability: observability.clone(),
             },
             true,
         )
         .await?;
     let updated = state.db.current_bindings(&id, &script).await?.unwrap_or_default();
-    Ok(ok(json!({ "bindings": updated, "logpush": false, "tail_consumers": [] })))
+    Ok(ok(json!({
+        "bindings": updated,
+        "observability": observability,
+        "logpush": false,
+        "tail_consumers": []
+    })))
 }
 
 #[derive(Deserialize)]

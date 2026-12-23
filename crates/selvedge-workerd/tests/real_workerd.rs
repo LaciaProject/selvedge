@@ -77,6 +77,7 @@ export default {
                 canary: None,
                 do_classes: vec![],
                 has_exports: false,
+                observability: Default::default(),
             },
             BundleScript {
                 name: "other".into(),
@@ -90,6 +91,7 @@ export default {
                 canary: None,
                 do_classes: vec![],
                 has_exports: false,
+                observability: Default::default(),
             },
         ],
         d1_databases: vec!["db-1".into()],
@@ -203,6 +205,7 @@ export default {
         canary: None,
         do_classes: vec![],
         has_exports: false,
+        observability: Default::default(),
     };
     let bundle = AccountBundle {
         account_id: HexId::random(),
@@ -297,6 +300,7 @@ async fn a_busy_loop_stops_the_health_worker() {
             canary: None,
             do_classes: vec![],
             has_exports: false,
+            observability: Default::default(),
         }],
         d1_databases: vec![],
         workflows: vec![],
@@ -403,6 +407,7 @@ export default {
             canary: None,
             do_classes: vec!["UnboundCounterDO".into()],
             has_exports: true,
+            observability: Default::default(),
         }],
         d1_databases: vec![],
         workflows: vec![],

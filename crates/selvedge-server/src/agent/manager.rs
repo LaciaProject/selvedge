@@ -220,6 +220,8 @@ pub struct Manager {
     last_used: StdMutex<HashMap<ProcessKey, Instant>>,
     /// Scripts someone is tailing, from the change feed.
     tails: super::bindings::Tailed,
+    /// Bounded buffer for Workers Logs & Trace Spans (RFC 0013).
+    obs: super::bindings::ObservabilityBuffer,
     uids: Option<super::uids::Uids>,
     /// The agent's S3 proxy for Durable Object storage, and its address.
     s3_proxy: Option<(Arc<S3Proxy>, std::net::SocketAddr)>,
@@ -272,7 +274,20 @@ impl Manager {
             processes: StdMutex::new(HashMap::new()),
             last_used: StdMutex::new(HashMap::new()),
             tails: super::bindings::Tailed::default(),
+            obs: super::bindings::ObservabilityBuffer::default(),
         }))
+    }
+
+    pub fn obs(&self) -> &super::bindings::ObservabilityBuffer {
+        &self.obs
+    }
+
+    pub fn spawn_obs_flusher(&self) -> tokio::task::JoinHandle<()> {
+        self.obs.spawn_flusher(self.cfg.clone(), self.http.clone())
+    }
+
+    pub async fn flush_obs(&self) {
+        self.obs.flush_once(&self.cfg, &self.http).await;
     }
 
     fn account_shared(&self, account: &AccountId) -> Arc<AccountShared> {
@@ -827,6 +842,7 @@ impl Manager {
             account.clone(),
             &p,
             self.tails.clone(),
+            self.obs.clone(),
             self.http.clone(),
             uid,
             d1_lookup,

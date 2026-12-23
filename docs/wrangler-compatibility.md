@@ -10,7 +10,7 @@ This report is generated automatically by [`tools/wrangler-compat.mjs`](../tools
 | Target Wrangler CLI | `4.158.0` |
 | Core Wrangler Command Coverage | **152 / 152 endpoints (100.0%)** |
 | Capability Matrix Groups | **17 supported**, 6 unsupported / roadmap |
-| Total Audited Control-Plane Routes | 149 Axum route registrations (152/163 matrix endpoints matched) |
+| Total Audited Control-Plane Routes | 162 Axum route registrations (152/163 matrix endpoints matched) |
 
 ## Required Wrangler Environment Variables
 

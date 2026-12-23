@@ -24,19 +24,11 @@ type Status = "all" | "ok" | "error";
 
 export function Logs({ script }: { script: string }) {
   const { t } = useTranslation();
-  const [mode, setMode] = useState<"history" | "live">("history");
+  const [mode, setMode] = useState<"live" | "history">("live");
 
   return (
     <div className="flex flex-col gap-4">
       <div className="flex items-center gap-2">
-        <Button
-          size="sm"
-          variant={mode === "history" ? "primary" : "secondary"}
-          icon={ClockCounterClockwiseIcon}
-          onClick={() => setMode("history")}
-        >
-          {t("obs.historyLogs")}
-        </Button>
         <Button
           size="sm"
           variant={mode === "live" ? "primary" : "secondary"}
@@ -45,8 +37,16 @@ export function Logs({ script }: { script: string }) {
         >
           {t("obs.liveTail")}
         </Button>
+        <Button
+          size="sm"
+          variant={mode === "history" ? "primary" : "secondary"}
+          icon={ClockCounterClockwiseIcon}
+          onClick={() => setMode("history")}
+        >
+          {t("obs.historyLogs")}
+        </Button>
       </div>
-      {mode === "history" ? <HistoryLogs script={script} /> : <LiveTailLogs script={script} />}
+      {mode === "live" ? <LiveTailLogs script={script} /> : <HistoryLogs script={script} />}
     </div>
   );
 }

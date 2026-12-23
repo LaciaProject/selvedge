@@ -126,6 +126,11 @@ struct DefaultQuotaArgs {
     default_max_access_apps: u32,
     #[arg(long, env = "SELVEDGE_DEFAULT_REQUESTS_PER_MINUTE", default_value_t = 0)]
     default_requests_per_minute: u32,
+    #[arg(long, env = "SELVEDGE_DEFAULT_MAX_LOG_EVENTS_PER_DAY", default_value_t = 0)]
+    default_max_log_events_per_day: u32,
+    /// Days to retain persisted Workers Logs & Trace Spans (dropped via O(1) partition DROP).
+    #[arg(long, env = "SELVEDGE_OBSERVABILITY_RETENTION_DAYS", default_value_t = 7)]
+    observability_retention_days: i32,
 }
 
 /// Automatic Kubernetes Ingress and TLS for per-account `workers.dev` wildcard
@@ -727,7 +732,9 @@ async fn api_state(args: &ApiArgs) -> Result<Arc<ApiState>> {
             max_queues: args.quotas.default_max_queues,
             max_access_apps: args.quotas.default_max_access_apps,
             requests_per_minute: args.quotas.default_requests_per_minute,
+            max_log_events_per_day: args.quotas.default_max_log_events_per_day,
         },
+        observability_quota: Arc::new(selvedge_server::workers_obs::DailyLogQuotaTracker::default()),
         dash_url: args.dash.dash_url.as_ref().map(|u| u.trim_end_matches('/').to_owned()),
         http: selvedge_server::tls::reqwest(
             reqwest::Client::builder(),
@@ -1007,6 +1014,10 @@ async fn main() -> Result<()> {
         Command::Api(args) => {
             let drain = Duration::from_secs(args.drain.drain_delay);
             let state = api_state(&args).await?;
+            tokio::spawn(maintain_observability_partitions(
+                state.db.clone(),
+                args.quotas.observability_retention_days,
+            ));
             tokio::spawn(selvedge_server::observability::run_alert_evaluator(
                 state.db.clone(),
                 state.secrets.clone(),
@@ -1197,6 +1208,22 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn maintain_observability_partitions(db: Db, retention_days: i32) {
+    loop {
+        match db.maintain_observability_partitions(retention_days).await {
+            Ok((0, 0)) => {}
+            Ok((logs, spans)) => tracing::info!(
+                dropped_log_partitions = logs,
+                dropped_span_partitions = spans,
+                retention_days,
+                "dropped expired observability daily partitions"
+            ),
+            Err(e) => tracing::warn!(error = %e, "maintaining observability partitions failed"),
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
 async fn purge_expired(db: Db) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -1297,6 +1324,10 @@ async fn run_all(mut args: AllArgs) -> Result<()> {
         domain: std::env::var("SELVEDGE_R2_S3_DOMAIN").ok().filter(|d| !d.is_empty()),
     });
     tokio::spawn(purge_expired(state.db.clone()));
+    tokio::spawn(maintain_observability_partitions(
+        state.db.clone(),
+        args.api.quotas.observability_retention_days,
+    ));
     tokio::spawn(collect_garbage(state.db.clone(), state.blobs.clone()));
     tokio::spawn(selvedge_server::observability::run_alert_evaluator(
         state.db.clone(),

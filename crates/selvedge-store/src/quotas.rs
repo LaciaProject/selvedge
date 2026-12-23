@@ -21,6 +21,8 @@ pub struct DefaultQuotas {
     pub max_queues: u32,
     pub max_access_apps: u32,
     pub requests_per_minute: u32,
+    #[serde(default)]
+    pub max_log_events_per_day: u32,
 }
 
 /// Per-account explicit overrides (`None` = inherit platform default, `Some(0)` = unlimited).
@@ -33,6 +35,8 @@ pub struct QuotaOverrides {
     pub max_queues: Option<i32>,
     pub max_access_apps: Option<i32>,
     pub requests_per_minute: Option<i32>,
+    #[serde(default)]
+    pub max_log_events_per_day: Option<i32>,
 }
 
 /// Resolved effective limits (`None` = unlimited).
@@ -45,6 +49,8 @@ pub struct EffectiveQuotas {
     pub max_queues: Option<u32>,
     pub max_access_apps: Option<u32>,
     pub requests_per_minute: Option<u32>,
+    #[serde(default)]
+    pub max_log_events_per_day: Option<u32>,
 }
 
 fn resolve_one(override_val: Option<i32>, default_val: u32) -> Option<u32> {
@@ -66,6 +72,10 @@ impl EffectiveQuotas {
             max_queues: resolve_one(overrides.max_queues, defaults.max_queues),
             max_access_apps: resolve_one(overrides.max_access_apps, defaults.max_access_apps),
             requests_per_minute: resolve_one(overrides.requests_per_minute, defaults.requests_per_minute),
+            max_log_events_per_day: resolve_one(
+                overrides.max_log_events_per_day,
+                defaults.max_log_events_per_day,
+            ),
         }
     }
 }
@@ -146,7 +156,7 @@ impl Db {
             .await?
             .query_opt(
                 "SELECT max_scripts, max_kv_namespaces, max_d1_databases, max_r2_buckets,
-                        max_queues, max_access_apps, requests_per_minute
+                        max_queues, max_access_apps, requests_per_minute, max_log_events_per_day
                  FROM account_quotas WHERE account_id = $1",
                 &[&account.as_str()],
             )
@@ -161,6 +171,7 @@ impl Db {
                 max_queues: r.get(4),
                 max_access_apps: r.get(5),
                 requests_per_minute: r.get(6),
+                max_log_events_per_day: r.get(7),
             },
         })
     }
@@ -175,8 +186,9 @@ impl Db {
             .execute(
                 "INSERT INTO account_quotas (
                     account_id, max_scripts, max_kv_namespaces, max_d1_databases,
-                    max_r2_buckets, max_queues, max_access_apps, requests_per_minute, updated_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+                    max_r2_buckets, max_queues, max_access_apps, requests_per_minute,
+                    max_log_events_per_day, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
                  ON CONFLICT (account_id) DO UPDATE SET
                     max_scripts = EXCLUDED.max_scripts,
                     max_kv_namespaces = EXCLUDED.max_kv_namespaces,
@@ -185,6 +197,7 @@ impl Db {
                     max_queues = EXCLUDED.max_queues,
                     max_access_apps = EXCLUDED.max_access_apps,
                     requests_per_minute = EXCLUDED.requests_per_minute,
+                    max_log_events_per_day = EXCLUDED.max_log_events_per_day,
                     updated_at = now()",
                 &[
                     &account.as_str(),
@@ -195,6 +208,7 @@ impl Db {
                     &q.max_queues,
                     &q.max_access_apps,
                     &q.requests_per_minute,
+                    &q.max_log_events_per_day,
                 ],
             )
             .await?;
@@ -278,6 +292,7 @@ mod tests {
             max_queues: 2,
             max_access_apps: 5,
             requests_per_minute: 600,
+            max_log_events_per_day: 100_000,
         };
         let overrides = QuotaOverrides {
             max_scripts: Some(25),
@@ -287,6 +302,7 @@ mod tests {
             max_queues: None,
             max_access_apps: None,
             requests_per_minute: Some(120),
+            max_log_events_per_day: None,
         };
         let eff = EffectiveQuotas::resolve(&overrides, &defaults);
         assert_eq!(eff.max_scripts, Some(25));
@@ -296,5 +312,6 @@ mod tests {
         assert_eq!(eff.max_queues, Some(2));
         assert_eq!(eff.max_access_apps, Some(5));
         assert_eq!(eff.requests_per_minute, Some(120));
+        assert_eq!(eff.max_log_events_per_day, Some(100_000));
     }
 }

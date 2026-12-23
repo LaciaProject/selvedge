@@ -83,6 +83,49 @@ pub fn new_version_id() -> VersionId {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
+/// A time-ordered RFC 9562 version 7 UUID (48-bit Unix millisecond timestamp +
+/// 74 bits of randomness). Monotonically sortable and enables O(1) daily
+/// partition pruning by extracting the embedded timestamp.
+pub fn new_uuid_v7() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    new_uuid_v7_at(ms)
+}
+
+/// Constructs a UUIDv7 for an explicit Unix millisecond timestamp.
+pub fn new_uuid_v7_at(unix_ts_ms: u64) -> String {
+    let mut b: [u8; 16] = rand::random();
+    b[0] = ((unix_ts_ms >> 40) & 0xff) as u8;
+    b[1] = ((unix_ts_ms >> 32) & 0xff) as u8;
+    b[2] = ((unix_ts_ms >> 24) & 0xff) as u8;
+    b[3] = ((unix_ts_ms >> 16) & 0xff) as u8;
+    b[4] = ((unix_ts_ms >> 8) & 0xff) as u8;
+    b[5] = (unix_ts_ms & 0xff) as u8;
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex::encode(b);
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+/// Extracts the embedded Unix millisecond timestamp from a UUIDv7 string.
+pub fn uuid_v7_timestamp_ms(id: &str) -> Option<i64> {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36
+        || bytes[8] != b'-'
+        || bytes[13] != b'-'
+        || bytes[18] != b'-'
+        || bytes[23] != b'-'
+        || bytes[14] != b'7'
+    {
+        return None;
+    }
+    let hex12 = format!("{}{}", &id[0..8], &id[9..13]);
+    let raw = u64::from_str_radix(&hex12, 16).ok()?;
+    Some(raw as i64)
+}
+
 /// Script names follow Cloudflare's rules closely enough that every name
 /// Cloudflare accepts and Selvedge can route is accepted here.
 /// Script names starting with this are Selvedge's own system workers, whose
@@ -124,6 +167,16 @@ mod tests {
         assert_eq!(v.len(), 36);
         assert_eq!(&v[14..15], "4");
         assert_ne!(v, new_version_id());
+    }
+
+    #[test]
+    fn uuid_v7_round_trips_timestamp() {
+        let ts = 1_766_500_000_123u64;
+        let id = new_uuid_v7_at(ts);
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "7");
+        assert_eq!(uuid_v7_timestamp_ms(&id), Some(ts as i64));
+        assert_eq!(uuid_v7_timestamp_ms(&new_version_id()), None);
     }
 
     #[test]

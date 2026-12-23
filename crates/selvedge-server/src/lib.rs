@@ -31,6 +31,7 @@ pub mod registry;
 pub mod sigv4;
 pub mod tail;
 pub mod tls;
+pub mod workers_obs;
 
 /// Compares secrets without leaking where they differ through timing.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

@@ -595,6 +595,56 @@ if [ -n "${SELVEDGE_ACCOUNT_UIDS:-}" ]; then
   check "the account's state directory is private" "700 $owner" "$(stat -c '%a %u' "$SELVEDGE_STATE_DIR/a/$ACCOUNT")"
 fi
 
+# Workers Observability (RFC 0013): persisted logs without live tail,
+# redaction, Issues auto-clustering, and W3C distributed traces.
+cat > "$WORK/obs.js" <<'EOF'
+export default {
+  fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname === "/boom") {
+      throw new TypeError("obs-boom");
+    }
+    console.log("obs-hello sk-1234567890abcdef");
+    return new Response("obs-ok");
+  },
+};
+EOF
+check "upload obs-app with observability enabled" "True" "$(curl -s -X PUT "$API/accounts/$ACCOUNT/workers/scripts/obs-app" \
+  -H "Authorization: Bearer $TOKEN" \
+  -F 'metadata={"main_module":"obs.js","compatibility_date":"2026-10-01","observability":{"enabled":true,"logs":{"enabled":true,"persist":true,"head_sampling_rate":1.0},"traces":{"enabled":true,"persist":true,"head_sampling_rate":1.0},"issues":{"enabled":true}}};type=application/json' \
+  -F "obs.js=@$WORK/obs.js;type=application/javascript+module" | json '["success"]')"
+auth -X POST "$API/accounts/$ACCOUNT/workers/scripts/obs-app/subdomain" -d '{"enabled":true}' > /dev/null
+check "settings returns persisted observability config" "True" "$(auth "$API/accounts/$ACCOUNT/workers/scripts/obs-app/settings" | json '["result"]["observability"]["traces"]["enabled"]')"
+settle
+check "obs-app /ok responds" "obs-ok" "$(curl -s -H "Host: obs-app.$SUBDOMAIN.workers.test" -H "Authorization: Bearer super-secret-token-value" "http://127.0.0.1:$GATEWAY_PORT/ok")"
+check "obs-app /boom triggers 500" "500" "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: obs-app.$SUBDOMAIN.workers.test" "http://127.0.0.1:$GATEWAY_PORT/boom")"
+OBS_LOG_OK="no"
+for _ in $(seq 1 16); do
+  OBS_RES=$(auth -X POST "$API/accounts/$ACCOUNT/workers/observability/telemetry/query" \
+    -d '{"view":"invocations","script":"obs-app","limit":10}')
+  OBS_COUNT=$(printf '%s' "$OBS_RES" | json '["result"]["total"]')
+  if [ "$OBS_COUNT" -ge 2 ]; then
+    OBS_LOG_OK=$(printf '%s' "$OBS_RES" | python3 -c 'import sys,json; r=json.load(sys.stdin)["result"]["invocations"]; s=json.dumps(r); print("yes" if "[REDACTED]" in s and "super-secret-token-value" not in s and "1234567890abcdef" not in s else "no")')
+    [ "$OBS_LOG_OK" = "yes" ] && break
+  fi
+  sleep 0.5
+done
+check "persisted worker logs captured and redacted without live tail" "yes" "$OBS_LOG_OK"
+ISSUE_ID=$(auth "$API/accounts/$ACCOUNT/workers/observability/issues?script=obs-app" | python3 -c 'import sys,json; xs=json.load(sys.stdin)["result"]; print(xs[0]["id"] if xs and xs[0]["exception_name"]=="TypeError" else "")')
+check "uncaught exception auto-clustered into Issues" "yes" "$([ -n "$ISSUE_ID" ] && echo yes || echo no)"
+check "issue can be marked resolved" "resolved" "$(auth -X PATCH "$API/accounts/$ACCOUNT/workers/observability/issues/$ISSUE_ID" -d '{"status":"resolved"}' | json '["result"]["status"]')"
+TRACE_OK="no"
+for _ in $(seq 1 16); do
+  TRACES=$(auth "$API/accounts/$ACCOUNT/workers/observability/traces?script=obs-app&limit=10")
+  TCOUNT=$(printf '%s' "$TRACES" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["result"]))')
+  if [ "$TCOUNT" -ge 1 ]; then
+    TRACE_OK="yes"
+    break
+  fi
+  sleep 0.5
+done
+check "distributed W3C trace spans persisted" "yes" "$TRACE_OK"
+
 wrangler delete > /dev/null 2>&1
 settle
 check "delete unroutes the hostname" "404" "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" "http://127.0.0.1:$GATEWAY_PORT/")"

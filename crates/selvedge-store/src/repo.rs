@@ -1,7 +1,10 @@
 //! Queries. Each function is one transaction.
 
 use anyhow::{Context, Result};
-use selvedge_core::{AccountBundle, AccountId, Binding, BundleScript, HexId, Module, NamespaceId, VersionId};
+use selvedge_core::{
+    AccountBundle, AccountId, Binding, BundleScript, HexId, Module, NamespaceId, ObservabilityConfig,
+    VersionId,
+};
 use serde_json::Value;
 
 use crate::{Db, SecretBox};
@@ -102,6 +105,8 @@ pub struct NewVersion {
     pub do_classes: Vec<String>,
     /// Declared `exports` metadata for this version (`ctx.exports`).
     pub exports: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Per-script Cloudflare Workers Observability config (RFC 0013).
+    pub observability: ObservabilityConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -499,8 +504,8 @@ impl Db {
         tx.execute(
             "INSERT INTO script_versions
                (id, account_id, script_name, main_module, compatibility_date, compatibility_flags, modules, bindings,
-                assets, do_classes, exports)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                assets, do_classes, exports, observability)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
             &[
                 &id,
                 &account.as_str(),
@@ -513,6 +518,7 @@ impl Db {
                 &v.assets.as_ref().map(serde_json::to_value).transpose()?,
                 &serde_json::to_value(&v.do_classes)?,
                 &serde_json::to_value(&v.exports)?,
+                &serde_json::to_value(&v.observability)?,
             ],
         )
         .await?;
@@ -596,6 +602,46 @@ impl Db {
             Some(r) => Ok((serde_json::from_value(r.get(0))?, serde_json::from_value(r.get(1))?)),
             None => Ok((Vec::new(), std::collections::BTreeMap::new())),
         }
+    }
+
+    pub async fn current_observability(
+        &self,
+        account: &AccountId,
+        script: &str,
+    ) -> Result<Option<ObservabilityConfig>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT v.observability FROM scripts s JOIN script_versions v ON v.id = s.current_version_id
+                 WHERE s.account_id = $1 AND s.name = $2",
+                &[&account.as_str(), &script],
+            )
+            .await?;
+        row.map(|r| Ok(serde_json::from_value(r.get(0))?)).transpose()
+    }
+
+    /// Compact map of `(account_id, script_name) -> ObservabilityConfig` for
+    /// gateway head-based trace sampling (synced via `/internal/v1/routes`).
+    pub async fn all_script_trace_configs(&self) -> Result<Vec<(String, String, ObservabilityConfig)>> {
+        let rows = self
+            .client()
+            .await?
+            .query(
+                "SELECT s.account_id, s.name, v.observability
+                 FROM scripts s JOIN script_versions v ON v.id = s.current_version_id
+                 WHERE (v.observability->'traces'->>'enabled')::boolean IS TRUE",
+                &[],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let obs: ObservabilityConfig = serde_json::from_value(r.get(2))?;
+            if obs.traces_enabled() {
+                out.push((r.get(0), r.get(1), obs));
+            }
+        }
+        Ok(out)
     }
 
     pub async fn set_workers_dev(&self, account: &AccountId, script: &str, enabled: bool) -> Result<bool> {
@@ -735,6 +781,7 @@ impl Db {
         };
         let (date, flags) = self.current_compat(account, script).await?;
         let (do_classes, exports) = self.current_do_classes_and_exports(account, script).await?;
+        let observability = self.current_observability(account, script).await?.unwrap_or_default();
         bindings.retain(|b| b.name() != name);
         bindings.push(Binding::SecretText { name: name.to_owned(), text: None });
         self.put_version(
@@ -753,6 +800,7 @@ impl Db {
                 keep_assets: true,
                 do_classes,
                 exports,
+                observability,
             },
             true,
         )
@@ -792,6 +840,7 @@ impl Db {
         let (main_module, modules) = self.current_modules(account, script).await?.context("no version")?;
         let (date, flags) = self.current_compat(account, script).await?;
         let (do_classes, exports) = self.current_do_classes_and_exports(account, script).await?;
+        let observability = self.current_observability(account, script).await?.unwrap_or_default();
         self.put_version(
             secrets,
             account,
@@ -808,6 +857,7 @@ impl Db {
                 keep_assets: true,
                 do_classes,
                 exports,
+                observability,
             },
             true,
         )
@@ -883,7 +933,7 @@ impl Db {
         let rows = tx
             .query(
                 "SELECT s.name, v.id, v.main_module, v.compatibility_date, v.compatibility_flags, v.modules, v.bindings,
-                        v.assets, v.do_classes, v.exports
+                        v.assets, v.do_classes, v.exports, v.observability
                  FROM scripts s JOIN script_versions v ON v.id = s.current_version_id
                  WHERE s.account_id = $1 ORDER BY s.name",
                 &[&account.as_str()],
@@ -893,7 +943,7 @@ impl Db {
         let canary_rows = tx
             .query(
                 "SELECT s.name, (s.split->1->>1)::float8, v.id, v.main_module, v.compatibility_date,
-                        v.compatibility_flags, v.modules, v.bindings, v.assets, v.do_classes, v.exports
+                        v.compatibility_flags, v.modules, v.bindings, v.assets, v.do_classes, v.exports, v.observability
                  FROM scripts s JOIN script_versions v ON v.id = s.split->1->>0
                  WHERE s.account_id = $1 AND s.split IS NOT NULL",
                 &[&account.as_str()],
@@ -954,6 +1004,7 @@ impl Db {
             let do_classes: Vec<String> = serde_json::from_value(r.get(at + 7))?;
             let exports: std::collections::BTreeMap<String, serde_json::Value> =
                 serde_json::from_value(r.get(at + 8))?;
+            let observability: ObservabilityConfig = serde_json::from_value(r.get(at + 9))?;
             Ok(BundleScript {
                 version_id: r.get(at),
                 main_module: r.get(at + 1),
@@ -968,6 +1019,7 @@ impl Db {
                 canary: None,
                 do_classes,
                 has_exports: !exports.is_empty(),
+                observability,
                 name: name.to_owned(),
             })
         };

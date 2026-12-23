@@ -2,23 +2,197 @@ import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Select } from "@cloudflare/kumo/components/select";
-import { CaretRightIcon, PauseIcon, PlayIcon, TrashIcon } from "@phosphor-icons/react";
+import { Table } from "@cloudflare/kumo/components/table";
+import { ArrowsClockwiseIcon, CaretRightIcon, ClockCounterClockwiseIcon, PauseIcon, PlayIcon, TrashIcon } from "@phosphor-icons/react";
+import { useQuery } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Drawer } from "../../components/Drawer";
-import { CopyChip, EmptyState, Facts, Mono, Section } from "../../components/ui";
+import { CopyChip, EmptyState, Facts, Mono, Section, Time } from "../../components/ui";
 import { errorText } from "../../lib/errors";
 import { useFormat } from "../../lib/format";
-import { useAccountApi } from "../../lib/hooks";
+import { useAccount, useAccountApi } from "../../lib/hooks";
 import { eventText, isError, type TailEvent } from "../../lib/tail";
-import type { TailSession } from "../../lib/types";
+import type { TailSession, TelemetryQueryResult, WorkerInvocationLog } from "../../lib/types";
+import { InvocationDrawer } from "../WorkersObservabilityTabs";
 
 const KEEP = 1000;
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 type Status = "all" | "ok" | "error";
 
 export function Logs({ script }: { script: string }) {
+  const { t } = useTranslation();
+  const [mode, setMode] = useState<"history" | "live">("history");
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex items-center gap-2">
+        <Button
+          size="sm"
+          variant={mode === "history" ? "primary" : "secondary"}
+          icon={ClockCounterClockwiseIcon}
+          onClick={() => setMode("history")}
+        >
+          {t("obs.historyLogs")}
+        </Button>
+        <Button
+          size="sm"
+          variant={mode === "live" ? "primary" : "secondary"}
+          icon={PlayIcon}
+          onClick={() => setMode("live")}
+        >
+          {t("obs.liveTail")}
+        </Button>
+      </div>
+      {mode === "history" ? <HistoryLogs script={script} /> : <LiveTailLogs script={script} />}
+    </div>
+  );
+}
+
+function HistoryLogs({ script }: { script: string }) {
+  const { t } = useTranslation();
+  const account = useAccount();
+  const navigate = useNavigate();
+  const { call } = useAccountApi();
+  const [range, setRange] = useState("24h");
+  const [search, setSearch] = useState("");
+  const [outcome, setOutcome] = useState("all");
+  const [selected, setSelected] = useState<WorkerInvocationLog>();
+
+  const historyQuery = useQuery<TelemetryQueryResult>({
+    queryKey: ["worker-history-logs", script, range, outcome, search],
+    queryFn: () => {
+      const hours = range === "1h" ? 1 : range === "6h" ? 6 : range === "7d" ? 168 : 24;
+      const now = Date.now();
+      return call<TelemetryQueryResult>("/workers/observability/telemetry/query", {
+        method: "POST",
+        json: {
+          from_ms: now - hours * 3600_000,
+          to_ms: now + 60_000,
+          view: "invocations",
+          script,
+          outcome: outcome === "all" ? undefined : outcome,
+          search: search.trim() || undefined,
+          limit: 100,
+        },
+      });
+    },
+  });
+  const rows = historyQuery.data?.invocations ?? [];
+  const total = historyQuery.data?.total ?? 0;
+
+  return (
+    <Section
+      title={t("obs.historyLogs")}
+      description={t("obs.historyLogsHelp")}
+      count={total}
+      actions={
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={ArrowsClockwiseIcon}
+          loading={historyQuery.isFetching}
+          onClick={() => void historyQuery.refetch()}
+        >
+          {t("common.refresh")}
+        </Button>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-wrap gap-2">
+          <Select
+            aria-label={t("obs.timeframe")}
+            value={range}
+            onValueChange={(v) => setRange(String(v))}
+            items={{ "1h": "1h", "6h": "6h", "24h": "24h", "7d": "7d" }}
+          >
+            {(["1h", "6h", "24h", "7d"] as const).map((r) => (
+              <Select.Option key={r} value={r}>
+                {r}
+              </Select.Option>
+            ))}
+          </Select>
+          <Select
+            aria-label={t("obs.outcome")}
+            value={outcome}
+            onValueChange={(v) => setOutcome(String(v))}
+            items={{ all: t("obs.allOutcomes"), ok: "ok", exception: "exception" }}
+          >
+            <Select.Option value="all">{t("obs.allOutcomes")}</Select.Option>
+            {(["ok", "exception"] as const).map((o) => (
+              <Select.Option key={o} value={o}>
+                {o}
+              </Select.Option>
+            ))}
+          </Select>
+          <Input
+            aria-label={t("logs.search")}
+            placeholder={t("obs.searchPlaceholder")}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="min-w-48 flex-1"
+          />
+        </div>
+        {rows.length === 0 ? (
+          <EmptyState title={t("obs.noLogs")} description={t("obs.noLogsHelp")} />
+        ) : (
+          <Table>
+            <Table.Header>
+              <Table.Row>
+                <Table.Head>{t("obs.time")}</Table.Head>
+                <Table.Head>{t("obs.request")}</Table.Head>
+                <Table.Head>{t("common.status")}</Table.Head>
+                <Table.Head>{t("obs.outcome")}</Table.Head>
+                <Table.Head>{t("obs.duration")}</Table.Head>
+              </Table.Row>
+            </Table.Header>
+            <Table.Body>
+              {rows.map((inv) => (
+                <Table.Row key={inv.id} className="cursor-pointer hover:bg-kumo-tint" onClick={() => setSelected(inv)}>
+                  <Table.Cell className="whitespace-nowrap text-xs">
+                    <Time value={inv.occurred_at} />
+                  </Table.Cell>
+                  <Table.Cell>
+                    <Mono className="text-xs">
+                      {inv.method ?? inv.event_type} {inv.path ?? ""}
+                    </Mono>
+                  </Table.Cell>
+                  <Table.Cell>
+                    <Badge variant={inv.status && inv.status >= 500 ? "error" : "neutral"}>
+                      {inv.status ?? "—"}
+                    </Badge>
+                  </Table.Cell>
+                  <Table.Cell>
+                    <Badge variant={inv.has_exception || inv.outcome !== "ok" ? "error" : "success"}>
+                      {inv.outcome}
+                    </Badge>
+                  </Table.Cell>
+                  <Table.Cell className="whitespace-nowrap font-mono text-xs">{`${inv.duration_ms} ms`}</Table.Cell>
+                </Table.Row>
+              ))}
+            </Table.Body>
+          </Table>
+        )}
+      </div>
+      {selected && (
+        <InvocationDrawer
+          inv={selected}
+          onClose={() => setSelected(undefined)}
+          onOpenTrace={(traceId) =>
+            navigate({
+              to: `/accounts/${account}/observability`,
+              search: { tab: "traces", trace: traceId },
+            })
+          }
+        />
+      )}
+    </Section>
+  );
+}
+
+function LiveTailLogs({ script }: { script: string }) {
   const { t } = useTranslation();
   const f = useFormat();
   const { call } = useAccountApi();

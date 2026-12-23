@@ -233,6 +233,7 @@ pub async fn run(cfg: AgentConfig, shutdown: impl std::future::Future<Output = (
         })
     };
     let watcher = tokio::spawn(manager.clone().watch());
+    let obs_flusher = manager.spawn_obs_flusher();
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     tracing::info!(addr = %cfg.listen, "agent listening");
     let draining = Arc::new(AtomicBool::new(false));
@@ -309,6 +310,8 @@ pub async fn run(cfg: AgentConfig, shutdown: impl std::future::Future<Output = (
         w.abort();
     }
     watcher.abort();
+    obs_flusher.abort();
+    manager.flush_obs().await;
     manager.stop_all().await;
     Ok(())
 }
@@ -375,6 +378,10 @@ async fn run_request(
         return proxy::full(StatusCode::BAD_REQUEST, "bad account");
     };
     let event_script = header(EVENT_SCRIPT_HEADER);
+    let trace_ctx =
+        crate::workers_obs::continue_agent_trace(header(crate::workers_obs::TRACEPARENT_HEADER).as_deref());
+    let req_method = req.method().as_str().to_owned();
+    let req_path = req.uri().path().to_owned();
     // `request.cf` from the gateway if it sent a JSON object; otherwise an
     // empty one, so `request.cf.country` reads undefined instead of throwing.
     let cf = header(selvedge_workerd::render::CF_HEADER)
@@ -383,6 +390,11 @@ async fn run_request(
     proxy::strip_internal(req.headers_mut());
     if let Ok(v) = http::HeaderValue::from_str(&cf) {
         req.headers_mut().insert(selvedge_workerd::render::CF_HEADER, v);
+    }
+    if let Some(ref tc) = trace_ctx
+        && let Ok(v) = http::HeaderValue::from_str(&tc.to_header())
+    {
+        req.headers_mut().insert("traceparent", v);
     }
 
     // For `selvedge-events` (Cron / Queue delivery), route to the process
@@ -458,11 +470,36 @@ async fn run_request(
     let Some(socket) = live.sockets.get(&target) else {
         return proxy::full(StatusCode::NOT_FOUND, "Worker not found");
     };
-    match proxy::forward(Target::Unix(socket), req).await {
+    let span_start_us = crate::workers_obs::now_unix_us();
+    let span_timer = std::time::Instant::now();
+    let resp = match proxy::forward(Target::Unix(socket), req).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(%account, %script, error = %e, "forwarding to workerd failed");
             proxy::full(StatusCode::BAD_GATEWAY, "Worker unavailable")
         }
+    };
+    if let Some(tc) = trace_ctx
+        && tc.sampled
+    {
+        manager.obs().push_span(selvedge_store::workers_obs::WorkerTraceSpanInput {
+            trace_id: tc.trace_id,
+            span_id: tc.span_id,
+            parent_span_id: tc.parent_span_id,
+            account_id: account.as_str().to_owned(),
+            script_name: script,
+            service_name: "agent".into(),
+            operation: format!("worker.invoke {req_method} {req_path}"),
+            status_code: if resp.status().is_server_error() { "error".into() } else { "ok".into() },
+            start_time_us: span_start_us,
+            duration_us: span_timer.elapsed().as_micros() as i64,
+            attributes: serde_json::json!({
+                "http.request.method": req_method,
+                "url.path": req_path,
+                "http.response.status_code": resp.status().as_u16(),
+                "selvedge.target": target,
+            }),
+        });
     }
+    resp
 }

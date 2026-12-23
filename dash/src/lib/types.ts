@@ -33,6 +33,7 @@ export type QuotaOverrides = {
   max_queues: number | null;
   max_access_apps: number | null;
   requests_per_minute: number | null;
+  max_log_events_per_day?: number | null;
 };
 
 export type EffectiveQuotas = {
@@ -43,6 +44,7 @@ export type EffectiveQuotas = {
   max_queues: number | null;
   max_access_apps: number | null;
   requests_per_minute: number | null;
+  max_log_events_per_day?: number | null;
 };
 
 export type DefaultQuotas = {
@@ -53,6 +55,7 @@ export type DefaultQuotas = {
   max_queues: number;
   max_access_apps: number;
   requests_per_minute: number;
+  max_log_events_per_day?: number;
 };
 
 export type AccountQuotas = {
@@ -100,7 +103,35 @@ export type Script = {
 
 export type Binding = { name: string; type: string } & Record<string, unknown>;
 
-export type ScriptSettings = { bindings: Binding[] };
+export type LogsObservabilityConfig = {
+  enabled: boolean;
+  invocation_logs?: boolean;
+  head_sampling_rate?: number | null;
+  persist?: boolean;
+  always_sample_errors?: boolean;
+  destinations?: string[];
+};
+
+export type TracesObservabilityConfig = {
+  enabled: boolean;
+  head_sampling_rate?: number | null;
+  persist?: boolean;
+  destinations?: string[];
+};
+
+export type IssuesObservabilityConfig = {
+  enabled: boolean;
+};
+
+export type ObservabilityConfig = {
+  enabled: boolean;
+  head_sampling_rate?: number | null;
+  logs?: LogsObservabilityConfig | null;
+  traces?: TracesObservabilityConfig | null;
+  issues?: IssuesObservabilityConfig | null;
+};
+
+export type ScriptSettings = { bindings: Binding[]; observability?: ObservabilityConfig };
 
 export type Version = {
   id: string;
@@ -506,7 +537,7 @@ export type LogpushJob = {
   id: string;
   account_id: string;
   name: string;
-  dataset: "http_requests" | "access_events";
+  dataset: "http_requests" | "access_events" | "workers_trace_events";
   destination_type: "http" | "r2";
   destination_conf: Record<string, unknown>;
   has_secret: boolean;
@@ -517,6 +548,124 @@ export type LogpushJob = {
   last_error: string | null;
   created_at: string;
   updated_at: string;
+};
+
+export type WorkerInvocationLog = {
+  id: string;
+  account_id: string;
+  script_name: string;
+  version_id: string | null;
+  trace_id: string | null;
+  span_id: string | null;
+  event_type: string;
+  outcome: string;
+  method: string | null;
+  host: string | null;
+  path: string | null;
+  status: number | null;
+  duration_ms: number;
+  cold_start: boolean;
+  has_exception: boolean;
+  max_log_level: string | null;
+  request_meta: Record<string, unknown>;
+  logs_json: { level?: string; message?: unknown[]; timestamp?: number }[];
+  exceptions_json: { name?: string; message?: string; stack?: string; timestamp?: number }[];
+  truncated: boolean;
+  occurred_at: string;
+  occurred_at_ms: number;
+};
+
+export type TelemetryCalculationBucket = {
+  group: string;
+  count: number;
+  errors: number;
+  avg_duration_ms: number;
+  p50_duration_ms: number;
+  p95_duration_ms: number;
+  p99_duration_ms: number;
+};
+
+export type TelemetryQueryResult = {
+  view: string;
+  invocations: WorkerInvocationLog[];
+  calculations: TelemetryCalculationBucket[];
+  total: number;
+};
+
+export type WorkerTraceSpan = {
+  trace_id: string;
+  span_id: string;
+  parent_span_id: string | null;
+  account_id: string;
+  script_name: string;
+  service_name: string;
+  operation: string;
+  status_code: string;
+  start_time_us: number;
+  duration_us: number;
+  attributes: Record<string, unknown>;
+  occurred_at: string;
+};
+
+export type TraceSummary = {
+  trace_id: string;
+  script_name: string;
+  root_service: string;
+  root_operation: string;
+  status_code: string;
+  span_count: number;
+  start_time_us: number;
+  total_duration_us: number;
+  occurred_at: string;
+};
+
+export type TraceDetail = {
+  trace_id: string;
+  spans: WorkerTraceSpan[];
+  invocations: WorkerInvocationLog[];
+};
+
+export type WorkerIssue = {
+  id: string;
+  account_id: string;
+  script_name: string;
+  fingerprint: string;
+  exception_name: string;
+  message_sample: string;
+  stack_sample: string | null;
+  status: "open" | "resolved" | "ignored";
+  occurrences: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  last_invocation_id: string | null;
+};
+
+export type ObservabilityDestination = {
+  id: string;
+  account_id: string;
+  slug: string;
+  kind: string;
+  signals: string[];
+  endpoint: string;
+  protocol: string;
+  has_headers: boolean;
+  header_names: string[];
+  enabled: boolean;
+  delivered_count: number;
+  failed_count: number;
+  last_error: string | null;
+  last_success_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type SavedObservabilityQuery = {
+  id: string;
+  account_id: string;
+  name: string;
+  query_json: Record<string, unknown>;
+  created_by: string | null;
+  created_at: string;
 };
 
 export type AlertWebhook = {

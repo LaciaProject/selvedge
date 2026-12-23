@@ -1059,7 +1059,17 @@ fn render_worker(
         format!(
             "tails = [(name = {}, props = (json = {}))]",
             quote(TAIL_SERVICE),
-            quote(&serde_json::json!({ "script": script.name }).to_string())
+            quote(
+                &serde_json::json!({
+                    "script": script.name,
+                    "versionId": script.version_id,
+                    "logsEnabled": script.observability.logs_enabled(),
+                    "invocationLogs": script.observability.logs_invocation_logs(),
+                    "sampleRate": script.observability.logs_sample_rate(),
+                    "alwaysSampleErrors": script.observability.logs_always_sample_errors(),
+                })
+                .to_string()
+            )
         ),
     ];
     if !hosted.is_empty() {
@@ -1159,6 +1169,7 @@ mod tests {
                 canary: None,
                 do_classes: vec![],
                 has_exports: false,
+                observability: Default::default(),
             }],
             d1_databases: vec![],
             workflows: vec![],
@@ -1217,6 +1228,7 @@ mod tests {
                 canary: None,
                 do_classes: vec![],
                 has_exports: false,
+                observability: Default::default(),
             }],
             d1_databases: vec![],
             workflows: vec![],
@@ -1270,6 +1282,7 @@ mod tests {
             canary: None,
             do_classes: vec![],
             has_exports: false,
+            observability: Default::default(),
         };
         let bundle = AccountBundle {
             account_id: account.clone(),
@@ -1343,6 +1356,7 @@ mod tests {
                 canary: None,
                 do_classes: vec!["WorkspaceContainerBasicDO".into()],
                 has_exports: true,
+                observability: Default::default(),
             }],
             d1_databases: vec![],
             workflows: vec![],
@@ -1405,6 +1419,7 @@ mod tests {
             canary: None,
             do_classes,
             has_exports: false,
+            observability: Default::default(),
         };
         let bundle = AccountBundle {
             account_id: account,

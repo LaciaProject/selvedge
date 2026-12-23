@@ -97,7 +97,11 @@ spec:
               value: {{ .maxAccessApps | default 0 | quote }}
             - name: SELVEDGE_DEFAULT_REQUESTS_PER_MINUTE
               value: {{ .requestsPerMinute | default 0 | quote }}
+            - name: SELVEDGE_DEFAULT_MAX_LOG_EVENTS_PER_DAY
+              value: {{ .maxLogEventsPerDay | default 0 | quote }}
             {{- end }}
+            - name: SELVEDGE_OBSERVABILITY_RETENTION_DAYS
+              value: {{ (.Values.api.observability).retentionDays | default 7 | quote }}
             {{- if .Values.workersIngress.enabled }}
             {{- $wi := .Values.workersIngress }}
             - name: SELVEDGE_WORKERS_INGRESS_ENABLED

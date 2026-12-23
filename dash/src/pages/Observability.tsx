@@ -7,6 +7,9 @@ import { Table } from "@cloudflare/kumo/components/table";
 import {
   ArrowsClockwiseIcon,
   BellRingingIcon,
+  BugIcon,
+  GitBranchIcon,
+  MagnifyingGlassIcon,
   PaperPlaneTiltIcon,
   PencilSimpleIcon,
   PlusIcon,
@@ -23,9 +26,19 @@ import { UrlTabs } from "../components/TabbedPage";
 import { Async, CopyChip, EmptyState, Facts, KpiCard, Mono, Page, SearchField, Section, Time } from "../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import { notifyDone, notifyFailed } from "../lib/toast";
-import type { AlertDelivery, AlertRule, AlertWebhook, Bucket, LogpushJob, Script } from "../lib/types";
+import type {
+  AlertDelivery,
+  AlertRule,
+  AlertWebhook,
+  Bucket,
+  LogpushJob,
+  ObservabilityDestination,
+  Script,
+  WorkerIssue,
+} from "../lib/types";
+import { DestinationsTab, IssuesTab, QueryBuilderTab, TracesTab } from "./WorkersObservabilityTabs";
 
-const DATASETS = ["http_requests", "access_events"] as const;
+const DATASETS = ["http_requests", "access_events", "workers_trace_events"] as const;
 const DEST_TYPES = ["http", "r2"] as const;
 const METRICS = [
   "error_5xx_count",
@@ -38,44 +51,64 @@ const METRICS = [
 export function Observability() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const search = useSearch({ strict: false }) as { tab?: string };
-  const currentTab = search.tab ?? "logpush";
+  const search = useSearch({ strict: false }) as { tab?: string; trace?: string };
+  const currentTab = search.tab ?? "query";
 
+  const issues = useAccountQuery<WorkerIssue[]>(["obs-issues", "open"], "/workers/observability/issues?status=open&limit=100");
+  const dests = useAccountQuery<ObservabilityDestination[]>(["obs-destinations"], "/workers/observability/destinations");
   const jobs = useAccountQuery<LogpushJob[]>(["logpush-jobs"], "/logpush/jobs");
   const rules = useAccountQuery<AlertRule[]>(["alert-rules"], "/selvedge/alerts/rules");
-  const webhooks = useAccountQuery<AlertWebhook[]>(["alert-webhooks"], "/selvedge/alerts/webhooks");
 
-  const jumpTab = (tab: string) =>
-    navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, tab }), replace: true });
+  const jumpTab = (tab: string, trace?: string) =>
+    navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, tab, trace }), replace: true });
 
   return (
     <Page title={t("obs.title")} description={t("obs.description")}>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
-          label={t("obs.tabs.logpush")}
-          value={jobs.data?.length ?? "—"}
-          icon={<PaperPlaneTiltIcon size={16} />}
-          active={currentTab === "logpush"}
-          onClick={() => jumpTab("logpush")}
+          label={t("obs.tabs.query")}
+          value={t("obs.retentionBadge")}
+          icon={<MagnifyingGlassIcon size={16} />}
+          active={currentTab === "query"}
+          onClick={() => jumpTab("query")}
+        />
+        <KpiCard
+          label={t("obs.tabs.issues")}
+          value={issues.data?.length ?? "—"}
+          icon={<BugIcon size={16} />}
+          active={currentTab === "issues"}
+          onClick={() => jumpTab("issues")}
+        />
+        <KpiCard
+          label={t("obs.tabs.destinations")}
+          value={(dests.data?.length ?? 0) + (jobs.data?.length ?? 0)}
+          icon={<GitBranchIcon size={16} />}
+          active={currentTab === "destinations" || currentTab === "logpush"}
+          onClick={() => jumpTab("destinations")}
         />
         <KpiCard
           label={t("obs.tabs.alerts")}
           value={rules.data?.length ?? "—"}
           icon={<BellRingingIcon size={16} />}
-          active={currentTab === "alerts"}
+          active={currentTab === "alerts" || currentTab === "webhooks"}
           onClick={() => jumpTab("alerts")}
-        />
-        <KpiCard
-          label={t("obs.tabs.webhooks")}
-          value={webhooks.data?.length ?? "—"}
-          icon={<WebhooksLogoIcon size={16} />}
-          active={currentTab === "webhooks"}
-          onClick={() => jumpTab("webhooks")}
         />
       </div>
       <UrlTabs
         current={search.tab}
         tabs={[
+          {
+            value: "query",
+            label: t("obs.tabs.query"),
+            render: () => <QueryBuilderTab onOpenTrace={(tid) => jumpTab("traces", tid)} />,
+          },
+          {
+            value: "traces",
+            label: t("obs.tabs.traces"),
+            render: () => <TracesTab initialTraceId={search.trace} onClearInitialTrace={() => jumpTab("traces")} />,
+          },
+          { value: "issues", label: t("obs.tabs.issues"), render: () => <IssuesTab /> },
+          { value: "destinations", label: t("obs.tabs.destinations"), render: () => <DestinationsTab /> },
           { value: "logpush", label: t("obs.tabs.logpush"), render: () => <LogpushTab /> },
           { value: "alerts", label: t("obs.tabs.alerts"), render: () => <AlertsTab /> },
           { value: "webhooks", label: t("obs.tabs.webhooks"), render: () => <WebhooksTab /> },
@@ -246,7 +279,9 @@ function LogpushDialog({ initial, onClose }: { initial?: LogpushJob; onClose: ()
   const buckets = useAccountQuery<{ buckets: Bucket[] }>(["r2"], "/r2/buckets");
 
   const [name, setName] = useState(initial?.name ?? "");
-  const [dataset, setDataset] = useState<"http_requests" | "access_events">(initial?.dataset ?? "http_requests");
+  const [dataset, setDataset] = useState<"http_requests" | "access_events" | "workers_trace_events">(
+    initial?.dataset ?? "http_requests",
+  );
   const [destType, setDestType] = useState<"http" | "r2">(initial?.destination_type ?? "r2");
   const [url, setUrl] = useState(String(initial?.destination_conf.url ?? ""));
   const [bucket, setBucket] = useState(String(initial?.destination_conf.bucket ?? ""));
@@ -299,7 +334,9 @@ function LogpushDialog({ initial, onClose }: { initial?: LogpushJob; onClose: ()
         <Select
           label={t("obs.dataset")}
           value={dataset}
-          onValueChange={(v) => v && setDataset(String(v) as "http_requests" | "access_events")}
+          onValueChange={(v) =>
+            v && setDataset(String(v) as "http_requests" | "access_events" | "workers_trace_events")
+          }
           items={datasetItems}
         >
           {DATASETS.map((d) => (

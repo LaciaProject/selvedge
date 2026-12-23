@@ -166,6 +166,177 @@ impl Binding {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Per-script `observability.logs` configuration (Cloudflare Workers Observability, RFC 0013).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LogsObservabilityConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub invocation_logs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sampling_rate: Option<f64>,
+    #[serde(default = "default_true")]
+    pub persist: bool,
+    /// Always capture invocations with `has_exception == true` or `status >= 500`
+    /// even when `head_sampling_rate < 1.0` (100M+ scale error-biased sampling).
+    #[serde(default = "default_true")]
+    pub always_sample_errors: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<String>,
+}
+
+impl Default for LogsObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            invocation_logs: true,
+            head_sampling_rate: None,
+            persist: true,
+            always_sample_errors: true,
+            destinations: Vec::new(),
+        }
+    }
+}
+
+/// Per-script `observability.traces` configuration (Cloudflare Workers Observability, RFC 0013).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TracesObservabilityConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sampling_rate: Option<f64>,
+    #[serde(default = "default_true")]
+    pub persist: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<String>,
+}
+
+impl Default for TracesObservabilityConfig {
+    fn default() -> Self {
+        Self { enabled: false, head_sampling_rate: None, persist: true, destinations: Vec::new() }
+    }
+}
+
+/// Per-script `observability.issues` configuration (automatic exception grouping).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuesObservabilityConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for IssuesObservabilityConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// Cloudflare-compatible `observability` configuration attached to a script version (RFC 0013).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObservabilityConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sampling_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<LogsObservabilityConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traces: Option<TracesObservabilityConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issues: Option<IssuesObservabilityConfig>,
+}
+
+impl ObservabilityConfig {
+    /// Validates sampling rates and destination slugs.
+    pub fn validate(&self) -> Result<(), String> {
+        let check_rate = |label: &str, rate: Option<f64>| -> Result<(), String> {
+            if let Some(r) = rate {
+                if !r.is_finite() || !(0.0..=1.0).contains(&r) {
+                    return Err(format!("{label} must be between 0.0 and 1.0"));
+                }
+            }
+            Ok(())
+        };
+        check_rate("observability.head_sampling_rate", self.head_sampling_rate)?;
+        if let Some(l) = &self.logs {
+            check_rate("observability.logs.head_sampling_rate", l.head_sampling_rate)?;
+            if l.destinations.len() > 16 {
+                return Err("observability.logs.destinations may contain at most 16 items".into());
+            }
+        }
+        if let Some(t) = &self.traces {
+            check_rate("observability.traces.head_sampling_rate", t.head_sampling_rate)?;
+            if t.destinations.len() > 16 {
+                return Err("observability.traces.destinations may contain at most 16 items".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Cloudflare rule: top-level `observability.enabled = true` enables logs
+    /// unless `logs.enabled` was explicitly set to `false`.
+    pub fn logs_enabled(&self) -> bool {
+        match &self.logs {
+            Some(l) => l.enabled,
+            None => self.enabled,
+        }
+    }
+
+    pub fn logs_invocation_logs(&self) -> bool {
+        self.logs.as_ref().is_none_or(|l| l.invocation_logs)
+    }
+
+    pub fn logs_sample_rate(&self) -> f64 {
+        self.logs
+            .as_ref()
+            .and_then(|l| l.head_sampling_rate)
+            .or(self.head_sampling_rate)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0)
+    }
+
+    pub fn logs_persist(&self) -> bool {
+        self.logs.as_ref().is_none_or(|l| l.persist)
+    }
+
+    pub fn logs_always_sample_errors(&self) -> bool {
+        self.logs.as_ref().is_none_or(|l| l.always_sample_errors)
+    }
+
+    pub fn logs_destinations(&self) -> &[String] {
+        self.logs.as_ref().map_or(&[], |l| l.destinations.as_slice())
+    }
+
+    /// Cloudflare rule: traces must be explicitly enabled via `traces.enabled = true`.
+    pub fn traces_enabled(&self) -> bool {
+        self.traces.as_ref().is_some_and(|t| t.enabled)
+    }
+
+    pub fn traces_sample_rate(&self) -> f64 {
+        self.traces
+            .as_ref()
+            .and_then(|t| t.head_sampling_rate)
+            .or(self.head_sampling_rate)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0)
+    }
+
+    pub fn traces_persist(&self) -> bool {
+        self.traces.as_ref().is_none_or(|t| t.persist)
+    }
+
+    pub fn traces_destinations(&self) -> &[String] {
+        self.traces.as_ref().map_or(&[], |t| t.destinations.as_slice())
+    }
+
+    pub fn issues_enabled(&self) -> bool {
+        self.issues.as_ref().is_none_or(|i| i.enabled)
+    }
+}
+
 /// The `metadata` part of a script upload. Unknown fields are ignored.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ScriptMetadata {
@@ -195,6 +366,9 @@ pub struct ScriptMetadata {
     /// Optional container declarations carrying `class_name`.
     #[serde(default)]
     pub containers: Vec<Value>,
+    /// Optional Cloudflare Workers Observability settings (RFC 0013).
+    #[serde(default)]
+    pub observability: Option<ObservabilityConfig>,
 }
 
 /// Returns whether `name` is a valid JavaScript class identifier for a Durable Object.
@@ -374,6 +548,9 @@ pub struct BundleScript {
     /// Whether this script declares `exports` (enables `ctx.exports` in workerd).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_exports: bool,
+    /// Workers Observability configuration (logs, traces, sampling, OTLP destinations).
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -32,17 +32,136 @@ pub type D1SocketLookup =
 #[derive(Clone, Default)]
 pub struct Tailed(pub Arc<std::sync::RwLock<std::collections::HashSet<(AccountId, String)>>>);
 
+/// Bounded memory buffer for Workers Logs & Trace Spans collected by a runner
+/// agent (RFC 0013). Drops newest items when full so telemetry never
+/// backpressures live traffic.
+#[derive(Clone, Default)]
+pub struct ObservabilityBuffer {
+    logs: Arc<std::sync::Mutex<Vec<crate::workers_obs::IngestLogBatchItem>>>,
+    spans: Arc<std::sync::Mutex<Vec<selvedge_store::workers_obs::WorkerTraceSpanInput>>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+const MAX_OBS_LOGS_BUFFERED: usize = 10_000;
+const MAX_OBS_SPANS_BUFFERED: usize = 10_000;
+const OBS_FLUSH_BATCH_SIZE: usize = 200;
+
+impl ObservabilityBuffer {
+    pub fn push_logs(&self, items: Vec<crate::workers_obs::IngestLogBatchItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let trigger = {
+            let mut buf = self.logs.lock().expect("poisoned");
+            let avail = MAX_OBS_LOGS_BUFFERED.saturating_sub(buf.len());
+            if avail == 0 {
+                crate::metrics::OBSERVABILITY_DROPPED.inc_by(&["queue_full"], items.len() as u64);
+                return;
+            }
+            if items.len() > avail {
+                let dropped = (items.len() - avail) as u64;
+                crate::metrics::OBSERVABILITY_DROPPED.inc_by(&["queue_full"], dropped);
+                buf.extend(items.into_iter().take(avail));
+            } else {
+                buf.extend(items);
+            }
+            buf.len() >= OBS_FLUSH_BATCH_SIZE
+        };
+        if trigger {
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn push_span(&self, span: selvedge_store::workers_obs::WorkerTraceSpanInput) {
+        let trigger = {
+            let mut buf = self.spans.lock().expect("poisoned");
+            if buf.len() >= MAX_OBS_SPANS_BUFFERED {
+                crate::metrics::OBSERVABILITY_DROPPED.inc(&["queue_full"]);
+                return;
+            }
+            buf.push(span);
+            buf.len() >= OBS_FLUSH_BATCH_SIZE
+        };
+        if trigger {
+            self.notify.notify_one();
+        }
+    }
+
+    pub async fn flush_once(&self, cfg: &AgentConfig, http: &reqwest::Client) {
+        let logs: Vec<_> = {
+            let mut buf = self.logs.lock().expect("poisoned");
+            if buf.is_empty() {
+                Vec::new()
+            } else {
+                let take = buf.len().min(500);
+                buf.drain(..take).collect()
+            }
+        };
+        if !logs.is_empty() {
+            let url = format!("{}/internal/v1/observability/ingest-logs", cfg.api_url);
+            if let Err(e) = http
+                .post(url)
+                .bearer_auth(&cfg.internal_token)
+                .json(&logs)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+            {
+                tracing::debug!(error = %e, count = logs.len(), "flushing worker logs batch failed");
+            }
+        }
+        let spans: Vec<_> = {
+            let mut buf = self.spans.lock().expect("poisoned");
+            if buf.is_empty() {
+                Vec::new()
+            } else {
+                let take = buf.len().min(500);
+                buf.drain(..take).collect()
+            }
+        };
+        if !spans.is_empty() {
+            let url = format!("{}/internal/v1/observability/ingest-spans", cfg.api_url);
+            if let Err(e) = http
+                .post(url)
+                .bearer_auth(&cfg.internal_token)
+                .json(&spans)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+            {
+                tracing::debug!(error = %e, count = spans.len(), "flushing worker spans batch failed");
+            }
+        }
+    }
+
+    /// Background flusher: wakes every 2s or whenever a batch reaches 200 items.
+    pub fn spawn_flusher(&self, cfg: Arc<AgentConfig>, http: reqwest::Client) -> tokio::task::JoinHandle<()> {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    () = me.notify.notified() => {}
+                }
+                me.flush_once(&cfg, &http).await;
+            }
+        })
+    }
+}
+
 /// Largest batch of trace events accepted from the tail worker.
 const MAX_TAIL_BYTES: usize = 4 << 20;
 
 /// Largest asset response accepted from the data service.
 const MAX_ASSET_BYTES: usize = (selvedge_core::assets::MAX_ASSET_SIZE as usize) + 1024;
 
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     cfg: Arc<AgentConfig>,
     account: AccountId,
     path: &Path,
     tailed: Tailed,
+    obs: ObservabilityBuffer,
     http: reqwest::Client,
     uid: Option<u32>,
     d1_lookup: D1SocketLookup,
@@ -67,6 +186,7 @@ pub fn serve(
         let cache_dir = cache_dir.clone();
         let worker_cache = worker_cache.clone();
         let tailed = tailed.clone();
+        let obs = obs.clone();
         let http = http.clone();
         let account = account.clone();
         let d1_lookup = d1_lookup.clone();
@@ -100,7 +220,7 @@ pub fn serve(
                 return handle_cache_api(&worker_cache, &account, req).await;
             }
             if req.headers().contains_key(selvedge_workerd::render::TAIL_HEADER) {
-                return forward_trace(&cfg, &http, &tailed, &account, req).await;
+                return forward_trace(&cfg, &http, &tailed, &obs, &account, req).await;
             }
             let asset = req.headers().contains_key(selvedge_workerd::render::ASSETS_HEADER)
                 && req.method() == http::Method::GET;
@@ -266,11 +386,13 @@ pub fn prune_asset_cache(dir: &Path, max: u64) {
 }
 
 /// Trace events from the tail worker: forwarded to the API if someone is
-/// tailing the script; otherwise 204, which quiets the tail worker for a while.
+/// tailing the script, and buffered for persistent / OTLP ingestion when
+/// `persistLogs` is enabled on the script (RFC 0013).
 async fn forward_trace(
     cfg: &AgentConfig,
     http: &reqwest::Client,
     tailed: &Tailed,
+    obs: &ObservabilityBuffer,
     account: &AccountId,
     req: http::Request<hyper::body::Incoming>,
 ) -> http::Response<Body> {
@@ -281,27 +403,57 @@ async fn forward_trace(
     #[derive(serde::Deserialize)]
     struct Batch {
         script: String,
+        #[serde(default, rename = "versionId")]
+        version_id: Option<String>,
+        #[serde(default, rename = "persistLogs")]
+        persist_logs: bool,
+        #[serde(default = "default_true_flag", rename = "invocationLogs")]
+        invocation_logs: bool,
+        #[serde(default)]
+        events: Vec<serde_json::Value>,
+    }
+    fn default_true_flag() -> bool {
+        true
     }
     let Ok(batch) = serde_json::from_slice::<Batch>(&body) else {
         return proxy::full(StatusCode::BAD_REQUEST, "invalid events");
     };
-    let active = tailed.0.read().expect("poisoned").contains(&(account.clone(), batch.script));
-    if !active {
+    let active = tailed.0.read().expect("poisoned").contains(&(account.clone(), batch.script.clone()));
+    if !active && !batch.persist_logs {
         return proxy::full(StatusCode::NO_CONTENT, "");
     }
-    let url = format!("{}/internal/v1/accounts/{account}/tail-events", cfg.api_url);
-    let req = http
-        .post(url)
-        .bearer_auth(&cfg.internal_token)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(body);
-    // Off the request path: the tail worker does not wait for the API.
-    tokio::spawn(async move {
-        if let Err(e) = req.send().await.and_then(|r| r.error_for_status()) {
-            tracing::debug!(error = %e, "forwarding trace events failed");
-        }
-    });
-    proxy::full(StatusCode::ACCEPTED, "")
+    if batch.persist_logs && !batch.events.is_empty() {
+        let items = batch
+            .events
+            .into_iter()
+            .map(|event| crate::workers_obs::IngestLogBatchItem {
+                account_id: account.as_str().to_owned(),
+                script: batch.script.clone(),
+                version_id: batch.version_id.clone(),
+                invocation_logs: batch.invocation_logs,
+                event,
+            })
+            .collect();
+        obs.push_logs(items);
+    }
+    if active {
+        let url = format!("{}/internal/v1/accounts/{account}/tail-events", cfg.api_url);
+        let req = http
+            .post(url)
+            .bearer_auth(&cfg.internal_token)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        // Off the request path: the tail worker does not wait for the API.
+        tokio::spawn(async move {
+            if let Err(e) = req.send().await.and_then(|r| r.error_for_status()) {
+                tracing::debug!(error = %e, "forwarding trace events failed");
+            }
+        });
+    }
+    let mut resp = proxy::full(StatusCode::ACCEPTED, "");
+    resp.headers_mut()
+        .insert("x-selvedge-tail-live", HeaderValue::from_static(if active { "1" } else { "0" }));
+    resp
 }
 
 /// Handles `workerd` `cacheApiOutbound` requests (`caches.default` and `caches.open(name)`).

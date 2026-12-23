@@ -173,12 +173,17 @@ pub struct AiModelPrice {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AiModelPriceInput {
+    #[serde(default)]
     pub account_id: Option<String>,
     pub provider: String,
     pub model: String,
+    #[serde(default)]
     pub input_per_1m_micros: i64,
+    #[serde(default)]
     pub output_per_1m_micros: i64,
+    #[serde(default)]
     pub cache_read_per_1m_micros: i64,
+    #[serde(default)]
     pub cache_write_per_1m_micros: i64,
 }
 

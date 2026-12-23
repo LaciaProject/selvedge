@@ -78,11 +78,14 @@ class AiGatewayHandle extends RpcTarget {
   }
 }
 
-export default class AiBinding extends WorkerEntrypoint {
-  #lastLogId = null;
+// Module-level last log ID within this Worker's isolated process: `workerd`
+// instantiates a fresh `WorkerEntrypoint` per RPC call, so instance fields do
+// not persist between `await env.AI.run(...)` and `await env.AI.aiGatewayLogId`.
+let lastLogId = null;
 
+export default class AiBinding extends WorkerEntrypoint {
   get aiGatewayLogId() {
-    return this.#lastLogId;
+    return lastLogId;
   }
 
   gateway(gatewayId) {
@@ -108,7 +111,7 @@ export default class AiBinding extends WorkerEntrypoint {
       { method: "POST", headers, body: JSON.stringify(payload) },
     );
     const logId = resp.headers.get("cf-aig-log-id");
-    if (logId) this.#lastLogId = logId;
+    if (logId) lastLogId = logId;
     if (!resp.ok) {
       throw new Error(`AI run failed (${resp.status}): ${await resp.text()}`);
     }

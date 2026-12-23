@@ -799,7 +799,7 @@ export default {
     );
     return Response.json({
       url,
-      logId: env.AI.aiGatewayLogId,
+      logId: await env.AI.aiGatewayLogId,
       reply: out.choices[0].message.content,
     });
   },

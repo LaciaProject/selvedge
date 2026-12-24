@@ -1705,7 +1705,8 @@
       "monthlyLimitUsd": "月度预算上限 (USD)",
       "topupDeltaUsd": "充值 / 调账金额 (USD)",
       "note": "账本备注",
-      "creditsSaved": "账户额度已更新"
+      "creditsSaved": "账户额度已更新",
+      "editProvider": "编辑平台 Provider"
     },
     "endpointPath": "兼容端点",
     "cacheStatus": "缓存",
@@ -1722,6 +1723,32 @@
     "kpiHints": {
       "window24h": "近 24 小时",
       "streamingTtft": "流式平均首字延迟"
+    },
+    "apiButton": "API",
+    "connectButton": "接入指南",
+    "compatBaseUrl": "兼容 Base URL",
+    "hostNotConfigured": "未配置 SELVEDGE_AI_GATEWAY_HOST",
+    "protocolsLabel": "通用兼容协议：",
+    "compatModelPrefix": "兼容模型前缀",
+    "customBadge": "自定义",
+    "editKey": "编辑 Provider 密钥",
+    "providerModeBuiltin": "内置供应商",
+    "providerModeCustom": "自定义供应商 (custom/*)",
+    "customSlug": "自定义供应商标识 (slug)",
+    "apiKeyOptional": "API Key（自定义或无需鉴权端点可留空）",
+    "extraHeaders": "自定义上游请求头（JSON，可选）",
+    "platformSharedTitle": "平台共享 Provider（当前账号可用）",
+    "platformSharedHelp": "由平台管理员统一配置托管，未开启「仅限 BYOK」且请求未带密钥时自动回落使用。",
+    "connect": {
+      "title": "接入 {{id}}",
+      "help": "直接使用统一 /compat Base URL 对接 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages SDK，也可按原生路径调用任意内置或自定义供应商。",
+      "hostHint": "配置 SELVEDGE_AI_GATEWAY_HOST（或 Helm gateway.aiGatewayHost）后，此处将自动展示真实公网域名。",
+      "gatewayBaseUrl": "Gateway Base URL",
+      "nativeBaseUrl": "Provider 原生 URL",
+      "protocol": "协议 / SDK",
+      "targetProvider": "示例目标供应商",
+      "endpoint": "请求端点",
+      "universal": "Universal 自动降级"
     }
   }
 }

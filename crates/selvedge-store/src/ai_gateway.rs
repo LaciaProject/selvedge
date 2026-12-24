@@ -718,6 +718,7 @@ impl Db {
         let secret_enc = match (&input.secret, existing_enc) {
             (Some(s), _) if !s.is_empty() => secrets.seal(s.as_bytes(), &aad)?,
             (_, Some(prev)) => prev,
+            _ if input.provider.starts_with("custom/") => secrets.seal(b"", &aad)?,
             _ => anyhow::bail!("API key secret is required"),
         };
         let id = HexId::random().to_string();

@@ -82,6 +82,10 @@ spec:
             {{- include "selvedge.tlsEnv" . | nindent 12 }}
             - name: SELVEDGE_WORKERS_DEV_ZONE
               value: {{ .Values.workersDevZone | quote }}
+            {{- with .Values.gateway.aiGatewayHost }}
+            - name: SELVEDGE_AI_GATEWAY_HOST
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.quotas }}
             - name: SELVEDGE_DEFAULT_MAX_SCRIPTS
               value: {{ .maxScripts | default 0 | quote }}

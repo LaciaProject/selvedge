@@ -304,6 +304,9 @@ async fn upsert_provider_key(
         Some(u) => Some(crate::ai_gateway::validate_public_provider_url(u).map_err(ApiError::bad_request)?),
         None => None,
     };
+    if provider.starts_with("custom/") && base_url.is_none() {
+        return Err(ApiError::bad_request("custom/<slug> providers require a public base_url"));
+    }
     let key = state
         .db
         .upsert_ai_provider_key(
@@ -551,9 +554,16 @@ async fn get_account_credits(
         .filter(|p| {
             p.enabled && (p.default_allowed || p.allowed_accounts.iter().any(|a| a == account_id.as_str()))
         })
-        .map(|p| json!({ "provider": p.provider, "display_name": p.display_name }))
+        .map(|p| {
+            json!({
+                "provider": p.provider,
+                "display_name": p.display_name,
+                "is_custom": p.provider.starts_with("custom/"),
+            })
+        })
         .collect();
     Ok(ok(json!({
+        "ai_gateway_host": state.ai_gateway_host,
         "credits": credits,
         "ledger": ledger,
         "platform_providers": providers,

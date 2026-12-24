@@ -1,10 +1,10 @@
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
-import { Input } from "@cloudflare/kumo/components/input";
+import { Input, InputArea } from "@cloudflare/kumo/components/input";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Table } from "@cloudflare/kumo/components/table";
-import { PlusIcon, TrashIcon } from "@phosphor-icons/react";
+import { PencilSimpleIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -39,7 +39,7 @@ export function AiWholesaleTab() {
     queryFn: () => api<AiAccountCredits[]>("/client/v4/admin/ai-gateway/credits"),
   });
 
-  const [addingProv, setAddingProv] = useState(false);
+  const [editingProv, setEditingProv] = useState<AiPlatformProvider | "new">();
   const [deletingProv, setDeletingProv] = useState<AiPlatformProvider>();
   const [addingPrice, setAddingPrice] = useState(false);
   const [topupAcct, setTopupAcct] = useState<Account>();
@@ -61,7 +61,7 @@ export function AiWholesaleTab() {
         title={t("ai.admin.providersTitle")}
         description={t("ai.admin.providersHelp")}
         actions={
-          <Button size="sm" icon={PlusIcon} onClick={() => setAddingProv(true)}>
+          <Button size="sm" icon={PlusIcon} onClick={() => setEditingProv("new")}>
             {t("ai.admin.addProvider")}
           </Button>
         }
@@ -88,7 +88,10 @@ export function AiWholesaleTab() {
                   <Table.Row key={p.id}>
                     <Table.Cell>
                       <div className="flex flex-col">
-                        <Mono className="text-xs font-medium">{p.provider}</Mono>
+                        <div className="flex items-center gap-1.5">
+                          <Mono className="text-xs font-medium">{p.provider}</Mono>
+                          {p.provider.startsWith("custom/") && <Badge variant="info">{t("ai.customBadge")}</Badge>}
+                        </div>
                         <span className="text-xs text-kumo-subtle">{p.display_name}</span>
                       </div>
                     </Table.Cell>
@@ -105,10 +108,27 @@ export function AiWholesaleTab() {
                         {p.enabled ? t("edge.enabled") : t("edge.disabled")}
                       </Badge>
                     </Table.Cell>
-                    <Table.Cell className="w-px text-right">
-                      <Button size="sm" variant="ghost" shape="square" aria-label={t("common.delete")} onClick={() => setDeletingProv(p)}>
-                        <TrashIcon size={16} />
-                      </Button>
+                    <Table.Cell className="w-px text-right whitespace-nowrap">
+                      <div className="flex items-center justify-end gap-1">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          shape="square"
+                          aria-label={t("common.edit")}
+                          onClick={() => setEditingProv(p)}
+                        >
+                          <PencilSimpleIcon size={16} />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          shape="square"
+                          aria-label={t("common.delete")}
+                          onClick={() => setDeletingProv(p)}
+                        >
+                          <TrashIcon size={16} />
+                        </Button>
+                      </div>
                     </Table.Cell>
                   </Table.Row>
                 ))}
@@ -197,7 +217,12 @@ export function AiWholesaleTab() {
         </Async>
       </Section>
 
-      {addingProv && <PlatformProviderDialog onClose={() => setAddingProv(false)} />}
+      {editingProv && (
+        <PlatformProviderDialog
+          initial={editingProv === "new" ? undefined : editingProv}
+          onClose={() => setEditingProv(undefined)}
+        />
+      )}
       {addingPrice && <PriceDialog onClose={() => setAddingPrice(false)} />}
       {topupAcct && (
         <CreditsDialog
@@ -219,24 +244,75 @@ export function AiWholesaleTab() {
   );
 }
 
-function PlatformProviderDialog({ onClose }: { onClose: () => void }) {
+const ADMIN_BUILTIN_PROVIDERS: readonly { id: string; label: string; defaultUrl: string }[] = [
+  { id: "openai", label: "OpenAI", defaultUrl: "https://api.openai.com/v1" },
+  { id: "anthropic", label: "Anthropic", defaultUrl: "https://api.anthropic.com" },
+  { id: "google-ai-studio", label: "Google AI Studio", defaultUrl: "https://generativelanguage.googleapis.com" },
+  { id: "deepseek", label: "DeepSeek", defaultUrl: "https://api.deepseek.com/v1" },
+  { id: "groq", label: "Groq", defaultUrl: "https://api.groq.com/openai/v1" },
+  { id: "mistral", label: "Mistral", defaultUrl: "https://api.mistral.ai/v1" },
+  { id: "openrouter", label: "OpenRouter", defaultUrl: "https://openrouter.ai/api/v1" },
+  { id: "xai", label: "xAI (Grok)", defaultUrl: "https://api.x.ai/v1" },
+  { id: "together", label: "Together AI", defaultUrl: "https://api.together.xyz/v1" },
+  { id: "fireworks", label: "Fireworks AI", defaultUrl: "https://api.fireworks.ai/inference/v1" },
+];
+
+function PlatformProviderDialog({
+  initial,
+  onClose,
+}: {
+  initial?: AiPlatformProvider;
+  onClose: () => void;
+}) {
   const { t } = useTranslation();
-  const [provider, setProvider] = useState("openai");
-  const [displayName, setDisplayName] = useState("OpenAI Wholesale");
-  const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
+  const initialIsCustom = Boolean(initial?.provider.startsWith("custom/"));
+  const [mode, setMode] = useState<"builtin" | "custom">(initialIsCustom ? "custom" : "builtin");
+  const [builtinProvider, setBuiltinProvider] = useState(
+    !initialIsCustom && initial ? initial.provider : "openai",
+  );
+  const [customSlug, setCustomSlug] = useState(
+    initialIsCustom && initial ? initial.provider.replace(/^custom\//, "") : "",
+  );
+  const [displayName, setDisplayName] = useState(initial?.display_name ?? "OpenAI Wholesale");
+  const [baseUrl, setBaseUrl] = useState(initial?.base_url ?? "https://api.openai.com/v1");
   const [secret, setSecret] = useState("");
-  const [allowPrivate, setAllowPrivate] = useState(false);
-  const [defaultAllowed, setDefaultAllowed] = useState(true);
+  const [headersText, setHeadersText] = useState(
+    initial && Object.keys(initial.extra_headers ?? {}).length > 0
+      ? JSON.stringify(initial.extra_headers, null, 2)
+      : "",
+  );
+  const [allowPrivate, setAllowPrivate] = useState(initial?.allow_private_network ?? false);
+  const [defaultAllowed, setDefaultAllowed] = useState(initial?.default_allowed ?? true);
+
+  const normalizedSlug = customSlug.trim().toLowerCase();
+  const resolvedProvider = mode === "custom" ? `custom/${normalizedSlug}` : builtinProvider;
+  const parsedHeaders = (() => {
+    const raw = headersText.trim();
+    if (!raw) return { ok: true as const, value: {} as Record<string, string> };
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return {
+          ok: true as const,
+          value: Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, String(v)])),
+        };
+      }
+      return { ok: false as const };
+    } catch {
+      return { ok: false as const };
+    }
+  })();
 
   const save = useChange(
     () =>
       api("/client/v4/admin/ai-gateway/providers", {
         method: "POST",
         json: {
-          provider: provider.trim(),
+          provider: resolvedProvider,
           display_name: displayName.trim(),
           base_url: baseUrl.trim(),
-          secret: secret.trim() ? secret.trim() : "",
+          secret: secret.trim() ? secret.trim() : null,
+          extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
           allow_private_network: allowPrivate,
           default_allowed: defaultAllowed,
           enabled: true,
@@ -249,20 +325,107 @@ function PlatformProviderDialog({ onClose }: { onClose: () => void }) {
     <FormDialog
       open
       onOpenChange={(o) => !o && onClose()}
-      title={t("ai.admin.addProvider")}
+      title={initial ? t("ai.admin.editProvider") : t("ai.admin.addProvider")}
       submitLabel={t("common.save")}
-      disabled={!provider.trim() || !baseUrl.trim()}
+      disabled={
+        (mode === "custom" && !normalizedSlug) || !displayName.trim() || !baseUrl.trim() || !parsedHeaders.ok
+      }
       onSubmit={async () => {
         await save.mutateAsync();
       }}
     >
       <div className="flex flex-col gap-3">
+        {!initial && (
+          <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-kumo-line bg-kumo-canvas p-1">
+            <button
+              type="button"
+              onClick={() => setMode("builtin")}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                mode === "builtin"
+                  ? "bg-kumo-base text-kumo-default shadow-xs"
+                  : "text-kumo-subtle hover:text-kumo-default"
+              }`}
+            >
+              {t("ai.providerModeBuiltin")}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode("custom");
+                setAllowPrivate(true);
+                if (baseUrl === "https://api.openai.com/v1") setBaseUrl("");
+                if (displayName === "OpenAI Wholesale") setDisplayName("");
+              }}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                mode === "custom"
+                  ? "bg-kumo-base text-kumo-default shadow-xs"
+                  : "text-kumo-subtle hover:text-kumo-default"
+              }`}
+            >
+              {t("ai.providerModeCustom")}
+            </button>
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Input label={t("ai.provider")} value={provider} onChange={(e) => setProvider(e.target.value)} required />
+          {mode === "builtin" ? (
+            <Select
+              label={t("ai.provider")}
+              className="w-full"
+              disabled={Boolean(initial)}
+              value={builtinProvider}
+              onValueChange={(v) => {
+                if (!v) return;
+                const next = String(v);
+                setBuiltinProvider(next);
+                const found = ADMIN_BUILTIN_PROVIDERS.find((b) => b.id === next);
+                if (found && !initial) {
+                  setBaseUrl(found.defaultUrl);
+                  setDisplayName(`${found.label} Wholesale`);
+                }
+              }}
+              items={Object.fromEntries(ADMIN_BUILTIN_PROVIDERS.map((p) => [p.id, `${p.label} (${p.id})`]))}
+            >
+              {ADMIN_BUILTIN_PROVIDERS.map((p) => (
+                <Select.Option key={p.id} value={p.id}>
+                  {`${p.label} (${p.id})`}
+                </Select.Option>
+              ))}
+            </Select>
+          ) : (
+            <Input
+              label={t("ai.customSlug")}
+              description={normalizedSlug ? `custom/${normalizedSlug}` : "custom/<slug>"}
+              placeholder="internal-vllm"
+              value={customSlug}
+              disabled={Boolean(initial)}
+              onChange={(e) => setCustomSlug(e.target.value)}
+              required
+            />
+          )}
           <Input label={t("common.name")} value={displayName} onChange={(e) => setDisplayName(e.target.value)} required />
         </div>
-        <Input label={t("ai.baseUrl")} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} required />
-        <Input label={t("ai.apiKeySecret")} type="password" value={secret} onChange={(e) => setSecret(e.target.value)} />
+        <Input
+          label={t("ai.baseUrl")}
+          placeholder={mode === "custom" ? "http://vllm.ai.svc.cluster.local:8000/v1" : "https://api.openai.com/v1"}
+          value={baseUrl}
+          onChange={(e) => setBaseUrl(e.target.value)}
+          required
+        />
+        <Input
+          label={t("ai.apiKeyOptional")}
+          type="password"
+          placeholder={initial ? t("obs.keepSecret") : ""}
+          value={secret}
+          onChange={(e) => setSecret(e.target.value)}
+        />
+        <InputArea
+          label={t("ai.extraHeaders")}
+          placeholder='{"x-api-key": "..."}'
+          value={headersText}
+          onValueChange={setHeadersText}
+          rows={2}
+          spellCheck={false}
+        />
         <div className="flex flex-col gap-2.5 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3">
           <Switch label={t("ai.admin.allowPrivateNet")} checked={allowPrivate} onCheckedChange={setAllowPrivate} />
           <Switch label={t("ai.admin.defaultAllowed")} checked={defaultAllowed} onCheckedChange={setDefaultAllowed} />

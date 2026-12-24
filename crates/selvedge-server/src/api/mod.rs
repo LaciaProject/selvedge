@@ -44,6 +44,8 @@ pub struct ApiState {
     pub workers_dev_zone: Option<String>,
     /// Zone for public bucket URLs, `pub-<id>.<zone>`, like r2.dev.
     pub r2_dev_zone: Option<String>,
+    /// Dedicated AI Gateway hostname (e.g. `ai.example.com`, RFC 0014).
+    pub ai_gateway_host: Option<String>,
     /// The gateway, for requests the API sends into account processes (D1).
     pub gateway_url: Option<String>,
     pub http: reqwest::Client,

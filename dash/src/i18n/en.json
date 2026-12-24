@@ -1705,7 +1705,8 @@
       "monthlyLimitUsd": "Monthly limit (USD)",
       "topupDeltaUsd": "Top-up / adjustment delta (USD)",
       "note": "Ledger note",
-      "creditsSaved": "Account credits updated"
+      "creditsSaved": "Account credits updated",
+      "editProvider": "Edit platform provider"
     },
     "endpointPath": "Endpoint",
     "cacheStatus": "Cache",
@@ -1722,6 +1723,32 @@
     "kpiHints": {
       "window24h": "Last 24 hours",
       "streamingTtft": "Mean time to first token"
+    },
+    "apiButton": "API",
+    "connectButton": "Connect",
+    "compatBaseUrl": "Compat Base URL",
+    "hostNotConfigured": "SELVEDGE_AI_GATEWAY_HOST not set",
+    "protocolsLabel": "Unified protocols:",
+    "compatModelPrefix": "Compat model prefix",
+    "customBadge": "Custom",
+    "editKey": "Edit provider key",
+    "providerModeBuiltin": "Built-in provider",
+    "providerModeCustom": "Custom provider (custom/*)",
+    "customSlug": "Custom provider slug",
+    "apiKeyOptional": "API key (optional for custom / keyless endpoints)",
+    "extraHeaders": "Custom upstream headers (JSON, optional)",
+    "platformSharedTitle": "Platform Wholesale providers (available to this account)",
+    "platformSharedHelp": "Managed by platform administrators. Requests automatically fall back to these unless BYOK-only is enabled.",
+    "connect": {
+      "title": "Connect to {{id}}",
+      "help": "Use the unified /compat Base URL with OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages SDKs — or call any provider natively.",
+      "hostHint": "Set SELVEDGE_AI_GATEWAY_HOST (or Helm gateway.aiGatewayHost) so the real public domain appears here automatically.",
+      "gatewayBaseUrl": "Gateway Base URL",
+      "nativeBaseUrl": "Provider Native URL",
+      "protocol": "Protocol / SDK",
+      "targetProvider": "Target provider (for sample snippet)",
+      "endpoint": "Request endpoint",
+      "universal": "Universal Fallback"
     }
   }
 }

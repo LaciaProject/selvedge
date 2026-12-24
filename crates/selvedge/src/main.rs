@@ -94,6 +94,9 @@ struct ApiArgs {
     /// service's R2 S3 listener serves them.
     #[arg(long, env = "SELVEDGE_R2_DEV_ZONE")]
     r2_dev_zone: Option<String>,
+    /// Dedicated AI Gateway hostname (e.g. `ai.example.com`, RFC 0014).
+    #[arg(long, env = "SELVEDGE_AI_GATEWAY_HOST")]
+    ai_gateway_host: Option<String>,
     /// The gateway, for API requests into account processes (D1 queries).
     #[arg(long, env = "SELVEDGE_GATEWAY_URL")]
     gateway_url: Option<String>,
@@ -603,9 +606,6 @@ struct AllArgs {
     r2_s3_listen: Option<SocketAddr>,
     #[arg(long, env = "SELVEDGE_GATEWAY_LISTEN", default_value = "0.0.0.0:8080")]
     gateway_listen: SocketAddr,
-    /// Dedicated AI Gateway hostname (e.g. `ai.example.com`, RFC 0014).
-    #[arg(long, env = "SELVEDGE_AI_GATEWAY_HOST")]
-    ai_gateway_host: Option<String>,
     /// Idle read timeout in seconds between SSE chunks for upstream LLMs (RFC 0014).
     #[arg(long, env = "SELVEDGE_AI_GATEWAY_IDLE_READ_TIMEOUT", default_value_t = 120)]
     ai_gateway_idle_read_timeout: u64,
@@ -736,6 +736,12 @@ async fn api_state(args: &ApiArgs) -> Result<Arc<ApiState>> {
         internal_token: args.internal.internal_token.clone(),
         workers_dev_zone: args.workers_dev_zone.clone(),
         r2_dev_zone: args.r2_dev_zone.clone(),
+        ai_gateway_host: args
+            .ai_gateway_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned),
         gateway_url: args.gateway_url.as_ref().map(|u| u.trim_end_matches('/').to_owned()),
         containers: containers_config(&args.registry, &args.internal.internal_token)?,
         workers_ingress,
@@ -1460,7 +1466,13 @@ async fn run_all(mut args: AllArgs) -> Result<()> {
             edge_cache_mb: args.edge_cache_mb,
             // One process: nothing in front of it to move away first.
             drain_delay: std::time::Duration::ZERO,
-            ai_gateway_host: args.ai_gateway_host.filter(|h| !h.trim().is_empty()),
+            ai_gateway_host: args
+                .api
+                .ai_gateway_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(str::to_owned),
             ai_gateway_idle_read_timeout: std::time::Duration::from_secs(
                 args.ai_gateway_idle_read_timeout.max(5),
             ),

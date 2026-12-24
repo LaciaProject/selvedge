@@ -671,19 +671,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         body = json.loads(raw or b"{}")
         counter["n"] += 1
-        msgs = body.get("messages") or []
-        last = msgs[-1].get("content", "") if msgs else ""
-        resp = {
-            "id": f"chatcmpl-mock-{counter['n']}",
-            "object": "chat.completion",
-            "model": body.get("model", "gpt-4o-mini"),
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": f"mock-reply:{last}:#{counter['n']}"},
-                "finish_reason": "stop",
-            }],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
-        }
+        if self.path.endswith("/responses"):
+            inp = body.get("input", "")
+            text = inp if isinstance(inp, str) else json.dumps(inp)
+            resp = {
+                "id": f"resp_mock_{counter['n']}",
+                "object": "response",
+                "status": "completed",
+                "model": body.get("model", "gpt-4o-mini"),
+                "output": [{"id": f"msg_{counter['n']}", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": f"mock-resp:{text}:#{counter['n']}"}]}],
+                "output_text": f"mock-resp:{text}:#{counter['n']}",
+                "usage": {"input_tokens": 50, "output_tokens": 25, "total_tokens": 75},
+            }
+        else:
+            msgs = body.get("messages") or []
+            last = msgs[-1].get("content", "") if msgs else ""
+            resp = {
+                "id": f"chatcmpl-mock-{counter['n']}",
+                "object": "chat.completion",
+                "model": body.get("model", "gpt-4o-mini"),
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": f"mock-reply:{last}:#{counter['n']}"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            }
         out = json.dumps(resp).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -813,6 +826,27 @@ auth -X POST "$API/accounts/$ACCOUNT/workers/scripts/ai-app/subdomain" -d '{"ena
 settle
 AI_W_OUT=$(curl -s -H "Host: ai-app.$SUBDOMAIN.workers.test" "http://127.0.0.1:$GATEWAY_PORT/")
 check "Worker env.AI binding calls AI Gateway and returns logId" "yes" "$(printf '%s' "$AI_W_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if "ai.selvedge.test" in d.get("url","") and d.get("logId") and "mock-reply:from-worker" in d.get("reply","") else d)')"
+
+# Verify AI Gateway credits API returns real ai_gateway_host, plus Anthropic Messages,
+# OpenAI Responses, and Custom Provider (`custom/<slug>`) unified compat support.
+check "AI Gateway credits API exposes ai_gateway_host" "ai.selvedge.test" "$(auth "$API/accounts/$ACCOUNT/ai-gateway/credits" | json '["result"]["ai_gateway_host"]')"
+check "admin creates custom/<slug> wholesale provider" "custom/my-llm" "$(admin -X POST "$API/admin/ai-gateway/providers" \
+  -d "{\"provider\":\"custom/my-llm\",\"display_name\":\"My Custom LLM\",\"base_url\":\"http://127.0.0.1:$MOCK_LLM_PORT/v1\",\"allow_private_network\":true,\"secret\":\"\",\"default_allowed\":true,\"enabled\":true}" | json '["result"]["provider"]')"
+settle
+
+ANTH_OUT=$(curl -s -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "cf-aig-authorization: Bearer $TOKEN" -H "cf-aig-skip-cache: true" \
+  -d '{"model":"custom/my-llm/gpt-4o-mini","max_tokens":128,"messages":[{"role":"user","content":"anth-hello"}]}' \
+  "$AI_URL/compat/messages")
+check "Anthropic Messages compat routes custom/<slug>/<model> and translates response" "yes" "$(printf '%s' "$ANTH_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); txt=(d.get("content") or [{}])[0].get("text",""); print("yes" if d.get("type")=="message" and "mock-reply:anth-hello" in txt else d)')"
+
+RESP_OUT=$(curl -s -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "cf-aig-authorization: Bearer $TOKEN" -H "cf-aig-skip-cache: true" \
+  -d '{"model":"custom/my-llm/gpt-4o-mini","input":"resp-hello"}' \
+  "$AI_URL/compat/responses")
+check "OpenAI Responses compat routes custom/<slug>/<model>" "yes" "$(printf '%s' "$RESP_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if d.get("object")=="response" and "mock-resp:resp-hello" in d.get("output_text","") else d)')"
 
 wrangler delete > /dev/null 2>&1
 settle

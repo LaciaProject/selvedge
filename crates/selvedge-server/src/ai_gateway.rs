@@ -2487,7 +2487,7 @@ async fn execute_single_attempt(
     // 4. Send to upstream with pre-first-byte retries (`cf-aig-max-attempts`) and
     // automatic multi-key pool failover on 429 / 401 / 403.
     let key_count = resolved.auth_candidates.len();
-    let total_attempts = call.opts.max_attempts.max(key_count.min(5) as u32);
+    let total_attempts = call.opts.max_attempts.max(key_count.min(5));
     let mut upstream_resp = None;
     let mut last_err_msg = String::new();
     let mut rotated_immediately = false;
@@ -2501,11 +2501,8 @@ async fn execute_single_attempt(
             tokio::time::sleep(Duration::from_millis(delay_ms.min(10_000))).await;
         }
         rotated_immediately = false;
-        let active_auth = if key_count > 0 {
-            Some(&resolved.auth_candidates[(attempt as usize) % key_count])
-        } else {
-            None
-        };
+        let active_auth =
+            if key_count > 0 { Some(&resolved.auth_candidates[attempt % key_count]) } else { None };
         let mut req_builder = state.llm_http.request(call.method.clone(), &upstream_url);
         // Forward safe non-internal, non-`cf-aig-*` headers
         for (name, val) in &call.req_headers {

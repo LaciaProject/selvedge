@@ -668,6 +668,163 @@ export type SavedObservabilityQuery = {
   created_at: string;
 };
 
+export type AiGateway = {
+  id: string;
+  account_id: string;
+  auth_required: boolean;
+  byok_only: boolean;
+  collect_logs: boolean;
+  log_retention_days: number;
+  cache_enabled: boolean;
+  cache_ttl_secs: number;
+  rate_limit_rpm: number;
+  rate_limit_tpm: number;
+  rate_limit_technique: string;
+  guardrails_json: Record<string, unknown>;
+  otlp_destinations: string[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type AiProviderKey = {
+  id: string;
+  account_id: string;
+  gateway_id: string;
+  provider: string;
+  alias: string;
+  base_url: string | null;
+  extra_headers: Record<string, string>;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AiPlatformProvider = {
+  id: string;
+  provider: string;
+  display_name: string;
+  base_url: string;
+  allow_private_network: boolean;
+  has_secret: boolean;
+  extra_headers: Record<string, string>;
+  default_allowed: boolean;
+  allowed_accounts: string[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AiAccountCredits = {
+  account_id: string;
+  billing_mode: "unlimited" | "prepaid" | "monthly_budget";
+  balance_micros: number;
+  monthly_limit_micros: number;
+  month_spent_micros: number;
+  month_bucket: string;
+  updated_at: string;
+};
+
+export type AiCreditLedgerEntry = {
+  id: string;
+  account_id: string;
+  entry_type: string;
+  delta_micros: number;
+  balance_after: number;
+  reference_id: string | null;
+  note: string | null;
+  created_by: string | null;
+  created_at: string;
+};
+
+export type AiModelPrice = {
+  id: string;
+  account_id: string | null;
+  provider: string;
+  model: string;
+  input_per_1m_micros: number;
+  output_per_1m_micros: number;
+  cache_read_per_1m_micros: number;
+  cache_write_per_1m_micros: number;
+  updated_at: string;
+};
+
+export type AiDynamicRoute = {
+  id: string;
+  account_id: string;
+  gateway_id: string;
+  name: string;
+  version: number;
+  graph_json: Record<string, unknown>;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AiGatewayLog = {
+  id: string;
+  account_id: string;
+  gateway_id: string;
+  trace_id: string | null;
+  provider: string;
+  model: string | null;
+  route_name: string | null;
+  credential_tier: string;
+  step: number;
+  cached: boolean;
+  status: number;
+  ttft_ms: number | null;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  usage_estimated: boolean;
+  cost_micros: number;
+  metadata_json: Record<string, unknown>;
+  cf_user_id: string | null;
+  score: number | null;
+  guardrail_status: string | null;
+  guardrail_detail: Record<string, unknown> | null;
+  request_preview: string | null;
+  response_preview: string | null;
+  occurred_at: string;
+  occurred_at_ms: number;
+};
+
+export type AiAnalyticsBreakdown = {
+  key: string;
+  requests: number;
+  errors: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+};
+
+export type AiAnalyticsReport = {
+  hours: number;
+  total_requests: number;
+  total_errors: number;
+  cached_requests: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cost_micros: number;
+  avg_ttft_ms: number;
+  avg_duration_ms: number;
+  by_model: AiAnalyticsBreakdown[];
+  by_provider: AiAnalyticsBreakdown[];
+  by_tier: AiAnalyticsBreakdown[];
+  by_user: AiAnalyticsBreakdown[];
+};
+
+export type AiDataset = {
+  id: string;
+  account_id: string;
+  gateway_id: string;
+  name: string;
+  filter_json: Record<string, unknown>;
+  created_at: string;
+};
+
 export type AlertWebhook = {
   id: string;
   account_id: string;

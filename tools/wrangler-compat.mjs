@@ -505,7 +505,36 @@ const MATRIX = [
     notes: "Plus Selvedge Edge Rules (`/selvedge/edge-rules`), Alert Webhooks & Rules, and `caches.default` / `caches.open()`.",
   },
 
-  // ---- 12. Unsupported Cloudflare Products (Explicit Roadmap Gaps) ----
+  // ---- 12. AI Gateway (RFC 0014) ----
+  {
+    area: "AI Gateway",
+    command: "AI Gateway CRUD, BYOK Provider Keys, Dynamic Routes, Guardrails, Logs, Analytics, Datasets & `env.AI` binding",
+    e2e: true,
+    required: [
+      ["GET", "/client/v4/accounts/{account}/ai-gateway/gateways"],
+      ["POST", "/client/v4/accounts/{account}/ai-gateway/gateways"],
+      ["GET", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}"],
+      ["PUT", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}"],
+      ["DELETE", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}"],
+      ["GET", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/provider-keys"],
+      ["PUT", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/provider-keys"],
+      ["DELETE", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/provider-keys/{key_id}"],
+      ["GET", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/routes"],
+      ["POST", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/routes"],
+      ["PUT", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/routes/{name}"],
+      ["DELETE", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/routes/{name}"],
+      ["GET", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/logs"],
+      ["GET", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/logs/{log_id}"],
+      ["PATCH", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/logs/{log_id}"],
+      ["GET", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/analytics"],
+      ["GET", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/datasets"],
+      ["POST", "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/datasets"],
+      ["GET", "/client/v4/accounts/{account}/ai-gateway/credits"],
+    ],
+    notes: "Cloudflare AI Gateway-compatible data plane (native, `/compat/*`, Universal fallback, WebSockets, `cf-aig-*`, `env.AI` / `env.AI.gateway(id)`) plus Platform Wholesale shared providers & prepaid credits.",
+  },
+
+  // ---- 13. Unsupported Cloudflare Products (Explicit Roadmap Gaps) ----
   {
     area: "Unsupported Products",
     command: "wrangler pages (project / deploy / deployment)",
@@ -524,7 +553,7 @@ const MATRIX = [
   },
   {
     area: "Unsupported Products",
-    command: "wrangler vectorize / ai / pipelines / dispatch-namespace / mtls-certificate / secrets-store",
+    command: "wrangler vectorize / pipelines / dispatch-namespace / mtls-certificate / secrets-store",
     e2e: false,
     expectedStatus: "unsupported",
     required: [
@@ -532,7 +561,7 @@ const MATRIX = [
       ["GET", "/client/v4/accounts/{account}/workers/dispatch/namespaces"],
       ["GET", "/client/v4/accounts/{account}/mtls_certificates"],
     ],
-    notes: "Not implemented; uploads referencing Vectorize/AI/Hyperdrive/Analytics Engine bindings are rejected cleanly.",
+    notes: "Not implemented; uploads referencing Vectorize/Hyperdrive/Analytics Engine bindings are rejected cleanly.",
   },
 ];
 

@@ -168,6 +168,15 @@ const accountRoutes = [
   }),
   createRoute({
     getParentRoute: () => account,
+    path: "/ai-gateway",
+    validateSearch: (s: Record<string, unknown>) => ({
+      tab: str(s.tab),
+      gw: str(s.gw),
+    }),
+    component: lazyRouteComponent(() => import("./pages/AiGateway"), "AiGatewayPage"),
+  }),
+  createRoute({
+    getParentRoute: () => account,
     path: "/observability",
     validateSearch: (s: Record<string, unknown>) => ({
       tab: typeof s.tab === "string" ? s.tab : undefined,

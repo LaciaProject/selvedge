@@ -58,6 +58,14 @@ spec:
             {{- end }}
             - name: SELVEDGE_EDGE_CACHE_MB
               value: {{ .Values.gateway.edgeCacheMb | default 64 | quote }}
+            {{- with .Values.gateway.aiGateway }}
+            {{- if and .enabled .host }}
+            - name: SELVEDGE_AI_GATEWAY_HOST
+              value: {{ .host | quote }}
+            {{- end }}
+            - name: SELVEDGE_AI_GATEWAY_IDLE_READ_TIMEOUT
+              value: {{ .idleReadTimeoutSeconds | default 120 | quote }}
+            {{- end }}
             {{- if .Values.gateway.trustForwarded }}
             - name: SELVEDGE_TRUST_FORWARDED
               value: "true"

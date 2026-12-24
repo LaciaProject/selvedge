@@ -1,0 +1,766 @@
+//! Control-plane REST API & Platform Admin API for Selvedge AI Gateway (RFC 0014).
+
+use std::collections::BTreeMap;
+
+use axum::Router;
+use axum::extract::{Path, Query, State as AxState};
+use axum::response::Response;
+use axum::routing::{delete, get, put};
+use selvedge_store::Principal;
+use selvedge_store::ai_gateway::{
+    AiGatewayInput, AiLogFilter, AiModelPriceInput, AiPlatformProviderInput, AiProviderKeyInput,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{Caller, JsonBody, State, account_access};
+use crate::error::{ApiError, ApiResult, ok};
+
+pub fn routes() -> Router<State> {
+    Router::new()
+        // Tenant AI Gateway CRUD
+        .route("/client/v4/accounts/{account}/ai-gateway/gateways", get(list_gateways).post(create_gateway))
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}",
+            get(get_gateway).put(update_gateway).delete(delete_gateway),
+        )
+        // Tenant BYOK Provider Keys
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/provider-keys",
+            get(list_provider_keys).put(upsert_provider_key).post(upsert_provider_key),
+        )
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/provider-keys/{key_id}",
+            delete(delete_provider_key),
+        )
+        // Tenant Dynamic Routing DAGs
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/routes",
+            get(list_routes).post(upsert_route),
+        )
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/routes/{name}",
+            put(upsert_route_by_name).delete(delete_route),
+        )
+        // Tenant Logs, Feedback (`patchLog`), Analytics & Datasets
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/logs",
+            get(list_logs).delete(delete_logs),
+        )
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/logs/{log_id}",
+            get(get_log).patch(patch_log),
+        )
+        .route("/client/v4/accounts/{account}/ai-gateway/gateways/{id}/analytics", get(get_analytics))
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/datasets",
+            get(list_datasets).post(create_dataset),
+        )
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/datasets/{dataset_id}",
+            delete(delete_dataset),
+        )
+        // Tenant read-only Wholesale Credits & available Platform Providers overview
+        .route("/client/v4/accounts/{account}/ai-gateway/credits", get(get_account_credits))
+        // Platform Admin: Wholesale Shared Providers, Global Pricing & Account Credits
+        .route(
+            "/client/v4/admin/ai-gateway/providers",
+            get(admin_list_providers).post(admin_upsert_provider).put(admin_upsert_provider),
+        )
+        .route("/client/v4/admin/ai-gateway/providers/{provider}", delete(admin_delete_provider))
+        .route(
+            "/client/v4/admin/ai-gateway/prices",
+            get(admin_list_prices).post(admin_upsert_price).put(admin_upsert_price),
+        )
+        .route("/client/v4/admin/ai-gateway/prices/{id}", delete(admin_delete_price))
+        .route("/client/v4/admin/ai-gateway/credits", get(admin_list_all_credits))
+        .route(
+            "/client/v4/admin/ai-gateway/accounts/{account}/credits",
+            get(admin_get_credits).put(admin_update_credit_settings).post(admin_adjust_credits),
+        )
+}
+
+fn require_admin(caller: &Caller) -> ApiResult<()> {
+    if caller.0 != Principal::Admin {
+        return Err(ApiError::forbidden());
+    }
+    Ok(())
+}
+
+fn valid_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn valid_provider_name(s: &str) -> bool {
+    if let Some(slug) = s.strip_prefix("custom/") {
+        return valid_slug(slug);
+    }
+    valid_slug(s)
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_retention() -> i32 {
+    7
+}
+fn default_cache_ttl() -> i32 {
+    300
+}
+fn default_technique() -> String {
+    "sliding".into()
+}
+fn default_empty_obj() -> Value {
+    json!({})
+}
+
+#[derive(Deserialize)]
+struct GatewayBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default = "default_true")]
+    auth_required: bool,
+    #[serde(default)]
+    byok_only: bool,
+    #[serde(default = "default_true")]
+    collect_logs: bool,
+    #[serde(default = "default_retention")]
+    log_retention_days: i32,
+    #[serde(default)]
+    cache_enabled: bool,
+    #[serde(default = "default_cache_ttl")]
+    cache_ttl_secs: i32,
+    #[serde(default)]
+    rate_limit_rpm: i32,
+    #[serde(default)]
+    rate_limit_tpm: i32,
+    #[serde(default = "default_technique")]
+    rate_limit_technique: String,
+    #[serde(default = "default_empty_obj")]
+    guardrails_json: Value,
+    #[serde(default)]
+    otlp_destinations: Vec<String>,
+}
+
+fn validate_gateway(id_raw: &str, body: GatewayBody) -> ApiResult<AiGatewayInput> {
+    let id = id_raw.trim().to_ascii_lowercase();
+    if !valid_slug(&id) {
+        return Err(ApiError::bad_request("gateway id must be 1..=64 chars of a-z, 0-9, '-' or '_'"));
+    }
+    if !(1..=365).contains(&body.log_retention_days) {
+        return Err(ApiError::bad_request("log_retention_days must be 1..=365"));
+    }
+    if body.cache_ttl_secs < 0 || body.rate_limit_rpm < 0 || body.rate_limit_tpm < 0 {
+        return Err(ApiError::bad_request("cache_ttl_secs and rate limits must be non-negative"));
+    }
+    let technique = body.rate_limit_technique.trim().to_ascii_lowercase();
+    if !matches!(technique.as_str(), "sliding" | "fixed") {
+        return Err(ApiError::bad_request("rate_limit_technique must be `sliding` or `fixed`"));
+    }
+    Ok(AiGatewayInput {
+        id,
+        auth_required: body.auth_required,
+        byok_only: body.byok_only,
+        collect_logs: body.collect_logs,
+        log_retention_days: body.log_retention_days,
+        cache_enabled: body.cache_enabled,
+        cache_ttl_secs: body.cache_ttl_secs,
+        rate_limit_rpm: body.rate_limit_rpm,
+        rate_limit_tpm: body.rate_limit_tpm,
+        rate_limit_technique: technique,
+        guardrails_json: body.guardrails_json,
+        otlp_destinations: body.otlp_destinations,
+    })
+}
+
+async fn list_gateways(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let list = state.db.list_ai_gateways(account_id.as_str()).await?;
+    Ok(ok(json!(list)))
+}
+
+async fn get_gateway(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let gw = state
+        .db
+        .get_ai_gateway(account_id.as_str(), &id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("AI Gateway not found"))?;
+    Ok(ok(json!(gw)))
+}
+
+async fn create_gateway(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+    JsonBody(body): JsonBody<GatewayBody>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let id = body.id.clone().unwrap_or_default();
+    let input = validate_gateway(&id, body)?;
+    let gw = state.db.create_ai_gateway(account_id.as_str(), &input).await.map_err(|e| {
+        if e.to_string().contains("unique") || e.to_string().contains("duplicate") {
+            ApiError::new(
+                http::StatusCode::CONFLICT,
+                10009,
+                format!("AI Gateway `{}` already exists", input.id),
+            )
+        } else {
+            ApiError::from(e)
+        }
+    })?;
+    Ok(ok(json!(gw)))
+}
+
+async fn update_gateway(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, id)): Path<(String, String)>,
+    JsonBody(body): JsonBody<GatewayBody>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let input = validate_gateway(&id, body)?;
+    let gw = state
+        .db
+        .update_ai_gateway(account_id.as_str(), &id, &input)
+        .await?
+        .ok_or_else(|| ApiError::not_found("AI Gateway not found"))?;
+    Ok(ok(json!(gw)))
+}
+
+async fn delete_gateway(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    if !state.db.delete_ai_gateway(account_id.as_str(), &id).await? {
+        return Err(ApiError::not_found("AI Gateway not found"));
+    }
+    Ok(ok(json!({ "id": id })))
+}
+
+// ---- BYOK Provider Keys ----
+
+#[derive(Deserialize)]
+struct ProviderKeyBody {
+    provider: String,
+    #[serde(default = "default_alias")]
+    alias: String,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    extra_headers: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_alias() -> String {
+    "default".into()
+}
+
+async fn list_provider_keys(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let list = state.db.list_ai_provider_keys(account_id.as_str(), &gw_id).await?;
+    Ok(ok(json!(list)))
+}
+
+async fn upsert_provider_key(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+    JsonBody(body): JsonBody<ProviderKeyBody>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    if state.db.get_ai_gateway(account_id.as_str(), &gw_id).await?.is_none() {
+        return Err(ApiError::not_found("AI Gateway not found"));
+    }
+    let provider = body.provider.trim().to_ascii_lowercase();
+    if !valid_provider_name(&provider) {
+        return Err(ApiError::bad_request("invalid provider name"));
+    }
+    let alias = body.alias.trim().to_ascii_lowercase();
+    if !valid_slug(&alias) {
+        return Err(ApiError::bad_request("alias must be 1..=64 chars of a-z, 0-9, '-' or '_'"));
+    }
+    let base_url = match body.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => Some(crate::ai_gateway::validate_public_provider_url(u).map_err(ApiError::bad_request)?),
+        None => None,
+    };
+    let key = state
+        .db
+        .upsert_ai_provider_key(
+            &state.secrets,
+            account_id.as_str(),
+            &gw_id,
+            &AiProviderKeyInput {
+                provider,
+                alias,
+                base_url,
+                secret: body.secret,
+                extra_headers: body.extra_headers,
+                enabled: body.enabled,
+            },
+        )
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(ok(json!(key)))
+}
+
+async fn delete_provider_key(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id, key_id)): Path<(String, String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    if !state.db.delete_ai_provider_key(account_id.as_str(), &gw_id, &key_id).await? {
+        return Err(ApiError::not_found("Provider key not found"));
+    }
+    Ok(ok(json!({ "id": key_id })))
+}
+
+// ---- Dynamic Routes ----
+
+#[derive(Deserialize)]
+struct DynamicRouteBody {
+    #[serde(default)]
+    name: Option<String>,
+    graph_json: Value,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+async fn list_routes(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let list = state.db.list_ai_dynamic_routes(account_id.as_str(), &gw_id).await?;
+    Ok(ok(json!(list)))
+}
+
+async fn upsert_route(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+    JsonBody(body): JsonBody<DynamicRouteBody>,
+) -> ApiResult<Response> {
+    let name = body.name.clone().unwrap_or_default();
+    save_dynamic_route(state, caller, account, gw_id, name, body).await
+}
+
+async fn upsert_route_by_name(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id, name)): Path<(String, String, String)>,
+    JsonBody(body): JsonBody<DynamicRouteBody>,
+) -> ApiResult<Response> {
+    save_dynamic_route(state, caller, account, gw_id, name, body).await
+}
+
+async fn save_dynamic_route(
+    state: State,
+    caller: Caller,
+    account: String,
+    gw_id: String,
+    name_raw: String,
+    body: DynamicRouteBody,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    if state.db.get_ai_gateway(account_id.as_str(), &gw_id).await?.is_none() {
+        return Err(ApiError::not_found("AI Gateway not found"));
+    }
+    let name = name_raw.trim().to_ascii_lowercase();
+    if !valid_slug(&name) {
+        return Err(ApiError::bad_request("route name must be 1..=64 chars of a-z, 0-9, '-' or '_'"));
+    }
+    crate::ai_gateway::validate_dynamic_route_graph(&body.graph_json).map_err(ApiError::bad_request)?;
+    let route = state
+        .db
+        .upsert_ai_dynamic_route(account_id.as_str(), &gw_id, &name, &body.graph_json, body.enabled)
+        .await?;
+    Ok(ok(json!(route)))
+}
+
+async fn delete_route(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id, name)): Path<(String, String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    if !state.db.delete_ai_dynamic_route(account_id.as_str(), &gw_id, &name).await? {
+        return Err(ApiError::not_found("Dynamic route not found"));
+    }
+    Ok(ok(json!({ "name": name })))
+}
+
+// ---- Logs, Feedback, Analytics, Datasets ----
+
+async fn list_logs(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+    Query(filter): Query<AiLogFilter>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let logs = state.db.list_ai_gateway_logs(account_id.as_str(), &gw_id, &filter).await?;
+    Ok(ok(json!(logs)))
+}
+
+async fn get_log(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id, log_id)): Path<(String, String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let log = state
+        .db
+        .get_ai_gateway_log(account_id.as_str(), &gw_id, &log_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("AI Gateway log not found"))?;
+    Ok(ok(json!(log)))
+}
+
+#[derive(Deserialize)]
+struct PatchLogBody {
+    score: Option<i16>,
+    metadata: Option<Value>,
+}
+
+async fn patch_log(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id, log_id)): Path<(String, String, String)>,
+    JsonBody(body): JsonBody<PatchLogBody>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    if let Some(ref m) = body.metadata
+        && !m.is_object()
+    {
+        return Err(ApiError::bad_request("metadata must be a JSON object"));
+    }
+    let log = state
+        .db
+        .patch_ai_gateway_log(account_id.as_str(), &gw_id, &log_id, body.score, body.metadata.as_ref())
+        .await?
+        .ok_or_else(|| ApiError::not_found("AI Gateway log not found"))?;
+    Ok(ok(json!(log)))
+}
+
+async fn delete_logs(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let deleted = state.db.delete_ai_gateway_logs(account_id.as_str(), &gw_id).await?;
+    Ok(ok(json!({ "deleted": deleted })))
+}
+
+#[derive(Deserialize)]
+struct AnalyticsQuery {
+    hours: Option<i64>,
+}
+
+async fn get_analytics(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+    Query(q): Query<AnalyticsQuery>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let report = state.db.query_ai_analytics(account_id.as_str(), &gw_id, q.hours.unwrap_or(24)).await?;
+    Ok(ok(json!(report)))
+}
+
+async fn list_datasets(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let list = state.db.list_ai_datasets(account_id.as_str(), &gw_id).await?;
+    Ok(ok(json!(list)))
+}
+
+#[derive(Deserialize)]
+struct DatasetBody {
+    name: String,
+    #[serde(default = "default_empty_obj")]
+    filter_json: Value,
+}
+
+async fn create_dataset(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+    JsonBody(body): JsonBody<DatasetBody>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err(ApiError::bad_request("dataset name must be 1..=128 characters"));
+    }
+    let ds = state.db.create_ai_dataset(account_id.as_str(), &gw_id, name, &body.filter_json).await?;
+    Ok(ok(json!(ds)))
+}
+
+async fn delete_dataset(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id, dataset_id)): Path<(String, String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    if !state.db.delete_ai_dataset(account_id.as_str(), &gw_id, &dataset_id).await? {
+        return Err(ApiError::not_found("Dataset not found"));
+    }
+    Ok(ok(json!({ "id": dataset_id })))
+}
+
+async fn get_account_credits(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let credits = state.db.get_ai_account_credits(account_id.as_str()).await?;
+    let ledger = state.db.list_ai_credit_ledger(account_id.as_str(), 50).await?;
+    let providers: Vec<_> = state
+        .db
+        .list_ai_platform_providers()
+        .await?
+        .into_iter()
+        .filter(|p| {
+            p.enabled && (p.default_allowed || p.allowed_accounts.iter().any(|a| a == account_id.as_str()))
+        })
+        .map(|p| json!({ "provider": p.provider, "display_name": p.display_name }))
+        .collect();
+    Ok(ok(json!({
+        "credits": credits,
+        "ledger": ledger,
+        "platform_providers": providers,
+    })))
+}
+
+// ---- Platform Admin Endpoints (Wholesale Providers, Global Pricing, Credits) ----
+
+#[derive(Deserialize)]
+struct PlatformProviderBody {
+    provider: String,
+    display_name: String,
+    base_url: String,
+    #[serde(default)]
+    allow_private_network: bool,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    extra_headers: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    default_allowed: bool,
+    #[serde(default)]
+    allowed_accounts: Vec<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+async fn admin_list_providers(AxState(state): AxState<State>, caller: Caller) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    let list = state.db.list_ai_platform_providers().await?;
+    Ok(ok(json!(list)))
+}
+
+async fn admin_upsert_provider(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    JsonBody(body): JsonBody<PlatformProviderBody>,
+) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    let provider = body.provider.trim().to_ascii_lowercase();
+    if !valid_provider_name(&provider) {
+        return Err(ApiError::bad_request("invalid provider slug"));
+    }
+    let display_name = body.display_name.trim().to_owned();
+    if display_name.is_empty() || display_name.len() > 128 {
+        return Err(ApiError::bad_request("display_name must be 1..=128 characters"));
+    }
+    let base_url = body.base_url.trim().trim_end_matches('/').to_owned();
+    let parsed = url::Url::parse(&base_url).map_err(|_| ApiError::bad_request("invalid base_url"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::bad_request("base_url must use http or https"));
+    }
+    if !body.allow_private_network {
+        crate::ai_gateway::validate_public_provider_url(&base_url).map_err(ApiError::bad_request)?;
+    }
+    let saved = state
+        .db
+        .upsert_ai_platform_provider(
+            &state.secrets,
+            &AiPlatformProviderInput {
+                provider,
+                display_name,
+                base_url,
+                allow_private_network: body.allow_private_network,
+                secret: body.secret,
+                extra_headers: body.extra_headers,
+                default_allowed: body.default_allowed,
+                allowed_accounts: body.allowed_accounts,
+                enabled: body.enabled,
+            },
+        )
+        .await?;
+    Ok(ok(json!(saved)))
+}
+
+async fn admin_delete_provider(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(provider): Path<String>,
+) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    if !state.db.delete_ai_platform_provider(&provider).await? {
+        return Err(ApiError::not_found("Platform provider not found"));
+    }
+    Ok(ok(json!({ "provider": provider })))
+}
+
+async fn admin_list_prices(AxState(state): AxState<State>, caller: Caller) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    let list = state.db.list_ai_model_prices(None).await?;
+    Ok(ok(json!(list)))
+}
+
+async fn admin_upsert_price(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    JsonBody(body): JsonBody<AiModelPriceInput>,
+) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    if body.provider.trim().is_empty() || body.model.trim().is_empty() {
+        return Err(ApiError::bad_request("provider and model are required"));
+    }
+    let saved = state.db.upsert_ai_model_price(&body).await?;
+    Ok(ok(json!(saved)))
+}
+
+async fn admin_delete_price(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    if !state.db.delete_ai_model_price(&id).await? {
+        return Err(ApiError::not_found("Model price not found"));
+    }
+    Ok(ok(json!({ "id": id })))
+}
+
+async fn admin_list_all_credits(AxState(state): AxState<State>, caller: Caller) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    let list = state.db.list_all_ai_account_credits().await?;
+    Ok(ok(json!(list)))
+}
+
+async fn admin_get_credits(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    let account_id = account_access(&state, &caller, &account).await?;
+    let credits = state.db.get_ai_account_credits(account_id.as_str()).await?;
+    let ledger = state.db.list_ai_credit_ledger(account_id.as_str(), 100).await?;
+    Ok(ok(json!({ "credits": credits, "ledger": ledger })))
+}
+
+#[derive(Deserialize)]
+struct CreditSettingsBody {
+    billing_mode: String,
+    #[serde(default)]
+    monthly_limit_micros: i64,
+}
+
+async fn admin_update_credit_settings(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+    JsonBody(body): JsonBody<CreditSettingsBody>,
+) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    let account_id = account_access(&state, &caller, &account).await?;
+    let mode = body.billing_mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "unlimited" | "prepaid" | "monthly_budget") {
+        return Err(ApiError::bad_request(
+            "billing_mode must be `unlimited`, `prepaid`, or `monthly_budget`",
+        ));
+    }
+    if body.monthly_limit_micros < 0 {
+        return Err(ApiError::bad_request("monthly_limit_micros must be non-negative"));
+    }
+    let updated = state
+        .db
+        .update_ai_account_credit_settings(account_id.as_str(), &mode, body.monthly_limit_micros)
+        .await?;
+    Ok(ok(json!(updated)))
+}
+
+#[derive(Deserialize)]
+struct CreditAdjustBody {
+    #[serde(default = "default_topup")]
+    entry_type: String,
+    delta_micros: i64,
+    #[serde(default)]
+    reference_id: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+fn default_topup() -> String {
+    "topup".into()
+}
+
+async fn admin_adjust_credits(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+    JsonBody(body): JsonBody<CreditAdjustBody>,
+) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    let account_id = account_access(&state, &caller, &account).await?;
+    let entry_type = body.entry_type.trim().to_ascii_lowercase();
+    if !matches!(entry_type.as_str(), "topup" | "adjustment" | "refund") {
+        return Err(ApiError::bad_request("entry_type must be `topup`, `adjustment`, or `refund`"));
+    }
+    if body.delta_micros == 0 {
+        return Err(ApiError::bad_request("delta_micros must be non-zero"));
+    }
+    let (credits, entry) = state
+        .db
+        .adjust_ai_account_credits(
+            account_id.as_str(),
+            &entry_type,
+            body.delta_micros,
+            body.reference_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            body.note.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            Some("admin"),
+        )
+        .await?;
+    Ok(ok(json!({ "credits": credits, "entry": entry })))
+}

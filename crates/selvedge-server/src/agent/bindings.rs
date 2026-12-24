@@ -222,6 +222,9 @@ pub fn serve(
             if req.headers().contains_key(selvedge_workerd::render::TAIL_HEADER) {
                 return forward_trace(&cfg, &http, &tailed, &obs, &account, req).await;
             }
+            if req.headers().contains_key(selvedge_workerd::render::AI_HEADER) {
+                return forward_ai_binding(&cfg, &http, &account, req).await;
+            }
             let asset = req.headers().contains_key(selvedge_workerd::render::ASSETS_HEADER)
                 && req.method() == http::Method::GET;
             let cached = if asset { cache_path(&cache_dir, req.uri().path()) } else { None };
@@ -454,6 +457,150 @@ async fn forward_trace(
     resp.headers_mut()
         .insert("x-selvedge-tail-live", HeaderValue::from_static(if active { "1" } else { "0" }));
     resp
+}
+
+/// Forwards `env.AI` / `env.AI.gateway(id)` calls from `selvedge-ai` to the
+/// internal AI Gateway endpoint (or API control plane for `getLog` / `patchLog`).
+async fn forward_ai_binding(
+    cfg: &AgentConfig,
+    http: &reqwest::Client,
+    account: &AccountId,
+    mut req: http::Request<hyper::body::Incoming>,
+) -> http::Response<Body> {
+    let method = req.method().clone();
+    let pq = req.uri().path_and_query().map(|x| x.as_str().to_owned()).unwrap_or_else(|| "/".into());
+    let path = req.uri().path().to_owned();
+    let query = req.uri().query().map(str::to_owned);
+
+    // Control-plane helpers (`getLog`, `patchLog`) go directly to the API.
+    if let Some(rest) = path.strip_prefix("/_internal/logs/") {
+        let mut parts = rest.splitn(2, '/');
+        let (Some(gw), Some(log_id)) = (parts.next(), parts.next()) else {
+            return proxy::full(StatusCode::BAD_REQUEST, "invalid AI log path");
+        };
+        let url =
+            format!("{}/internal/v1/ai-gateway/accounts/{account}/gateways/{gw}/logs/{log_id}", cfg.api_url);
+        let body = match http_body_util::Limited::new(req.into_body(), 1 << 20).collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(_) => return proxy::full(StatusCode::PAYLOAD_TOO_LARGE, "patch body too large"),
+        };
+        let mut out = http.request(method, url).bearer_auth(&cfg.internal_token);
+        if !body.is_empty() {
+            out = out.header(http::header::CONTENT_TYPE, "application/json").body(body);
+        }
+        return match out.send().await {
+            Ok(r) => {
+                let st = r.status();
+                let bytes = r.bytes().await.unwrap_or_default();
+                let mut resp = proxy::full(st, bytes);
+                resp.headers_mut()
+                    .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                resp
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "AI binding log request failed");
+                proxy::full(StatusCode::BAD_GATEWAY, "AI Gateway log backend unavailable")
+            }
+        };
+    }
+
+    // Build target path for gateway AI handler.
+    let target_path = if let Some(gw) = path.strip_prefix("/_internal/url/") {
+        match query {
+            Some(q) => format!("/_selvedge_ai/url/{account}/{gw}?{q}"),
+            None => format!("/_selvedge_ai/url/{account}/{gw}"),
+        }
+    } else if let Some(rest) = pq.strip_prefix("/_internal/gw/") {
+        format!("/v1/{account}/{rest}")
+    } else {
+        format!("/v1/{account}{pq}")
+    };
+
+    // Direct gateway hop when configured (`selvedge all` / non-mTLS), otherwise
+    // relay via `api-internal` (which already bridges Runner mTLS -> Gateway mTLS
+    // without weakening `GATEWAY_INTERNAL_CLIENTS`).
+    if let Some(gw_url) = cfg.ai_gateway_url.as_deref().filter(|s| !s.is_empty()) {
+        proxy::strip_internal(req.headers_mut());
+        if let Ok(v) = HeaderValue::from_str(&cfg.internal_token) {
+            req.headers_mut().insert(super::TOKEN_HEADER, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(account.as_str()) {
+            req.headers_mut().insert(super::ACCOUNT_HEADER, v);
+        }
+        req.headers_mut().insert("x-selvedge-ai-internal", HeaderValue::from_static("1"));
+
+        let addr = gw_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or(gw_url)
+            .to_owned();
+        if let Ok(uri) = target_path.parse::<http::Uri>() {
+            *req.uri_mut() = uri;
+        }
+        let sent = proxy::POOL
+            .request(&addr, crate::tls::Role::Gateway, req.map(http_body_util::BodyExt::boxed))
+            .await;
+        let code = sent.as_ref().map_or("error", |r| crate::metrics::code_class(r.status()));
+        crate::metrics::AGENT_BINDING_REQUESTS.inc(&["ai", code]);
+        return match sent {
+            Ok(r) => r,
+            Err(proxy::Failed::Sent(e) | proxy::Failed::NotSent(_, e)) => {
+                tracing::warn!(error = %e, "AI binding request to gateway failed");
+                proxy::full(StatusCode::BAD_GATEWAY, "AI Gateway unavailable")
+            }
+        };
+    }
+
+    let mut forwarded_aig_headers: Vec<(http::header::HeaderName, HeaderValue)> = Vec::new();
+    for (k, v) in req.headers() {
+        if k.as_str().starts_with("cf-aig-") || k == http::header::AUTHORIZATION {
+            forwarded_aig_headers.push((k.clone(), v.clone()));
+        }
+    }
+    let body = match http_body_util::Limited::new(req.into_body(), 16 << 20).collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(_) => return proxy::full(StatusCode::PAYLOAD_TOO_LARGE, "AI request body too large"),
+    };
+    let relay_url = format!("{}/internal/v1/ai-gateway/proxy{target_path}", cfg.api_url);
+    let mut out = http.request(method, relay_url).bearer_auth(&cfg.internal_token);
+    for (k, v) in forwarded_aig_headers {
+        out = out.header(k, v);
+    }
+    if !body.is_empty() {
+        out = out.header(http::header::CONTENT_TYPE, "application/json").body(body);
+    }
+    match out.send().await {
+        Ok(r) => {
+            let st = r.status();
+            let code = crate::metrics::code_class(st);
+            crate::metrics::AGENT_BINDING_REQUESTS.inc(&["ai", code]);
+            let ct = r
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_owned();
+            let log_id = r.headers().get("cf-aig-log-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let bytes = r.bytes().await.unwrap_or_default();
+            let mut resp = proxy::full(st, bytes);
+            if let Ok(v) = HeaderValue::from_str(&ct) {
+                resp.headers_mut().insert(http::header::CONTENT_TYPE, v);
+            }
+            if let Some(lid) = log_id
+                && let Ok(v) = HeaderValue::from_str(&lid)
+            {
+                resp.headers_mut().insert("cf-aig-log-id", v);
+            }
+            resp
+        }
+        Err(e) => {
+            crate::metrics::AGENT_BINDING_REQUESTS.inc(&["ai", "error"]);
+            tracing::warn!(error = %e, "AI binding relay request failed");
+            proxy::full(StatusCode::BAD_GATEWAY, "AI Gateway unavailable")
+        }
+    }
 }
 
 /// Handles `workerd` `cacheApiOutbound` requests (`caches.default` and `caches.open(name)`).

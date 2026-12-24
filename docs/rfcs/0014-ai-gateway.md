@@ -1,6 +1,6 @@
 # RFC 0014：Selvedge AI Gateway（对齐 Cloudflare AI Gateway 的大模型网关、BYOK、平台 Wholesale 额度账本、动态路由、Guardrails 与 `env.AI` 绑定）
 
-- 状态：**草案（待评审）**
+- 状态：**已实现**
 - 日期：2026-12-23
 - 依赖：[RFC 0001](0001-architecture.md)、[RFC 0003](0003-dashboard.md)、[RFC 0006](0006-quotas-ratelimit.md)、[RFC 0009](0009-access-v2.md)、[RFC 0011](0011-open-cloud-phase2.md)、[RFC 0013](0013-workers-observability.md)
 - 目标版本：`v0.14.0`

@@ -3,6 +3,7 @@
 
 mod access;
 mod accounts;
+mod ai_gateway;
 mod assets;
 pub mod containers;
 mod d1;
@@ -76,6 +77,7 @@ pub fn router(state: State) -> Router {
     Router::new()
         .merge(access::routes())
         .merge(accounts::routes())
+        .merge(ai_gateway::routes())
         .merge(members::routes())
         .merge(scripts::routes())
         .merge(assets::routes())

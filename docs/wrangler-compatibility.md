@@ -8,9 +8,9 @@ This report is generated automatically by [`tools/wrangler-compat.mjs`](../tools
 | Metric | Value |
 | --- | --- |
 | Target Wrangler CLI | `4.158.0` |
-| Core Wrangler Command Coverage | **152 / 152 endpoints (100.0%)** |
-| Capability Matrix Groups | **17 supported**, 6 unsupported / roadmap |
-| Total Audited Control-Plane Routes | 162 Axum route registrations (152/163 matrix endpoints matched) |
+| Core Wrangler Command Coverage | **171 / 171 endpoints (100.0%)** |
+| Capability Matrix Groups | **18 supported**, 6 unsupported / roadmap |
+| Total Audited Control-Plane Routes | 185 Axum route registrations (171/182 matrix endpoints matched) |
 
 ## Required Wrangler Environment Variables
 
@@ -37,6 +37,7 @@ export CLOUDFLARE_CONTAINER_REGISTRY=registry.example.com
 | **Workflows** | 10 / 10 (100%) | Supported | Yes |
 | **Containers** | 17 / 19 (89%) | Partial | Yes |
 | **Access & Edge APIs** | 18 / 18 (100%) | Supported | Yes |
+| **AI Gateway** | 19 / 19 (100%) | Supported | Yes |
 | **Unsupported Products** | 0 / 5 (0%) | Not Implemented | — |
 
 ## Detailed Wrangler Command Matrix
@@ -63,9 +64,10 @@ export CLOUDFLARE_CONTAINER_REGISTRY=registry.example.com
 | Containers | wrangler containers ssh / standalone Cloudchamber deployments & jobs | 0/2 | Unsupported | — | Containers in Selvedge are always bound to a Durable Object class (`ctx.container`). |
 | Access & Edge APIs | Zero Trust Access API (apps, policies, groups, IdPs, service tokens, logs, certs) | 13/13 | Supported | Yes | Aligned with Cloudflare Zero Trust Access v2 + `/auth/access/launcher` App Launcher. |
 | Access & Edge APIs | Cache Purge (`POST /zones/{zone}/purge_cache`) & Logpush (`.../logpush/jobs`) | 5/5 | Supported | Yes | Plus Selvedge Edge Rules (`/selvedge/edge-rules`), Alert Webhooks & Rules, and `caches.default` / `caches.open()`. |
+| AI Gateway | AI Gateway CRUD, BYOK Provider Keys, Dynamic Routes, Guardrails, Logs, Analytics, Datasets & `env.AI` binding | 19/19 | Supported | Yes | Cloudflare AI Gateway-compatible data plane (native, `/compat/*`, Universal fallback, WebSockets, `cf-aig-*`, `env.AI` / `env.AI.gateway(id)`) plus Platform Wholesale shared providers & prepaid credits. |
 | Unsupported Products | wrangler pages (project / deploy / deployment) | 0/1 | Unsupported | — | Use Workers with Static Assets (`wrangler deploy` + `assets`) instead; Git-driven Pages builds are planned for Phase 3. |
 | Unsupported Products | wrangler hyperdrive (create / list / update / delete) | 0/1 | Unsupported | — | External database connection pooling proxy planned for Phase 3. |
-| Unsupported Products | wrangler vectorize / ai / pipelines / dispatch-namespace / mtls-certificate / secrets-store | 0/3 | Unsupported | — | Not implemented; uploads referencing Vectorize/AI/Hyperdrive/Analytics Engine bindings are rejected cleanly. |
+| Unsupported Products | wrangler vectorize / pipelines / dispatch-namespace / mtls-certificate / secrets-store | 0/3 | Unsupported | — | Not implemented; uploads referencing Vectorize/Hyperdrive/Analytics Engine bindings are rejected cleanly. |
 
 ## Regenerating & Verifying Locally
 

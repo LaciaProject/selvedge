@@ -1386,6 +1386,7 @@ fn binding_type(b: &Binding) -> &'static str {
         Binding::Assets { .. } => "assets",
         Binding::Workflow { .. } => "workflow",
         Binding::WorkerLoader { .. } => "worker_loader",
+        Binding::Ai { .. } => "ai",
     }
 }
 

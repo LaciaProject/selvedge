@@ -115,13 +115,16 @@ pub enum Binding {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// Selvedge AI / AI Gateway binding (`env.AI`, RFC 0014).
+    Ai {
+        name: String,
+    },
 }
 
 /// Binding types Selvedge knows about but does not implement yet. An upload that
 /// uses one is rejected instead of silently missing the binding.
 const NOT_YET: &[&str] = &[
     "analytics_engine",
-    "ai",
     "browser",
     "hyperdrive",
     "vectorize",
@@ -148,7 +151,8 @@ impl Binding {
             | Self::Queue { name, .. }
             | Self::Assets { name }
             | Self::Workflow { name, .. }
-            | Self::WorkerLoader { name, .. } => name,
+            | Self::WorkerLoader { name, .. }
+            | Self::Ai { name } => name,
         }
     }
 
@@ -584,6 +588,8 @@ mod tests {
         let wl_id =
             Binding::parse(&json!({"type": "worker_loader", "name": "LOADER", "id": "shared"})).unwrap();
         assert_eq!(wl_id, Binding::WorkerLoader { name: "LOADER".into(), id: Some("shared".into()) });
+        let ai = Binding::parse(&json!({"type": "ai", "name": "AI"})).unwrap();
+        assert_eq!(ai, Binding::Ai { name: "AI".into() });
         let err = Binding::parse(&json!({"type": "vectorize", "name": "V", "index_name": "x"})).unwrap_err();
         assert!(err.contains("not supported"));
         let err =

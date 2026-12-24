@@ -20,6 +20,7 @@ export SELVEDGE_ADMIN_TOKEN=admin-$(openssl rand -hex 8)
 export SELVEDGE_WORKERS_DEV_ZONE=workers.test
 export SELVEDGE_R2_DEV_ZONE=r2.test
 export SELVEDGE_R2_S3_DOMAIN=s3.test
+export SELVEDGE_AI_GATEWAY_HOST=ai.selvedge.test
 export SELVEDGE_STATE_DIR="$WORK/state"
 export SELVEDGE_RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}/slv-e2e-$$"
 export SELVEDGE_API_LISTEN=127.0.0.1:$API_PORT
@@ -41,6 +42,7 @@ export SELVEDGE_HANG_TIMEOUT=8
 PID=$!
 cleanup() {
   kill "$PID" 2>/dev/null || true
+  [ -n "${MOCK_LLM_PID:-}" ] && kill "$MOCK_LLM_PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
   if [ "${KEEP_LOGS:-}" = 1 ] || [ "${FAILED:-0}" = 1 ]; then cat "$WORK/selvedge.log" | tail -50; fi
   rm -rf "$WORK" "$SELVEDGE_RUN_DIR"
@@ -644,6 +646,173 @@ for _ in $(seq 1 16); do
   sleep 0.5
 done
 check "distributed W3C trace spans persisted" "yes" "$TRACE_OK"
+
+# AI Gateway (RFC 0014): Platform Wholesale + prepaid credits, 3-tier credential
+# resolution, cf-aig-no-wholesale (2044), DLP guardrails (2016), EdgeCache HIT,
+# Universal fallback (cf-aig-step), batched log/credit settlement, and env.AI binding.
+MOCK_LLM_PORT=$((PORT_BASE + 95))
+cat > "$WORK/mock_llm.py" <<'EOF'
+import http.server, json, sys
+
+port = int(sys.argv[1])
+counter = {"n": 0}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        if self.path.startswith("/v1/fail/"):
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"simulated upstream 502"}}')
+            return
+        body = json.loads(raw or b"{}")
+        counter["n"] += 1
+        msgs = body.get("messages") or []
+        last = msgs[-1].get("content", "") if msgs else ""
+        resp = {
+            "id": f"chatcmpl-mock-{counter['n']}",
+            "object": "chat.completion",
+            "model": body.get("model", "gpt-4o-mini"),
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": f"mock-reply:{last}:#{counter['n']}"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+        }
+        out = json.dumps(resp).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+EOF
+python3 "$WORK/mock_llm.py" "$MOCK_LLM_PORT" &
+MOCK_LLM_PID=$!
+for _ in $(seq 1 30); do python3 -c "import socket; s=socket.create_connection(('127.0.0.1', $MOCK_LLM_PORT), 0.2); s.close()" 2>/dev/null && break; sleep 0.1; done
+
+check "admin creates platform wholesale provider" "openai" "$(admin -X POST "$API/admin/ai-gateway/providers" \
+  -d "{\"provider\":\"openai\",\"display_name\":\"Mock OpenAI\",\"base_url\":\"http://127.0.0.1:$MOCK_LLM_PORT/v1\",\"allow_private_network\":true,\"secret\":\"sk-platform-wholesale-test\",\"default_allowed\":true,\"enabled\":true}" | json '["result"]["provider"]')"
+check "admin sets model price" "gpt-4o-mini" "$(admin -X POST "$API/admin/ai-gateway/prices" \
+  -d '{"account_id":null,"provider":"openai","model":"gpt-4o-mini","input_per_1m_micros":1000000,"output_per_1m_micros":2000000}' | json '["result"]["model"]')"
+check "admin enables prepaid credits" "prepaid" "$(admin -X PUT "$API/admin/ai-gateway/accounts/$ACCOUNT/credits" \
+  -d '{"billing_mode":"prepaid","monthly_limit_micros":0}' | json '["result"]["billing_mode"]')"
+check "admin tops up prepaid credits" "1000" "$(admin -X POST "$API/admin/ai-gateway/accounts/$ACCOUNT/credits" \
+  -d '{"entry_type":"topup","delta_micros":1000,"note":"e2e-seed"}' | json '["result"]["credits"]["balance_micros"]')"
+check "tenant creates AI Gateway default" "default" "$(auth -X POST "$API/accounts/$ACCOUNT/ai-gateway/gateways" \
+  -d '{"id":"default","auth_required":true,"collect_logs":true,"cache_enabled":true,"cache_ttl_secs":60,"guardrails_json":{"enabled":true,"categories":{"secrets":"block","pii":"redact"}}}' | json '["result"]["id"]')"
+settle
+
+AI_URL="http://127.0.0.1:$GATEWAY_PORT/v1/$ACCOUNT/default"
+check "AI Gateway enforces auth_required" "401" "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}' \
+  "$AI_URL/compat/chat/completions")"
+
+NO_WS_CODE=$(curl -s -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "cf-aig-authorization: Bearer $TOKEN" -H "cf-aig-no-wholesale: true" \
+  -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}' \
+  "$AI_URL/compat/chat/completions" | json '["errors"][0]["code"]')
+check "cf-aig-no-wholesale returns CF error 2044" "2044" "$NO_WS_CODE"
+
+DLP_CODE=$(curl -s -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "cf-aig-authorization: Bearer $TOKEN" \
+  -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"my secret is sk-1234567890abcdef12345678"}]}' \
+  "$AI_URL/compat/chat/completions" | json '["errors"][0]["code"]')
+check "DLP guardrail blocks secret with CF error 2016" "2016" "$DLP_CODE"
+
+curl -s -D "$WORK/ai1.hdr" -o "$WORK/ai1.body" -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "cf-aig-authorization: Bearer $TOKEN" \
+  -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello-aig"}]}' \
+  "$AI_URL/compat/chat/completions"
+AI1_CONTENT=$(python3 -c 'import json; print(json.load(open("'"$WORK/ai1.body"'"))["choices"][0]["message"]["content"])')
+AI1_LOG_ID=$(awk -F': ' 'tolower($1)=="cf-aig-log-id"{gsub(/\r/,"",$2); print $2}' "$WORK/ai1.hdr")
+AI1_CACHE=$(awk -F': ' 'tolower($1)=="cf-aig-cache-status"{gsub(/\r/,"",$2); print $2}' "$WORK/ai1.hdr")
+check "OpenAI compat via Platform Wholesale returns mock reply" "mock-reply:hello-aig:#1" "$AI1_CONTENT"
+check "AI Gateway emits cf-aig-log-id and MISS" "yes MISS" "$([ -n "$AI1_LOG_ID" ] && echo yes || echo no) $AI1_CACHE"
+
+curl -s -D "$WORK/ai2.hdr" -o "$WORK/ai2.body" -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "cf-aig-authorization: Bearer $TOKEN" \
+  -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello-aig"}]}' \
+  "$AI_URL/compat/chat/completions"
+AI2_CONTENT=$(python3 -c 'import json; print(json.load(open("'"$WORK/ai2.body"'"))["choices"][0]["message"]["content"])')
+AI2_CACHE=$(awk -F': ' 'tolower($1)=="cf-aig-cache-status"{gsub(/\r/,"",$2); print $2}' "$WORK/ai2.hdr")
+check "AI Gateway EdgeCache HIT returns cached reply" "mock-reply:hello-aig:#1 HIT" "$AI2_CONTENT $AI2_CACHE"
+
+curl -s -D "$WORK/ai_uni.hdr" -o "$WORK/ai_uni.body" -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "cf-aig-authorization: Bearer $TOKEN" \
+  -d '[{"provider":"openai","endpoint":"fail/chat/completions","query":{"model":"gpt-4o-mini","messages":[{"role":"user","content":"fb"}]}},{"provider":"openai","endpoint":"chat/completions","query":{"model":"gpt-4o-mini","messages":[{"role":"user","content":"fb"}]}}]' \
+  "$AI_URL"
+AI_STEP=$(awk -F': ' 'tolower($1)=="cf-aig-step"{gsub(/\r/,"",$2); print $2}' "$WORK/ai_uni.hdr")
+check "Universal fallback succeeds on step 1 with cf-aig-step: 1" "1" "$AI_STEP"
+
+# Wait for 5s batched flush to persist AI Gateway logs and settle prepaid credits.
+AI_SETTLED="no"
+for _ in $(seq 1 20); do
+  BAL=$(admin "$API/admin/ai-gateway/accounts/$ACCOUNT/credits" | json '["result"]["credits"]["balance_micros"]')
+  LOG_CNT=$(auth "$API/accounts/$ACCOUNT/ai-gateway/gateways/default/logs?limit=10" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["result"]))')
+  if [ "$BAL" -lt 1000 ] && [ "$LOG_CNT" -ge 2 ]; then
+    AI_SETTLED="yes"
+    break
+  fi
+  sleep 0.5
+done
+check "AI Gateway batched flush persists logs and deducts prepaid credits" "yes" "$AI_SETTLED"
+check "patchLog records user feedback score" "1" "$(auth -X PATCH "$API/accounts/$ACCOUNT/ai-gateway/gateways/default/logs/$AI1_LOG_ID" \
+  -d '{"score":1}' | json '["result"]["score"]')"
+
+# Drain remaining prepaid credits to 0 and verify 402 Payment Required.
+CUR_BAL=$(admin "$API/admin/ai-gateway/accounts/$ACCOUNT/credits" | json '["result"]["credits"]["balance_micros"]')
+if [ "$CUR_BAL" -gt 0 ]; then
+  admin -X POST "$API/admin/ai-gateway/accounts/$ACCOUNT/credits" \
+    -d "{\"entry_type\":\"adjustment\",\"delta_micros\":-$CUR_BAL,\"note\":\"drain-e2e\"}" > /dev/null
+fi
+settle
+check "exhausted prepaid wholesale credits returns HTTP 402" "402" "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "cf-aig-authorization: Bearer $TOKEN" -H "cf-aig-skip-cache: true" \
+  -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"broke"}]}' \
+  "$AI_URL/compat/chat/completions")"
+
+# Top up credits again and verify Worker `env.AI` / `env.AI.gateway(id)` binding.
+admin -X POST "$API/admin/ai-gateway/accounts/$ACCOUNT/credits" \
+  -d '{"entry_type":"topup","delta_micros":5000,"note":"worker-e2e"}' > /dev/null
+cat > "$WORK/ai_worker.js" <<'EOF'
+export default {
+  async fetch(_req, env) {
+    const url = await env.AI.gateway("default").getUrl("openai");
+    const out = await env.AI.run(
+      "openai/gpt-4o-mini",
+      { messages: [{ role: "user", content: "from-worker" }] },
+      { gateway: { id: "default", skipCache: true } },
+    );
+    return Response.json({
+      url,
+      logId: await env.AI.aiGatewayLogId,
+      reply: out.choices[0].message.content,
+    });
+  },
+};
+EOF
+check "upload ai-app with env.AI binding" "True" "$(curl -s -X PUT "$API/accounts/$ACCOUNT/workers/scripts/ai-app" \
+  -H "Authorization: Bearer $TOKEN" \
+  -F 'metadata={"main_module":"ai_worker.js","compatibility_date":"2026-10-01","bindings":[{"type":"ai","name":"AI"}]};type=application/json' \
+  -F "ai_worker.js=@$WORK/ai_worker.js;filename=ai_worker.js;type=application/javascript+module" | json '["success"]')"
+auth -X POST "$API/accounts/$ACCOUNT/workers/scripts/ai-app/subdomain" -d '{"enabled":true}' > /dev/null
+settle
+AI_W_OUT=$(curl -s -H "Host: ai-app.$SUBDOMAIN.workers.test" "http://127.0.0.1:$GATEWAY_PORT/")
+check "Worker env.AI binding calls AI Gateway and returns logId" "yes" "$(printf '%s' "$AI_W_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if "ai.selvedge.test" in d.get("url","") and d.get("logId") and "mock-reply:from-worker" in d.get("reply","") else d)')"
 
 wrangler delete > /dev/null 2>&1
 settle

@@ -62,6 +62,10 @@ pub struct GatewayConfig {
     /// After SIGTERM, how long to keep serving while health checks fail, so
     /// that kube-proxy and load balancers stop sending new connections first.
     pub drain_delay: Duration,
+    /// Dedicated AI Gateway hostname (e.g. `ai.example.com`, RFC 0014).
+    pub ai_gateway_host: Option<String>,
+    /// Idle read timeout between SSE chunks for upstream LLM responses (RFC 0014).
+    pub ai_gateway_idle_read_timeout: Duration,
 }
 
 /// How long a stopping gateway waits for the requests it is answering.
@@ -295,6 +299,8 @@ struct Shared {
     trace_configs: RwLock<HashMap<(String, String), f64>>,
     /// Bounded buffer of gateway root trace spans flushed periodically to the API (RFC 0013).
     trace_spans: Mutex<Vec<selvedge_store::workers_obs::WorkerTraceSpanInput>>,
+    /// AI Gateway data-plane state (RFC 0014).
+    ai: Arc<crate::ai_gateway::AiGatewayState>,
     /// Optional built-in MaxMind GeoIP lookup tables (RFC 0010).
     geoip: crate::geoip::GeoIp,
     /// Runner addresses that passed their last health check, sorted.
@@ -329,8 +335,12 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
         g
     };
     let cache = crate::edge_cache::EdgeCache::new(cfg.edge_cache_mb.saturating_mul(1 << 20));
+    let ai = Arc::new(crate::ai_gateway::AiGatewayState::new(
+        cfg.ai_gateway_host.clone(),
+        cfg.ai_gateway_idle_read_timeout,
+    ));
     let cfg = Arc::new(cfg);
-    let shared = Arc::new(Shared { geoip, cache, ..Shared::default() });
+    let shared = Arc::new(Shared { geoip, cache, ai, ..Shared::default() });
     use crate::tls::Role;
     let http = crate::tls::reqwest(reqwest::Client::builder(), &[Role::Api])
         .timeout(Duration::from_secs(5))
@@ -340,8 +350,12 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
     // Load routes once before serving, but do not fail if the API is down:
     // a restarted gateway should come up and serve once the API is back.
     let mut etag = None;
+    let mut ai_etag = None;
     if let Err(e) = refresh_routes(&http, &cfg, &shared, &mut etag).await {
         tracing::warn!(error = %format!("{e:#}"), "initial route load failed");
+    }
+    if let Err(e) = shared.ai.refresh_snapshot(&http, &cfg.api_url, &cfg.internal_token, &mut ai_etag).await {
+        tracing::debug!(error = %format!("{e:#}"), "initial AI Gateway snapshot load failed");
     }
     check_runners(&probe, &cfg, &shared).await;
     let mut tasks = vec![
@@ -352,6 +366,13 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     if let Err(e) = refresh_routes(&http, &cfg, &shared, &mut etag).await {
                         tracing::warn!(error = %format!("{e:#}"), "route refresh failed; keeping the last table");
+                    }
+                    if let Err(e) = shared
+                        .ai
+                        .refresh_snapshot(&http, &cfg.api_url, &cfg.internal_token, &mut ai_etag)
+                        .await
+                    {
+                        tracing::debug!(error = %format!("{e:#}"), "AI Gateway snapshot refresh failed");
                     }
                 }
             }
@@ -374,6 +395,7 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
                     flush_access_logs(&http, &cfg, &shared).await;
                     flush_http_logs(&http, &cfg, &shared).await;
                     flush_trace_spans(&http, &cfg, &shared).await;
+                    shared.ai.flush_all(&http, &cfg.api_url, &cfg.internal_token).await;
                 }
             }
         }),
@@ -455,6 +477,7 @@ pub async fn run(cfg: GatewayConfig, shutdown: impl std::future::Future<Output =
     flush_access_logs(&http, &cfg, &shared).await;
     flush_http_logs(&http, &cfg, &shared).await;
     flush_trace_spans(&http, &cfg, &shared).await;
+    shared.ai.flush_all(&http, &cfg.api_url, &cfg.internal_token).await;
     for t in tasks {
         t.abort();
     }
@@ -695,6 +718,13 @@ async fn route(
     let access_jwt_presented =
         cookie_value(req.headers(), "CF_Authorization").or_else(|| header("cf-access-jwt-assertion"));
     let req_host = hostname(&req);
+
+    // Dispatch AI Gateway traffic: either dedicated AI Gateway host (`SELVEDGE_AI_GATEWAY_HOST`)
+    // or internal `env.AI` / `env.AI.gateway(id)` calls from runner agents (RFC 0014).
+    let ai_internal = internal && req.headers().contains_key(crate::ai_gateway::AI_INTERNAL_HEADER);
+    if ai_internal || shared.ai.matches_host(req_host.as_deref()) {
+        return crate::ai_gateway::handle(shared.ai.clone(), &shared.cache, req, ai_internal).await;
+    }
 
     // Handle built-in `/cdn-cgi/access/*` endpoints on any host protected by Access.
     if direct.is_none()
@@ -2155,6 +2185,8 @@ mod tests {
             geoip_dbs: vec![],
             edge_cache_mb: 8,
             drain_delay: Duration::ZERO,
+            ai_gateway_host: None,
+            ai_gateway_idle_read_timeout: Duration::from_secs(120),
         }
     }
 

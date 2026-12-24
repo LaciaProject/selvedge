@@ -1130,6 +1130,7 @@
     "creatorLeft": "Creator is no longer a member",
     "tokenCreated": "Token {{name}} created",
     "tokenOnce": "Copy it now: it is not shown again.",
+    "aiGatewayTokenHint": "Scoped to AI Gateway inference only — cannot access Workers, KV, D1, R2 S3, or control-plane APIs.",
     "wranglerSetup": "For wrangler, with the platform's API address:",
     "s3Keys": "For the S3 API, its access key ID and secret:",
     "tokenSaved": "I have saved it",
@@ -1222,11 +1223,40 @@
     },
     "roleHelp": "Owners manage members and settings; Developers deploy workloads; Viewers have read-only access.",
     "scope": "Scope",
-    "scopeHelp": "Choose the minimum permissions this token needs.",
+    "scopeHelp": "Choose the minimum permissions this token needs. Use AI Gateway only for LLM clients and SDKs.",
     "scopes": {
       "full": "Full access",
       "deploy": "Deploy & operate",
-      "read": "Read only"
+      "read": "Read only",
+      "ai_gateway": "AI Gateway only",
+      "custom": "Custom"
+    },
+    "permissions": {
+      "templates": "Quick templates",
+      "presetR2": "R2 storage only",
+      "matrixTitle": "Resource permissions",
+      "aiRunLabel": "Allow AI Gateway inference calls (/v1/…)",
+      "aiRunShort": "AI Inference",
+      "gatewayScope": "Gateways:",
+      "allGateways": "All gateways",
+      "levels": {
+        "none": "None",
+        "read": "Read",
+        "write": "Edit"
+      },
+      "resources": {
+        "workers": "Workers & Workflows",
+        "kv": "KV Storage",
+        "d1": "D1 Database",
+        "r2": "R2 Storage & S3",
+        "queues": "Queues",
+        "containers": "Containers",
+        "edge": "Domains, Zones & Edge",
+        "access": "Zero Trust Access",
+        "observability": "Observability & Logs",
+        "ai_gateway": "AI Gateway Admin",
+        "account": "Account & Governance"
+      }
     },
     "expires": "Expires",
     "never": "Never",
@@ -1594,9 +1624,77 @@
     "tabs": {
       "overview": "Overview",
       "keys": "Provider keys (BYOK)",
+      "policies": "Policies",
       "routes": "Dynamic routes",
       "guardrails": "Guardrails & DLP",
       "logs": "Logs & Datasets"
+    },
+    "accessModeLabel": "Selvedge Access mode",
+    "accessAppLabel": "Bound Access application",
+    "accessAutoMatch": "Auto-match by domain",
+    "accessModes": {
+      "disabled": "Disabled (API key only)",
+      "optional": "Hybrid (Access or API key)",
+      "required": "Strict Access required"
+    },
+    "policiesTab": {
+      "title": "AI Gateway Policies (Beta)",
+      "help": "Control which identities can access specific models and cap spending per user, token, or policy.",
+      "kind": "AI Gateway policy",
+      "add": "Add policy",
+      "edit": "Edit policy",
+      "saved": "Policy saved",
+      "deleted": "Policy deleted",
+      "empty": "No policies configured",
+      "emptyHelp": "Without policies, authenticated callers can access all configured models. Add a policy to enforce model access and spend limits.",
+      "enforcingBadge": "Deny-by-default active",
+      "openBadge": "Open (no policies)",
+      "denyByDefaultHint": "When at least one policy is enabled, unmatched requests are blocked with HTTP 403 and spend cap overages return HTTP 429.",
+      "createBaseline": "Create baseline allow policy",
+      "priority": "Priority",
+      "action": "Action",
+      "identities": "Identities",
+      "addIdentity": "Add identity",
+      "everyoneDesc": "Matches every caller (Access users, service tokens, and API tokens)",
+      "models": "Models & providers",
+      "spendLimit": "Spend limit",
+      "spendLimitUsd": "Spend cap (USD)",
+      "unlimitedPlaceholder": "Unlimited",
+      "windowLabel": "Budget window",
+      "scopeLabel": "Budget scope",
+      "namePlaceholder": "e.g. Engineering frontier models",
+      "actions": {
+        "allow": "Allow",
+        "deny": "Deny"
+      },
+      "idTypes": {
+        "everyone": "Everyone",
+        "email": "Email",
+        "email_domain": "Email domain",
+        "group": "IdP group",
+        "api_token": "API Token",
+        "service_token": "Service Token",
+        "metadata": "Metadata"
+      },
+      "idPlaceholders": {
+        "everyone": "",
+        "email": "alice@company.com",
+        "email_domain": "company.com",
+        "group": "engineering",
+        "api_token": "Token ID or name",
+        "service_token": "Service token ID or client_id",
+        "metadata": "team=growth"
+      },
+      "windows": {
+        "hourly": "Hour",
+        "daily": "Day",
+        "weekly": "Week",
+        "monthly": "Month"
+      },
+      "scopes": {
+        "per_identity": "Per identity",
+        "shared": "Shared pool"
+      }
     },
     "kpi": {
       "requests": "Requests",
@@ -1627,7 +1725,7 @@
     "alias": "Alias",
     "baseUrl": "Base URL",
     "baseUrlOptional": "Custom base URL (optional)",
-    "apiKeySecret": "API key / secret",
+    "apiKeySecret": "API key",
     "keySaved": "Provider key saved",
     "keyDeleted": "Provider key deleted",
     "noKeys": "No BYOK provider keys",
@@ -1735,13 +1833,18 @@
     "providerModeBuiltin": "Third-party provider",
     "providerModeCustom": "Custom model API",
     "customSlug": "Custom provider slug",
-    "apiKeyOptional": "API key (optional for custom / keyless endpoints)",
+    "apiKeyOptional": "API key (optional)",
     "extraHeaders": "Custom upstream headers (JSON, optional)",
     "platformSharedTitle": "Platform Wholesale providers (available to this account)",
     "platformSharedHelp": "Managed by platform administrators. Requests automatically fall back to these unless BYOK-only is enabled.",
     "connect": {
       "title": "Connect to {{id}}",
-      "help": "Use the unified /compat Base URL with OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages SDKs — or call any provider natively.",
+      "help": "Use the unified /compat Base URL with standard OpenAI or Anthropic SDKs — just pass your account API token as apiKey.",
+      "apiKeyTitle": "API Key:",
+      "apiKeyHint": "Pass an AI Gateway-scoped token directly as apiKey (Authorization: Bearer or x-api-key) — works with OpenAI / Anthropic SDKs and never grants control-plane access.",
+      "generateKey": "Create AI Gateway key",
+      "keyCreated": "AI Gateway key created",
+      "manageTokens": "API Tokens",
       "hostHint": "Set SELVEDGE_AI_GATEWAY_HOST (or Helm gateway.aiGatewayHost) so the real public domain appears here automatically.",
       "gatewayBaseUrl": "Gateway Base URL",
       "nativeBaseUrl": "Provider Native URL",

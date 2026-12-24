@@ -18,7 +18,7 @@ DEX="slv-dex-$$"
 [ -f "$DASH/dist/index.html" ] || { echo "build the dashboard first: (cd dash && npm run build)" >&2; exit 1; }
 
 export SELVEDGE_BLOB_URL="file://$WORK/blobs"
-export SELVEDGE_MASTER_KEY=$(openssl rand -hex 32)
+export SELVEDGE_MASTER_KEY="${SELVEDGE_MASTER_KEY:-$(openssl rand -hex 32)}"
 export SELVEDGE_INTERNAL_TOKEN=$(openssl rand -hex 16)
 export SELVEDGE_ADMIN_TOKEN=admin-$(openssl rand -hex 8)
 export SELVEDGE_WORKERS_DEV_ZONE=workers.test

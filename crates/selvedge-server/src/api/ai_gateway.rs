@@ -8,8 +8,8 @@ use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use selvedge_store::Principal;
 use selvedge_store::ai_gateway::{
-    AiGatewayInput, AiLogFilter, AiModelPriceInput, AiPlatformProviderInput, AiProviderKeyInput,
-    ApiKeySlotInput,
+    AiGatewayInput, AiGatewayPolicyInput, AiLogFilter, AiModelPriceInput, AiPlatformProviderInput,
+    AiPolicyIdentityRule, AiProviderKeyInput, ApiKeySlotInput,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,6 +46,15 @@ pub fn routes() -> Router<State> {
         .route(
             "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/routes/{name}",
             put(upsert_route_by_name).delete(delete_route),
+        )
+        // Tenant AI Gateway Policies (Beta: identity-aware model access & spend caps)
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/policies",
+            get(list_policies).post(create_policy),
+        )
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/policies/{policy_id}",
+            put(update_policy).delete(delete_policy),
         )
         // Tenant Logs, Feedback (`patchLog`), Analytics & Datasets
         .route(
@@ -123,6 +132,10 @@ fn default_empty_obj() -> Value {
     json!({})
 }
 
+fn default_access_mode() -> String {
+    "disabled".into()
+}
+
 #[derive(Deserialize)]
 struct GatewayBody {
     #[serde(default)]
@@ -149,6 +162,10 @@ struct GatewayBody {
     guardrails_json: Value,
     #[serde(default)]
     otlp_destinations: Vec<String>,
+    #[serde(default = "default_access_mode")]
+    access_mode: String,
+    #[serde(default)]
+    access_app_id: Option<String>,
 }
 
 fn validate_gateway(id_raw: &str, body: GatewayBody) -> ApiResult<AiGatewayInput> {
@@ -166,6 +183,11 @@ fn validate_gateway(id_raw: &str, body: GatewayBody) -> ApiResult<AiGatewayInput
     if !matches!(technique.as_str(), "sliding" | "fixed") {
         return Err(ApiError::bad_request("rate_limit_technique must be `sliding` or `fixed`"));
     }
+    let access_mode = body.access_mode.trim().to_ascii_lowercase();
+    if !matches!(access_mode.as_str(), "disabled" | "optional" | "required") {
+        return Err(ApiError::bad_request("access_mode must be `disabled`, `optional`, or `required`"));
+    }
+    let access_app_id = body.access_app_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     Ok(AiGatewayInput {
         id,
         auth_required: body.auth_required,
@@ -179,6 +201,8 @@ fn validate_gateway(id_raw: &str, body: GatewayBody) -> ApiResult<AiGatewayInput
         rate_limit_technique: technique,
         guardrails_json: body.guardrails_json,
         otlp_destinations: body.otlp_destinations,
+        access_mode,
+        access_app_id,
     })
 }
 
@@ -255,6 +279,120 @@ async fn delete_gateway(
         return Err(ApiError::not_found("AI Gateway not found"));
     }
     Ok(ok(json!({ "id": id })))
+}
+
+// ---- AI Gateway Policies (Beta) ----
+
+fn validate_policy_input(mut body: AiGatewayPolicyInput) -> ApiResult<AiGatewayPolicyInput> {
+    body.name = body.name.trim().to_owned();
+    if body.name.is_empty() || body.name.len() > 128 {
+        return Err(ApiError::bad_request("policy name must be 1..=128 characters"));
+    }
+    body.action = body.action.trim().to_ascii_lowercase();
+    if !matches!(body.action.as_str(), "allow" | "deny") {
+        return Err(ApiError::bad_request("policy action must be `allow` or `deny`"));
+    }
+    body.spend_window = body.spend_window.trim().to_ascii_lowercase();
+    if !matches!(body.spend_window.as_str(), "hourly" | "daily" | "weekly" | "monthly") {
+        return Err(ApiError::bad_request("spend_window must be hourly, daily, weekly, or monthly"));
+    }
+    body.spend_scope = body.spend_scope.trim().to_ascii_lowercase();
+    if !matches!(body.spend_scope.as_str(), "per_identity" | "shared") {
+        return Err(ApiError::bad_request("spend_scope must be `per_identity` or `shared`"));
+    }
+    if let Some(limit) = body.spend_limit_micros
+        && limit < 0
+    {
+        return Err(ApiError::bad_request("spend_limit_micros must be non-negative"));
+    }
+    if body.action == "deny" {
+        body.spend_limit_micros = None;
+    }
+    let mut clean_ids: Vec<AiPolicyIdentityRule> = Vec::new();
+    for mut rule in body.identities {
+        rule.kind = rule.kind.trim().to_ascii_lowercase();
+        rule.value = rule.value.trim().to_owned();
+        if !matches!(
+            rule.kind.as_str(),
+            "everyone" | "email" | "email_domain" | "group" | "api_token" | "service_token" | "metadata"
+        ) {
+            return Err(ApiError::bad_request(format!("unsupported identity matcher `{}`", rule.kind)));
+        }
+        if rule.kind != "everyone" && rule.value.is_empty() {
+            return Err(ApiError::bad_request(format!("identity matcher `{}` requires a value", rule.kind)));
+        }
+        clean_ids.push(rule);
+    }
+    if clean_ids.is_empty() {
+        clean_ids.push(AiPolicyIdentityRule { kind: "everyone".into(), value: String::new() });
+    }
+    body.identities = clean_ids;
+
+    let mut clean_models: Vec<String> = Vec::new();
+    for m in body.models {
+        let t = m.trim().to_owned();
+        if !t.is_empty() && !clean_models.contains(&t) {
+            clean_models.push(t);
+        }
+    }
+    if clean_models.is_empty() {
+        clean_models.push("*".into());
+    }
+    body.models = clean_models;
+    Ok(body)
+}
+
+async fn list_policies(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let list = state.db.list_ai_gateway_policies(account_id.as_str(), &gw_id).await?;
+    Ok(ok(json!(list)))
+}
+
+async fn create_policy(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+    JsonBody(body): JsonBody<AiGatewayPolicyInput>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    if state.db.get_ai_gateway(account_id.as_str(), &gw_id).await?.is_none() {
+        return Err(ApiError::not_found("AI Gateway not found"));
+    }
+    let input = validate_policy_input(body)?;
+    let p = state.db.create_ai_gateway_policy(account_id.as_str(), &gw_id, &input).await?;
+    Ok(ok(json!(p)))
+}
+
+async fn update_policy(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id, policy_id)): Path<(String, String, String)>,
+    JsonBody(body): JsonBody<AiGatewayPolicyInput>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let input = validate_policy_input(body)?;
+    let p = state
+        .db
+        .update_ai_gateway_policy(account_id.as_str(), &gw_id, &policy_id, &input)
+        .await?
+        .ok_or_else(|| ApiError::not_found("AI Gateway policy not found"))?;
+    Ok(ok(json!(p)))
+}
+
+async fn delete_policy(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id, policy_id)): Path<(String, String, String)>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    if !state.db.delete_ai_gateway_policy(account_id.as_str(), &gw_id, &policy_id).await? {
+        return Err(ApiError::not_found("AI Gateway policy not found"));
+    }
+    Ok(ok(json!({ "id": policy_id })))
 }
 
 // ---- BYOK Provider Keys ----

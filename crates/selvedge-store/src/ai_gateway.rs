@@ -51,8 +51,18 @@ pub struct AiGateway {
     pub rate_limit_technique: String,
     pub guardrails_json: Value,
     pub otlp_destinations: Vec<String>,
+    /// Selvedge Access integration mode: `"disabled"` | `"optional"` (hybrid) | `"required"`.
+    #[serde(default = "default_access_mode")]
+    pub access_mode: String,
+    /// Optional bound Selvedge Access application ID for this gateway.
+    #[serde(default)]
+    pub access_app_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_access_mode() -> String {
+    "disabled".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +79,89 @@ pub struct AiGatewayInput {
     pub rate_limit_technique: String,
     pub guardrails_json: Value,
     pub otlp_destinations: Vec<String>,
+    #[serde(default = "default_access_mode")]
+    pub access_mode: String,
+    #[serde(default)]
+    pub access_app_id: Option<String>,
+}
+
+/// One identity matcher inside an AI Gateway Policy rule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiPolicyIdentityRule {
+    /// `"everyone"` | `"email"` | `"email_domain"` | `"group"` | `"api_token"` | `"service_token"` | `"metadata"`
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiGatewayPolicy {
+    pub id: String,
+    pub account_id: String,
+    pub gateway_id: String,
+    pub name: String,
+    pub priority: i32,
+    /// `"allow"` | `"deny"`
+    pub action: String,
+    pub enabled: bool,
+    pub identities: Vec<AiPolicyIdentityRule>,
+    pub models: Vec<String>,
+    pub spend_limit_micros: Option<i64>,
+    /// `"hourly"` | `"daily"` | `"weekly"` | `"monthly"`
+    pub spend_window: String,
+    /// `"per_identity"` | `"shared"`
+    pub spend_scope: String,
+    /// Aggregated spend in the active window (populated by control-plane list).
+    #[serde(default)]
+    pub current_spent_micros: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AiGatewayPolicyInput {
+    pub name: String,
+    #[serde(default = "default_policy_priority")]
+    pub priority: i32,
+    #[serde(default = "default_policy_action")]
+    pub action: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub identities: Vec<AiPolicyIdentityRule>,
+    #[serde(default = "default_policy_models")]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub spend_limit_micros: Option<i64>,
+    #[serde(default = "default_spend_window")]
+    pub spend_window: String,
+    #[serde(default = "default_spend_scope")]
+    pub spend_scope: String,
+}
+
+fn default_policy_priority() -> i32 {
+    100
+}
+fn default_policy_action() -> String {
+    "allow".into()
+}
+fn default_policy_models() -> Vec<String> {
+    vec!["*".into()]
+}
+fn default_spend_window() -> String {
+    "daily".into()
+}
+fn default_spend_scope() -> String {
+    "per_identity".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiPolicySpendEntry {
+    pub policy_id: String,
+    pub bucket: String,
+    pub identity_key: String,
+    pub spent_micros: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -536,6 +629,19 @@ pub struct GatewayPlatformProvider {
     pub allowed_accounts: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayTokenEntry {
+    #[serde(default)]
+    pub token_id: String,
+    #[serde(default)]
+    pub token_name: String,
+    pub token_sha256: String,
+    pub account_id: Option<String>,
+    /// Empty means all gateways in the account; non-empty restricts inference to listed gateway IDs.
+    #[serde(default)]
+    pub ai_gateway_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GatewayAiSnapshot {
     pub gateways: Vec<AiGateway>,
@@ -544,9 +650,15 @@ pub struct GatewayAiSnapshot {
     pub credits: Vec<AiAccountCredits>,
     pub prices: Vec<AiModelPrice>,
     pub routes: Vec<AiDynamicRoute>,
-    /// Valid API token hashes per account (`sha256 -> Option<account_id>` where `None` = admin)
-    /// so `cf-aig-authorization: Bearer <token>` authenticates in-memory with zero DB round-trips.
-    pub token_hashes: Vec<(String, Option<String>)>,
+    /// Enabled AI Gateway Policies sorted by `(priority ASC, created_at ASC)`.
+    #[serde(default)]
+    pub policies: Vec<AiGatewayPolicy>,
+    /// Active-window spend totals for policies with `spend_limit_micros`.
+    #[serde(default)]
+    pub policy_spend: Vec<AiPolicySpendEntry>,
+    /// Valid API token hashes authorized for AI Gateway inference (`account_id = None` for admin)
+    /// so data-plane requests authenticate in-memory with zero DB round-trips.
+    pub token_hashes: Vec<GatewayTokenEntry>,
 }
 
 // ---- Row Decoders ----
@@ -577,8 +689,42 @@ fn row_to_gateway(r: &tokio_postgres::Row) -> AiGateway {
         rate_limit_technique: r.get(10),
         guardrails_json: r.get(11),
         otlp_destinations: otlp,
+        access_mode: r.get(15),
+        access_app_id: r.get(16),
         created_at: rfc3339(created),
         updated_at: rfc3339(updated),
+    }
+}
+
+fn row_to_policy(r: &tokio_postgres::Row, current_spent_micros: i64) -> AiGatewayPolicy {
+    let created: SystemTime = r.get(12);
+    let updated: SystemTime = r.get(13);
+    AiGatewayPolicy {
+        id: r.get(0),
+        account_id: r.get(1),
+        gateway_id: r.get(2),
+        name: r.get(3),
+        priority: r.get(4),
+        action: r.get(5),
+        enabled: r.get(6),
+        identities: serde_json::from_value(r.get(7)).unwrap_or_default(),
+        models: serde_json::from_value(r.get(8)).unwrap_or_default(),
+        spend_limit_micros: r.get(9),
+        spend_window: r.get(10),
+        spend_scope: r.get(11),
+        current_spent_micros,
+        created_at: rfc3339(created),
+        updated_at: rfc3339(updated),
+    }
+}
+
+pub fn policy_spend_bucket(window: &str) -> String {
+    let now = chrono::Utc::now();
+    match window {
+        "hourly" => now.format("%Y-%m-%dT%H").to_string(),
+        "weekly" => now.format("%G-W%V").to_string(),
+        "monthly" => now.format("%Y-%m").to_string(),
+        _ => now.format("%Y-%m-%d").to_string(),
     }
 }
 
@@ -765,7 +911,8 @@ impl Db {
             .query(
                 "SELECT id, account_id, auth_required, byok_only, collect_logs, log_retention_days,
                         cache_enabled, cache_ttl_secs, rate_limit_rpm, rate_limit_tpm,
-                        rate_limit_technique, guardrails_json, otlp_destinations, created_at, updated_at
+                        rate_limit_technique, guardrails_json, otlp_destinations, created_at, updated_at,
+                        access_mode, access_app_id
                  FROM ai_gateways WHERE account_id = $1 ORDER BY created_at DESC",
                 &[&account_id],
             )
@@ -779,7 +926,8 @@ impl Db {
             .query_opt(
                 "SELECT id, account_id, auth_required, byok_only, collect_logs, log_retention_days,
                         cache_enabled, cache_ttl_secs, rate_limit_rpm, rate_limit_tpm,
-                        rate_limit_technique, guardrails_json, otlp_destinations, created_at, updated_at
+                        rate_limit_technique, guardrails_json, otlp_destinations, created_at, updated_at,
+                        access_mode, access_app_id
                  FROM ai_gateways WHERE account_id = $1 AND id = $2",
                 &[&account_id, &id],
             )
@@ -795,11 +943,12 @@ impl Db {
                 "INSERT INTO ai_gateways (
                     id, account_id, auth_required, byok_only, collect_logs, log_retention_days,
                     cache_enabled, cache_ttl_secs, rate_limit_rpm, rate_limit_tpm,
-                    rate_limit_technique, guardrails_json, otlp_destinations
-                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                    rate_limit_technique, guardrails_json, otlp_destinations, access_mode, access_app_id
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
                  RETURNING id, account_id, auth_required, byok_only, collect_logs, log_retention_days,
                            cache_enabled, cache_ttl_secs, rate_limit_rpm, rate_limit_tpm,
-                           rate_limit_technique, guardrails_json, otlp_destinations, created_at, updated_at",
+                           rate_limit_technique, guardrails_json, otlp_destinations, created_at, updated_at,
+                           access_mode, access_app_id",
                 &[
                     &input.id,
                     &account_id,
@@ -814,6 +963,8 @@ impl Db {
                     &input.rate_limit_technique,
                     &input.guardrails_json,
                     &otlp,
+                    &input.access_mode,
+                    &input.access_app_id,
                 ],
             )
             .await?;
@@ -834,11 +985,12 @@ impl Db {
                     auth_required = $3, byok_only = $4, collect_logs = $5, log_retention_days = $6,
                     cache_enabled = $7, cache_ttl_secs = $8, rate_limit_rpm = $9, rate_limit_tpm = $10,
                     rate_limit_technique = $11, guardrails_json = $12, otlp_destinations = $13,
-                    updated_at = now()
+                    access_mode = $14, access_app_id = $15, updated_at = now()
                  WHERE account_id = $1 AND id = $2
                  RETURNING id, account_id, auth_required, byok_only, collect_logs, log_retention_days,
                            cache_enabled, cache_ttl_secs, rate_limit_rpm, rate_limit_tpm,
-                           rate_limit_technique, guardrails_json, otlp_destinations, created_at, updated_at",
+                           rate_limit_technique, guardrails_json, otlp_destinations, created_at, updated_at,
+                           access_mode, access_app_id",
                 &[
                     &account_id,
                     &id,
@@ -853,10 +1005,169 @@ impl Db {
                     &input.rate_limit_technique,
                     &input.guardrails_json,
                     &otlp,
+                    &input.access_mode,
+                    &input.access_app_id,
                 ],
             )
             .await?;
         Ok(row.as_ref().map(row_to_gateway))
+    }
+
+    // ---- AI Gateway Policies (Beta) ----
+
+    pub async fn list_ai_gateway_policies(
+        &self,
+        account_id: &str,
+        gateway_id: &str,
+    ) -> Result<Vec<AiGatewayPolicy>> {
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                "SELECT id, account_id, gateway_id, name, priority, action, enabled,
+                        identities_json, models_json, spend_limit_micros, spend_window, spend_scope,
+                        created_at, updated_at
+                 FROM ai_gateway_policies
+                 WHERE account_id = $1 AND gateway_id = $2
+                 ORDER BY priority ASC, created_at ASC",
+                &[&account_id, &gateway_id],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let pid: String = r.get(0);
+            let win: String = r.get(10);
+            let bucket = policy_spend_bucket(&win);
+            let spent: i64 = c
+                .query_one(
+                    "SELECT COALESCE(SUM(spent_micros), 0)::bigint FROM ai_policy_spend
+                     WHERE policy_id = $1 AND bucket = $2",
+                    &[&pid, &bucket],
+                )
+                .await?
+                .get(0);
+            out.push(row_to_policy(r, spent));
+        }
+        Ok(out)
+    }
+
+    pub async fn create_ai_gateway_policy(
+        &self,
+        account_id: &str,
+        gateway_id: &str,
+        input: &AiGatewayPolicyInput,
+    ) -> Result<AiGatewayPolicy> {
+        let c = self.client().await?;
+        let id = HexId::random().to_string();
+        let ids_json = serde_json::to_value(&input.identities)?;
+        let models_json = serde_json::to_value(&input.models)?;
+        let row = c
+            .query_one(
+                "INSERT INTO ai_gateway_policies (
+                    id, account_id, gateway_id, name, priority, action, enabled,
+                    identities_json, models_json, spend_limit_micros, spend_window, spend_scope
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                 RETURNING id, account_id, gateway_id, name, priority, action, enabled,
+                           identities_json, models_json, spend_limit_micros, spend_window, spend_scope,
+                           created_at, updated_at",
+                &[
+                    &id,
+                    &account_id,
+                    &gateway_id,
+                    &input.name,
+                    &input.priority,
+                    &input.action,
+                    &input.enabled,
+                    &ids_json,
+                    &models_json,
+                    &input.spend_limit_micros,
+                    &input.spend_window,
+                    &input.spend_scope,
+                ],
+            )
+            .await?;
+        Ok(row_to_policy(&row, 0))
+    }
+
+    pub async fn update_ai_gateway_policy(
+        &self,
+        account_id: &str,
+        gateway_id: &str,
+        policy_id: &str,
+        input: &AiGatewayPolicyInput,
+    ) -> Result<Option<AiGatewayPolicy>> {
+        let c = self.client().await?;
+        let ids_json = serde_json::to_value(&input.identities)?;
+        let models_json = serde_json::to_value(&input.models)?;
+        let row = c
+            .query_opt(
+                "UPDATE ai_gateway_policies SET
+                    name = $4, priority = $5, action = $6, enabled = $7,
+                    identities_json = $8, models_json = $9, spend_limit_micros = $10,
+                    spend_window = $11, spend_scope = $12, updated_at = now()
+                 WHERE account_id = $1 AND gateway_id = $2 AND id = $3
+                 RETURNING id, account_id, gateway_id, name, priority, action, enabled,
+                           identities_json, models_json, spend_limit_micros, spend_window, spend_scope,
+                           created_at, updated_at",
+                &[
+                    &account_id,
+                    &gateway_id,
+                    &policy_id,
+                    &input.name,
+                    &input.priority,
+                    &input.action,
+                    &input.enabled,
+                    &ids_json,
+                    &models_json,
+                    &input.spend_limit_micros,
+                    &input.spend_window,
+                    &input.spend_scope,
+                ],
+            )
+            .await?;
+        Ok(row.as_ref().map(|r| row_to_policy(r, 0)))
+    }
+
+    pub async fn delete_ai_gateway_policy(
+        &self,
+        account_id: &str,
+        gateway_id: &str,
+        policy_id: &str,
+    ) -> Result<bool> {
+        let n = self
+            .client()
+            .await?
+            .execute(
+                "DELETE FROM ai_gateway_policies WHERE account_id = $1 AND gateway_id = $2 AND id = $3",
+                &[&account_id, &gateway_id, &policy_id],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    pub async fn flush_ai_policy_spend(&self, entries: &[AiPolicySpendEntry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.client().await?;
+        let tx = c.transaction().await?;
+        for e in entries {
+            if e.spent_micros <= 0 {
+                continue;
+            }
+            let _ = tx
+                .execute(
+                    "INSERT INTO ai_policy_spend (policy_id, bucket, identity_key, spent_micros, updated_at)
+                     SELECT $1, $2, $3, $4, now()
+                     WHERE EXISTS (SELECT 1 FROM ai_gateway_policies WHERE id = $1)
+                     ON CONFLICT (policy_id, bucket, identity_key) DO UPDATE SET
+                         spent_micros = ai_policy_spend.spent_micros + EXCLUDED.spent_micros,
+                         updated_at = now()",
+                    &[&e.policy_id, &e.bucket, &e.identity_key, &e.spent_micros],
+                )
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn delete_ai_gateway(&self, account_id: &str, id: &str) -> Result<bool> {
@@ -2004,7 +2315,8 @@ impl Db {
             .query(
                 "SELECT id, account_id, auth_required, byok_only, collect_logs, log_retention_days,
                         cache_enabled, cache_ttl_secs, rate_limit_rpm, rate_limit_tpm,
-                        rate_limit_technique, guardrails_json, otlp_destinations, created_at, updated_at
+                        rate_limit_technique, guardrails_json, otlp_destinations, created_at, updated_at,
+                        access_mode, access_app_id
                  FROM ai_gateways",
                 &[],
             )
@@ -2107,14 +2419,75 @@ impl Db {
             .await?;
         let routes = route_rows.iter().map(row_to_route).collect();
 
+        let policy_rows = c
+            .query(
+                "SELECT id, account_id, gateway_id, name, priority, action, enabled,
+                        identities_json, models_json, spend_limit_micros, spend_window, spend_scope,
+                        created_at, updated_at
+                 FROM ai_gateway_policies WHERE enabled = TRUE
+                 ORDER BY priority ASC, created_at ASC",
+                &[],
+            )
+            .await?;
+        let policies: Vec<AiGatewayPolicy> = policy_rows.iter().map(|r| row_to_policy(r, 0)).collect();
+
+        let active_buckets: Vec<String> =
+            ["hourly", "daily", "weekly", "monthly"].iter().map(|w| policy_spend_bucket(w)).collect();
+        let spend_rows = c
+            .query(
+                "SELECT policy_id, bucket, identity_key, spent_micros
+                 FROM ai_policy_spend
+                 WHERE bucket = ANY($1)",
+                &[&active_buckets],
+            )
+            .await?;
+        let policy_spend: Vec<AiPolicySpendEntry> = spend_rows
+            .iter()
+            .map(|r| AiPolicySpendEntry {
+                policy_id: r.get(0),
+                bucket: r.get(1),
+                identity_key: r.get(2),
+                spent_micros: r.get(3),
+            })
+            .collect();
+
         let token_rows = c
             .query(
-                "SELECT token_sha256, account_id FROM api_tokens
+                "SELECT id, name, token_sha256, account_id, scope, permissions_json FROM api_tokens
                  WHERE expires_at IS NULL OR expires_at > now()",
                 &[],
             )
             .await?;
-        let token_hashes = token_rows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
+        let mut token_hashes = Vec::with_capacity(token_rows.len());
+        for r in token_rows {
+            let token_id: String = r.get(0);
+            let token_name: String = r.get(1);
+            let token_sha256: String = r.get(2);
+            let account_id: Option<String> = r.get(3);
+            if account_id.is_none() {
+                token_hashes.push(GatewayTokenEntry {
+                    token_id,
+                    token_name,
+                    token_sha256,
+                    account_id: None,
+                    ai_gateway_ids: Vec::new(),
+                });
+                continue;
+            }
+            let scope_str: String = r.get(4);
+            let perms_raw: Option<Value> = r.get(5);
+            let scope = crate::governance::TokenScope::parse(&scope_str).unwrap_or_default();
+            let perms = crate::governance::TokenPermissions::from_db_json(scope, perms_raw);
+            if perms.ai_gateway_run {
+                token_hashes.push(GatewayTokenEntry {
+                    token_id,
+                    token_name,
+                    token_sha256,
+                    account_id,
+                    ai_gateway_ids: perms.ai_gateway_ids,
+                });
+            }
+        }
 
         Ok(GatewayAiSnapshot {
             gateways,
@@ -2123,6 +2496,8 @@ impl Db {
             credits,
             prices,
             routes,
+            policies,
+            policy_spend,
             token_hashes,
         })
     }

@@ -7,7 +7,7 @@ use anyhow::Result;
 use selvedge_core::{AccountId, HexId};
 
 use crate::Db;
-use crate::governance::{AccountRole, TokenScope};
+use crate::governance::{AccountRole, TokenPermissions, TokenScope};
 use crate::repo::{Principal, rfc3339};
 
 /// Someone who logged in through the OpenID Connect provider, known by the
@@ -41,6 +41,7 @@ pub struct TokenInfo {
     pub id: String,
     pub name: String,
     pub scope: TokenScope,
+    pub permissions: TokenPermissions,
     pub expires_at: Option<String>,
     pub last_used_at: Option<String>,
     pub created_on: String,
@@ -341,7 +342,7 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "SELECT t.id, t.name, t.scope, t.expires_at, t.last_used_at, t.created_at, {USER_COLUMNS},
+                    "SELECT t.id, t.name, t.scope, t.permissions_json, t.expires_at, t.last_used_at, t.created_at, {USER_COLUMNS},
                        u.admin OR a.oidc_group = ANY(u.groups)
                          OR EXISTS (SELECT 1 FROM account_members m
                                     WHERE m.account_id = t.account_id AND m.user_id = u.id)
@@ -356,17 +357,20 @@ impl Db {
         Ok(rows
             .iter()
             .map(|r| {
-                let created_by = opt_user(r, 6);
+                let scope = TokenScope::parse(&r.get::<_, String>(2)).unwrap_or_default();
+                let permissions = TokenPermissions::from_db_json(scope, r.get(3));
+                let created_by = opt_user(r, 7);
                 TokenInfo {
                     id: r.get(0),
                     name: r.get(1),
-                    scope: TokenScope::parse(&r.get::<_, String>(2)).unwrap_or_default(),
-                    expires_at: r.get::<_, Option<SystemTime>>(3).map(rfc3339),
-                    last_used_at: r.get::<_, Option<SystemTime>>(4).map(rfc3339),
-                    created_on: rfc3339(r.get(5)),
+                    scope,
+                    permissions,
+                    expires_at: r.get::<_, Option<SystemTime>>(4).map(rfc3339),
+                    last_used_at: r.get::<_, Option<SystemTime>>(5).map(rfc3339),
+                    created_on: rfc3339(r.get(6)),
                     creator_is_member: created_by
                         .as_ref()
-                        .map(|_| r.get::<_, Option<bool>>(13) == Some(true)),
+                        .map(|_| r.get::<_, Option<bool>>(14) == Some(true)),
                     created_by,
                 }
             })
@@ -413,7 +417,7 @@ impl Db {
         let Some(row) = client
             .query_opt(
                 &format!(
-                    "SELECT s.last_seen_at < now() - interval '1 minute', t.id, t.name, t.account_id, t.scope, {USER_COLUMNS}
+                    "SELECT s.last_seen_at < now() - interval '1 minute', t.id, t.name, t.account_id, t.scope, t.permissions_json, {USER_COLUMNS}
                      FROM dash_sessions s
                        LEFT JOIN users u ON u.id = s.user_id
                        LEFT JOIN api_tokens t ON t.token_sha256 = s.token_sha256
@@ -433,7 +437,7 @@ impl Db {
                 .execute("UPDATE dash_sessions SET last_seen_at = now() WHERE id_sha256 = $1", &[&id])
                 .await?;
         }
-        Ok(Some(match opt_user(&row, 5) {
+        Ok(Some(match opt_user(&row, 6) {
             Some(user) => SessionOwner::User(user),
             None => {
                 let scope = row
@@ -441,12 +445,13 @@ impl Db {
                     .as_deref()
                     .and_then(TokenScope::parse)
                     .unwrap_or_default();
+                let permissions = TokenPermissions::from_db_json(scope, row.get(5));
                 SessionOwner::Token {
                     id: row.get(1),
                     name: row.get(2),
                     principal: match row.get::<_, Option<String>>(3) {
                         None => Principal::Admin,
-                        Some(a) => Principal::Account { id: a.parse()?, scope },
+                        Some(a) => Principal::Account { id: a.parse()?, scope, permissions },
                     },
                 }
             }

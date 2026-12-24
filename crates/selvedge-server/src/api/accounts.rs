@@ -144,6 +144,8 @@ struct CreateToken {
     #[serde(default)]
     scope: Option<selvedge_store::TokenScope>,
     #[serde(default)]
+    permissions: Option<selvedge_store::TokenPermissions>,
+    #[serde(default)]
     expires_in_days: Option<u32>,
 }
 
@@ -216,12 +218,33 @@ async fn create_token(
     if !caller.0.may_write(&id) {
         return Err(ApiError::forbidden());
     }
-    let scope = body.scope.unwrap_or_default();
-    if scope == selvedge_store::TokenScope::Full && !caller.0.may_manage_account(&id) {
+    let (scope, perms) = match body.permissions {
+        Some(mut p) => {
+            p.normalize();
+            if p.is_empty() {
+                return Err(ApiError::bad_request(
+                    "Token must grant at least one resource permission or AI Gateway inference access",
+                ));
+            }
+            let inferred = p.infer_scope();
+            (inferred, p)
+        }
+        None => {
+            let s = body.scope.unwrap_or_default();
+            let p = selvedge_store::TokenPermissions::from_legacy_scope(s);
+            if p.is_empty() {
+                return Err(ApiError::bad_request(
+                    "Custom scope requires an explicit non-empty `permissions` object",
+                ));
+            }
+            (s, p)
+        }
+    };
+    if perms.requires_owner() && !caller.0.may_manage_account(&id) {
         return Err(ApiError::new(
             http::StatusCode::FORBIDDEN,
             10044,
-            "Only account owners and platform admins may create full-scope tokens",
+            "Only account owners and platform admins may create tokens with account-management write access",
         ));
     }
     if let Some(days) = body.expires_in_days
@@ -234,13 +257,16 @@ async fn create_token(
         return Err(ApiError::bad_request("token name must be 1-255 characters"));
     }
     let creator = super::dash_user(&ext).map(|u| u.id.as_str());
-    let (token_id, token, expires_at) =
-        state.db.create_token_scoped(Some(&id), name, creator, scope, body.expires_in_days).await?;
+    let (token_id, token, expires_at) = state
+        .db
+        .create_token_scoped(Some(&id), name, creator, scope, Some(&perms), body.expires_in_days)
+        .await?;
     // R2's S3 API: access key id = the token's id, secret = SHA-256 of its value.
     Ok(ok(json!({
         "id": token_id,
         "name": name,
         "scope": scope,
+        "permissions": perms,
         "expires_at": expires_at,
         "value": token,
         "s3": { "access_key_id": token_id, "secret_access_key": selvedge_core::sha256_hex(token.as_bytes()) },

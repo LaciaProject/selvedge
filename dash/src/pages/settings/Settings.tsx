@@ -16,10 +16,26 @@ import { AuditLogSection } from "../../components/AuditLogSection";
 import { ConfirmDelete, FormDialog } from "../../components/dialogs";
 import { UrlTabs } from "../../components/TabbedPage";
 import { WorkersTlsBadge } from "../../components/TlsStatus";
+import {
+  isPermissionsEmpty,
+  presetPermissions,
+  summarizeTokenPermissions,
+  TokenPermissionEditor,
+} from "../../components/TokenPermissionEditor";
 import { Async, EmptyState, Page, SearchField, Section, Time } from "../../components/ui";
 import { useAccount, useAccountApi, useAccountQuery, useChange } from "../../lib/hooks";
 import { meQuery, queryClient } from "../../lib/session";
-import type { Account, AccountRole, Member, NewToken, Token, TokenScope, User } from "../../lib/types";
+import type {
+  Account,
+  AccountRole,
+  AiGateway,
+  Member,
+  NewToken,
+  Token,
+  TokenPermissions,
+  TokenScope,
+  User,
+} from "../../lib/types";
 
 export function Settings() {
   const { t } = useTranslation();
@@ -175,8 +191,9 @@ function roleVariant(role: AccountRole): "info" | "neutral" | "warning" {
   return "neutral";
 }
 
-function scopeVariant(scope: TokenScope): "info" | "neutral" | "warning" {
+function scopeVariant(scope: TokenScope): "info" | "neutral" | "warning" | "success" {
   if (scope === "full") return "info";
+  if (scope === "ai_gateway") return "success";
   if (scope === "read") return "warning";
   return "neutral";
 }
@@ -472,14 +489,32 @@ function TokenList({ canCreateFull }: { canCreateFull: boolean }) {
             <div className="flex flex-col gap-3 pt-2">
               <span>{t("settings.tokenOnce")}</span>
               <ClipboardText text={created.value} size="base" />
-              <span>{t("settings.wranglerSetup")}</span>
-              <Code
-                lang="bash"
-                code={`export CLOUDFLARE_API_BASE_URL=<API URL>/client/v4\nexport CLOUDFLARE_API_TOKEN=${created.value}\nexport CLOUDFLARE_ACCOUNT_ID=${account}`}
-              />
-              <span>{t("settings.s3Keys")}</span>
-              <ClipboardText text={created.s3.access_key_id} size="sm" />
-              <ClipboardText text={created.s3.secret_access_key} size="sm" masked />
+              {created.scope === "ai_gateway" ? (
+                <span className="text-xs text-kumo-subtle">{t("settings.aiGatewayTokenHint")}</span>
+              ) : (
+                <>
+                  {(!created.permissions ||
+                    created.permissions.workers !== "none" ||
+                    created.permissions.kv !== "none" ||
+                    created.permissions.d1 !== "none" ||
+                    created.permissions.queues !== "none") && (
+                    <>
+                      <span>{t("settings.wranglerSetup")}</span>
+                      <Code
+                        lang="bash"
+                        code={`export CLOUDFLARE_API_BASE_URL=<API URL>/client/v4\nexport CLOUDFLARE_API_TOKEN=${created.value}\nexport CLOUDFLARE_ACCOUNT_ID=${account}`}
+                      />
+                    </>
+                  )}
+                  {(!created.permissions || created.permissions.r2 !== "none") && (
+                    <>
+                      <span>{t("settings.s3Keys")}</span>
+                      <ClipboardText text={created.s3.access_key_id} size="sm" />
+                      <ClipboardText text={created.s3.secret_access_key} size="sm" masked />
+                    </>
+                  )}
+                </>
+              )}
             </div>
           }
           action={
@@ -496,8 +531,8 @@ function TokenList({ canCreateFull }: { canCreateFull: boolean }) {
         toolbar={
           (tokens.data?.length ?? 0) > 0 ? (
             <div className="flex w-full flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1">
-                {(["all", "full", "deploy", "read"] as const).map((sc) => (
+              <div className="flex flex-wrap items-center gap-1">
+                {(["all", "full", "deploy", "read", "ai_gateway", "custom"] as const).map((sc) => (
                   <Button
                     key={sc}
                     size="sm"
@@ -549,7 +584,31 @@ function TokenList({ canCreateFull }: { canCreateFull: boolean }) {
                     <Table.Row key={tk.id}>
                       <Table.Cell>{tk.name}</Table.Cell>
                       <Table.Cell>
-                        <Badge variant={scopeVariant(tk.scope)}>{t(`governance.scopes.${tk.scope}`)}</Badge>
+                        <div className="flex flex-col gap-1">
+                          <div>
+                            <Badge variant={scopeVariant(tk.scope)}>{t(`governance.scopes.${tk.scope}`)}</Badge>
+                          </div>
+                          {(tk.scope === "custom" ||
+                            (tk.scope === "ai_gateway" && (tk.permissions?.ai_gateway_ids.length ?? 0) > 0)) && (
+                            <div className="flex flex-wrap gap-1">
+                              {summarizeTokenPermissions(tk.permissions, t)
+                                .slice(0, 4)
+                                .map((lbl) => (
+                                  <span
+                                    key={lbl}
+                                    className="rounded border border-kumo-hairline bg-kumo-canvas px-1.5 py-0.5 text-[11px] text-kumo-subtle"
+                                  >
+                                    {lbl}
+                                  </span>
+                                ))}
+                              {summarizeTokenPermissions(tk.permissions, t).length > 4 && (
+                                <span className="px-1 py-0.5 text-[11px] text-kumo-subtle">
+                                  {`+${summarizeTokenPermissions(tk.permissions, t).length - 4}`}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </Table.Cell>
                       <Table.Cell>
                         <span className="flex flex-wrap items-center gap-2">
@@ -603,9 +662,12 @@ function CreateToken(props: {
 }) {
   const { t } = useTranslation();
   const { call } = useAccountApi();
-  const defaultScope: TokenScope = props.canCreateFull ? "full" : "deploy";
+  const gatewaysQuery = useAccountQuery<AiGateway[]>(["ai-gateways"], "/ai-gateway/gateways", {
+    enabled: props.open,
+  });
+  const initialPerms = (): TokenPermissions => presetPermissions("deploy");
   const [name, setName] = useState("");
-  const [scope, setScope] = useState<TokenScope>(defaultScope);
+  const [permissions, setPermissions] = useState<TokenPermissions>(initialPerms);
   const [expiry, setExpiry] = useState<string>("never");
   const create = useChange(
     () =>
@@ -613,7 +675,7 @@ function CreateToken(props: {
         method: "POST",
         json: {
           name: name.trim(),
-          scope,
+          permissions,
           ...(expiry !== "never" ? { expires_in_days: Number.parseInt(expiry, 10) } : {}),
         },
       }),
@@ -622,57 +684,58 @@ function CreateToken(props: {
       silentError: true,
     },
   );
-  const availableScopes: TokenScope[] = props.canCreateFull ? ["full", "deploy", "read"] : ["deploy", "read"];
-  const scopeItems = Object.fromEntries(availableScopes.map((s) => [s, t(`governance.scopes.${s}`)]));
   const expiryKeys = ["never", "7", "30", "90", "365"] as const;
   const expiryItems = Object.fromEntries(expiryKeys.map((k) => [k, t(`governance.expiryOptions.${k}`)]));
+  const gatewayIds = (gatewaysQuery.data ?? []).map((g) => g.id);
   return (
     <FormDialog
       open={props.open}
+      size="lg"
       onOpenChange={(o) => {
         props.onOpenChange(o);
         if (!o) {
           setName("");
-          setScope(defaultScope);
+          setPermissions(initialPerms());
           setExpiry("never");
         }
       }}
       title={t("settings.createToken")}
       description={t("settings.createTokenHelp")}
       submitLabel={t("common.create")}
-      disabled={!name.trim()}
+      disabled={!name.trim() || isPermissionsEmpty(permissions)}
       onSubmit={async () => {
         props.onCreated(await create.mutateAsync());
       }}
     >
-      <Input label={t("common.name")} placeholder={t("settings.tokenNameHint")} value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" />
-      <Select
-        label={t("governance.scope")}
-        hideLabel={false}
-        description={t("governance.scopeHelp")}
-        value={scope}
-        onValueChange={(v) => setScope(v as TokenScope)}
-        items={scopeItems}
-      >
-        {availableScopes.map((s) => (
-          <Select.Option key={s} value={s}>
-            {t(`governance.scopes.${s}`)}
-          </Select.Option>
-        ))}
-      </Select>
-      <Select
-        label={t("governance.expires")}
-        hideLabel={false}
-        value={expiry}
-        onValueChange={(v) => setExpiry(String(v))}
-        items={expiryItems}
-      >
-        {expiryKeys.map((k) => (
-          <Select.Option key={k} value={k}>
-            {t(`governance.expiryOptions.${k}`)}
-          </Select.Option>
-        ))}
-      </Select>
+      <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
+        <Input
+          label={t("common.name")}
+          placeholder={t("settings.tokenNameHint")}
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          autoComplete="off"
+        />
+        <Select
+          label={t("governance.expires")}
+          hideLabel={false}
+          className="w-full"
+          value={expiry}
+          onValueChange={(v) => setExpiry(String(v))}
+          items={expiryItems}
+        >
+          {expiryKeys.map((k) => (
+            <Select.Option key={k} value={k}>
+              {t(`governance.expiryOptions.${k}`)}
+            </Select.Option>
+          ))}
+        </Select>
+      </div>
+      <TokenPermissionEditor
+        value={permissions}
+        onChange={setPermissions}
+        canCreateFull={props.canCreateFull}
+        gateways={gatewayIds}
+      />
     </FormDialog>
   );
 }

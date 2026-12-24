@@ -406,92 +406,96 @@ function PlatformProviderDialog({
     >
       <div className="flex flex-col gap-4">
         {!initial && (
-          <div className="flex flex-col gap-2">
-            <div className="inline-grid w-fit grid-cols-2 gap-1 rounded-lg border border-kumo-line bg-kumo-canvas p-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode("builtin");
-                  setApiProtocol(defaultProtocolForProvider(builtinProvider));
-                }}
-                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                  mode === "builtin"
-                    ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
-                    : "text-kumo-subtle hover:text-kumo-default"
-                }`}
-              >
-                {t("ai.providerModeBuiltin")}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode("custom");
-                  setAllowPrivate(true);
-                  if (baseUrl === "https://api.openai.com/v1") setBaseUrl("");
-                  if (displayName === "OpenAI Wholesale") setDisplayName("");
-                }}
-                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                  mode === "custom"
-                    ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
-                    : "text-kumo-subtle hover:text-kumo-default"
-                }`}
-              >
-                {t("ai.providerModeCustom")}
-              </button>
-            </div>
-            <p className="text-xs leading-relaxed text-kumo-subtle">
-              {mode === "custom" ? t("ai.customProviderHelp") : t("ai.admin.providersHelp")}
-            </p>
+          <div className="inline-grid w-fit grid-cols-2 gap-1 rounded-lg border border-kumo-line bg-kumo-canvas p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setMode("builtin");
+                setApiProtocol(defaultProtocolForProvider(builtinProvider));
+              }}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                mode === "builtin"
+                  ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
+                  : "text-kumo-subtle hover:text-kumo-default"
+              }`}
+            >
+              {t("ai.providerModeBuiltin")}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode("custom");
+                setAllowPrivate(true);
+                if (baseUrl === "https://api.openai.com/v1") setBaseUrl("");
+                if (displayName === "OpenAI Wholesale") setDisplayName("");
+              }}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                mode === "custom"
+                  ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
+                  : "text-kumo-subtle hover:text-kumo-default"
+              }`}
+            >
+              {t("ai.providerModeCustom")}
+            </button>
           </div>
         )}
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          {mode === "builtin" ? (
-            <Select
-              label={t("ai.provider")}
-              className="w-full"
-              disabled={Boolean(initial)}
-              value={builtinProvider}
-              onValueChange={(v) => {
-                if (!v) return;
-                const next = String(v);
-                setBuiltinProvider(next);
-                setApiProtocol(defaultProtocolForProvider(next));
-                const found = ADMIN_BUILTIN_PROVIDERS.find((b) => b.id === next);
-                if (found && !initial) {
-                  setBaseUrl(found.defaultUrl);
-                  setDisplayName(`${found.label} Wholesale`);
-                }
-              }}
-              items={Object.fromEntries(ADMIN_BUILTIN_PROVIDERS.map((p) => [p.id, `${p.label} (${p.id})`]))}
-            >
-              {ADMIN_BUILTIN_PROVIDERS.map((p) => (
-                <Select.Option key={p.id} value={p.id}>
-                  {`${p.label} (${p.id})`}
-                </Select.Option>
-              ))}
-            </Select>
-          ) : (
+        <div className="flex flex-col gap-1.5">
+          <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
+            {mode === "builtin" ? (
+              <Select
+                label={t("ai.provider")}
+                className="w-full"
+                disabled={Boolean(initial)}
+                value={builtinProvider}
+                onValueChange={(v) => {
+                  if (!v) return;
+                  const next = String(v);
+                  setBuiltinProvider(next);
+                  setApiProtocol(defaultProtocolForProvider(next));
+                  const found = ADMIN_BUILTIN_PROVIDERS.find((b) => b.id === next);
+                  if (found && !initial) {
+                    setBaseUrl(found.defaultUrl);
+                    setDisplayName(`${found.label} Wholesale`);
+                  }
+                }}
+                items={Object.fromEntries(ADMIN_BUILTIN_PROVIDERS.map((p) => [p.id, `${p.label} (${p.id})`]))}
+              >
+                {ADMIN_BUILTIN_PROVIDERS.map((p) => (
+                  <Select.Option key={p.id} value={p.id}>
+                    {`${p.label} (${p.id})`}
+                  </Select.Option>
+                ))}
+              </Select>
+            ) : (
+              <Input
+                label={t("ai.providerId")}
+                placeholder="acme-gateway"
+                value={customSlug}
+                disabled={Boolean(initial)}
+                onChange={(e) => setCustomSlug(e.target.value)}
+                required
+              />
+            )}
             <Input
-              label={t("ai.providerId")}
-              description={t("ai.providerIdHelp", { id: normalizedSlug ? `custom/${normalizedSlug}` : "custom/<id>" })}
-              placeholder="acme-gateway"
-              value={customSlug}
-              disabled={Boolean(initial)}
-              onChange={(e) => setCustomSlug(e.target.value)}
+              label={t("ai.displayName")}
+              placeholder={t("ai.displayName")}
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
               required
             />
+          </div>
+          {mode === "custom" && (
+            <div className="flex items-center gap-1.5 text-xs text-kumo-subtle">
+              <span>{t("ai.compatModelPrefix")}</span>
+              <code className="rounded bg-kumo-canvas px-1.5 py-0.5 font-mono text-[11px] text-kumo-default">
+                {normalizedSlug ? `custom/${normalizedSlug}/<model>` : "custom/<id>/<model>"}
+              </code>
+            </div>
           )}
-          <Input
-            label={t("ai.displayName")}
-            placeholder={t("ai.displayName")}
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            required
-          />
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
           <Select
             label={t("ai.apiProtocol")}
             className="w-full"

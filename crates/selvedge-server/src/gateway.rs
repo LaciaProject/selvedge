@@ -719,20 +719,42 @@ async fn route(
         cookie_value(req.headers(), "CF_Authorization").or_else(|| header("cf-access-jwt-assertion"));
     let req_host = hostname(&req);
 
-    // Dispatch AI Gateway traffic: either dedicated AI Gateway host (`SELVEDGE_AI_GATEWAY_HOST`)
-    // or internal `env.AI` / `env.AI.gateway(id)` calls from runner agents (RFC 0014).
-    let ai_internal = internal && req.headers().contains_key(crate::ai_gateway::AI_INTERNAL_HEADER);
-    if ai_internal || shared.ai.matches_host(req_host.as_deref()) {
-        return crate::ai_gateway::handle(shared.ai.clone(), &shared.cache, req, ai_internal).await;
-    }
-
-    // Handle built-in `/cdn-cgi/access/*` endpoints on any host protected by Access.
+    // Handle built-in `/cdn-cgi/access/*` endpoints on any host protected by Access
+    // (including AI Gateway hosts with Selvedge Access enabled).
     if direct.is_none()
         && let Some(host) = req_host.as_deref()
         && req.uri().path().starts_with("/cdn-cgi/access/")
         && let Some(resp) = handle_access_builtin(cfg, shared, host, &req)
     {
         return resp;
+    }
+
+    // Dispatch AI Gateway traffic: either dedicated AI Gateway host (`SELVEDGE_AI_GATEWAY_HOST`)
+    // or internal `env.AI` / `env.AI.gateway(id)` calls from runner agents (RFC 0014).
+    let ai_internal = internal && req.headers().contains_key(crate::ai_gateway::AI_INTERNAL_HEADER);
+    if ai_internal || shared.ai.matches_host(req_host.as_deref()) {
+        if !ai_internal {
+            // Strip client-spoofable Access identity headers before entering AI Gateway;
+            // verified identity is computed exclusively from signed JWT / Service Token below.
+            req.headers_mut().remove("cf-access-authenticated-user-email");
+            req.headers_mut().remove("cf-access-jwt-assertion");
+        }
+        let access_ctx = crate::ai_gateway::AiAccessContext {
+            table: shared.access.read().expect("poisoned").clone(),
+            host: req_host.clone(),
+            client_ip: peer.ip(),
+            client_id: access_client_id,
+            client_secret: access_client_secret,
+            jwt_presented: access_jwt_presented,
+        };
+        return crate::ai_gateway::handle(
+            shared.ai.clone(),
+            &shared.cache,
+            req,
+            ai_internal,
+            Some(access_ctx),
+        )
+        .await;
     }
 
     let route = match direct {

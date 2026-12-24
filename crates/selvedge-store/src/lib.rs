@@ -32,7 +32,10 @@ pub mod zones;
 pub use blobs::Blobs;
 pub use containers::{ContainerApp, ContainerAppFields};
 pub use db::Db;
-pub use governance::{AccountRole, AuditEntry, AuditFilter, NewAuditEntry, TokenScope};
+pub use governance::{
+    AccessLevel, AccountRole, AuditEntry, AuditFilter, NewAuditEntry, TokenPermissions, TokenResource,
+    TokenScope,
+};
 pub use repo::{
     Account, D1Info, KvEntry, KvKey, KvNamespace, NewVersion, Principal, Route, ScriptInfo, VerifiedToken,
     VersionInfo,

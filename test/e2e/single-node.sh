@@ -14,7 +14,7 @@ PORT_BASE=${PORT_BASE:-28700}
 API_PORT=$((PORT_BASE + 87)) GATEWAY_PORT=$((PORT_BASE + 80))
 
 export SELVEDGE_BLOB_URL="file://$WORK/blobs"
-export SELVEDGE_MASTER_KEY=$(openssl rand -hex 32)
+export SELVEDGE_MASTER_KEY="${SELVEDGE_MASTER_KEY:-$(openssl rand -hex 32)}"
 export SELVEDGE_INTERNAL_TOKEN=$(openssl rand -hex 16)
 export SELVEDGE_ADMIN_TOKEN=admin-$(openssl rand -hex 8)
 export SELVEDGE_WORKERS_DEV_ZONE=workers.test
@@ -674,6 +674,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
+        if self.headers.get("x-api-key") is not None or not self.headers.get("Authorization", "").startswith("Bearer sk-"):
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"leaked non-upstream auth header"}}')
+            return
         if self.headers.get("Authorization") == "Bearer sk-bad-key":
             self.send_response(401)
             self.send_header("Content-Type", "application/json")
@@ -853,19 +859,77 @@ check "admin discover-models fetches upstream model list" "gpt-4o-mini" "$(admin
   -d "{\"provider\":\"custom/my-llm\",\"base_url\":\"http://127.0.0.1:$MOCK_LLM_PORT/v1\",\"api_protocol\":\"openai-chat\",\"allow_private_network\":true}" | json '["result"]["models"][0]')"
 settle
 
+AIG_ONLY_TOKEN=$(admin -X POST "$API/accounts/$ACCOUNT/selvedge/tokens" \
+  -d '{"name":"aig-only-e2e","permissions":{"ai_gateway_run":true,"ai_gateway_ids":["default"]}}' | json '["result"]["value"]')
+check "ai_gateway-scoped token is refused by control-plane API (403)" "403" "$(curl -s -o /dev/null -w '%{http_code}' \
+  -H "Authorization: Bearer $AIG_ONLY_TOKEN" "$API/accounts/$ACCOUNT/workers/scripts")"
+
+CUSTOM_TOKEN=$(admin -X POST "$API/accounts/$ACCOUNT/selvedge/tokens" \
+  -d '{"name":"kv-read-other-gw","permissions":{"kv":"read","ai_gateway_run":true,"ai_gateway_ids":["other-gw"]}}' | json '["result"]["value"]')
+check "fine-grained custom token can read KV (200)" "200" "$(curl -s -o /dev/null -w '%{http_code}' \
+  -H "Authorization: Bearer $CUSTOM_TOKEN" "$API/accounts/$ACCOUNT/storage/kv/namespaces")"
+check "fine-grained custom token cannot write KV (403)" "403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $CUSTOM_TOKEN" -H "Content-Type: application/json" \
+  -d '{"title":"denied"}' "$API/accounts/$ACCOUNT/storage/kv/namespaces")"
+check "fine-grained custom token cannot read Workers (403)" "403" "$(curl -s -o /dev/null -w '%{http_code}' \
+  -H "Authorization: Bearer $CUSTOM_TOKEN" "$API/accounts/$ACCOUNT/workers/scripts")"
+settle
+
+check "gateway-restricted token for other-gw is refused on default (401)" "401" "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $CUSTOM_TOKEN" \
+  -d '{"model":"custom/my-llm/gpt-4o-mini","messages":[{"role":"user","content":"nope"}]}' \
+  "$AI_URL/compat/chat/completions")"
+
 ANTH_OUT=$(curl -s -X POST \
   -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
-  -H "cf-aig-authorization: Bearer $TOKEN" -H "cf-aig-skip-cache: true" \
+  -H "x-api-key: $AIG_ONLY_TOKEN" -H "cf-aig-skip-cache: true" \
   -d '{"model":"custom/my-llm/gpt-4o-mini","max_tokens":128,"messages":[{"role":"user","content":"anth-hello"}]}' \
   "$AI_URL/compat/messages")
-check "Anthropic Messages compat routes custom/<slug>/<model> and translates response" "yes" "$(printf '%s' "$ANTH_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); txt=(d.get("content") or [{}])[0].get("text",""); print("yes" if d.get("type")=="message" and "mock-reply:anth-hello" in txt else d)')"
+check "Anthropic Messages compat accepts ai_gateway x-api-key token and routes custom/<slug>/<model>" "yes" "$(printf '%s' "$ANTH_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); txt=(d.get("content") or [{}])[0].get("text",""); print("yes" if d.get("type")=="message" and "mock-reply:anth-hello" in txt else d)')"
 
 RESP_OUT=$(curl -s -X POST \
   -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
-  -H "cf-aig-authorization: Bearer $TOKEN" -H "cf-aig-skip-cache: true" \
+  -H "Authorization: Bearer $AIG_ONLY_TOKEN" -H "cf-aig-skip-cache: true" \
   -d '{"model":"custom/my-llm/gpt-4o-mini","input":"resp-hello"}' \
   "$AI_URL/compat/responses")
-check "OpenAI Responses compat routes custom/<slug>/<model>" "yes" "$(printf '%s' "$RESP_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if d.get("object")=="response" and "mock-resp:resp-hello" in d.get("output_text","") else d)')"
+check "OpenAI Responses compat accepts ai_gateway Authorization Bearer token and routes custom/<slug>/<model>" "yes" "$(printf '%s' "$RESP_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if d.get("object")=="response" and "mock-resp:resp-hello" in d.get("output_text","") else d)')"
+
+# Verify AI Gateway x Selvedge Access (hybrid mode) + AI Gateway Policies (Beta: 403 deny + Access Service Token allow).
+AIG_ACCESS_APP=$(auth -X POST "$API/accounts/$ACCOUNT/access/apps" \
+  -d "{\"name\":\"aig-access-e2e\",\"domain\":\"ai.selvedge.test/v1/$ACCOUNT/default\"}" | json '["result"]["id"]')
+AIG_SVC_JSON=$(auth -X POST "$API/accounts/$ACCOUNT/access/service_tokens" \
+  -d '{"name":"aig-svc-e2e"}')
+AIG_SVC_ID=$(printf '%s' "$AIG_SVC_JSON" | json '["result"]["id"]')
+AIG_SVC_CID=$(printf '%s' "$AIG_SVC_JSON" | json '["result"]["client_id"]')
+AIG_SVC_CSEC=$(printf '%s' "$AIG_SVC_JSON" | json '["result"]["client_secret"]')
+auth -X POST "$API/accounts/$ACCOUNT/access/apps/$AIG_ACCESS_APP/policies" \
+  -d "{\"name\":\"allow-aig-svc\",\"decision\":\"non_identity\",\"precedence\":1,\"include\":[{\"service_token\":{\"token_id\":\"$AIG_SVC_ID\"}}]}" > /dev/null
+auth -X PUT "$API/accounts/$ACCOUNT/ai-gateway/gateways/default" \
+  -d "{\"id\":\"default\",\"auth_required\":true,\"collect_logs\":true,\"cache_enabled\":true,\"cache_ttl_secs\":60,\"access_mode\":\"optional\",\"access_app_id\":\"$AIG_ACCESS_APP\",\"guardrails_json\":{\"enabled\":true,\"categories\":{\"secrets\":\"block\",\"pii\":\"redact\"}}}" > /dev/null
+
+# Policy 1 (priority 10): deny custom/my-llm/* for token aig-only-e2e
+POL1=$(auth -X POST "$API/accounts/$ACCOUNT/ai-gateway/gateways/default/policies" \
+  -d '{"name":"deny-bot-custom","priority":10,"action":"deny","identities":[{"type":"api_token","value":"aig-only-e2e"}],"models":["custom/my-llm/*"]}' | json '["result"]["id"]')
+# Policy 2 (priority 20): allow * for the Access Service Token with $5/day spend cap
+POL2=$(auth -X POST "$API/accounts/$ACCOUNT/ai-gateway/gateways/default/policies" \
+  -d "{\"name\":\"allow-access-svc\",\"priority\":20,\"action\":\"allow\",\"identities\":[{\"type\":\"service_token\",\"value\":\"$AIG_SVC_ID\"}],\"models\":[\"*\"],\"spend_limit_micros\":5000000,\"spend_window\":\"daily\",\"spend_scope\":\"per_identity\"}" | json '["result"]["id"]')
+settle
+
+check "AI Gateway Policy blocks denied model for API token (403)" "403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $AIG_ONLY_TOKEN" -H "cf-aig-skip-cache: true" \
+  -d '{"model":"custom/my-llm/gpt-4o-mini","messages":[{"role":"user","content":"blocked"}]}' \
+  "$AI_URL/compat/chat/completions")"
+check "AI Gateway hybrid Access authenticates via Service Token without API key (200)" "200" "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "CF-Access-Client-Id: $AIG_SVC_CID" -H "CF-Access-Client-Secret: $AIG_SVC_CSEC" -H "cf-aig-skip-cache: true" \
+  -d '{"model":"custom/my-llm/gpt-4o-mini","messages":[{"role":"user","content":"access-ok"}]}' \
+  "$AI_URL/compat/chat/completions")"
+auth -X DELETE "$API/accounts/$ACCOUNT/ai-gateway/gateways/default/policies/$POL1" > /dev/null
+auth -X DELETE "$API/accounts/$ACCOUNT/ai-gateway/gateways/default/policies/$POL2" > /dev/null
+auth -X DELETE "$API/accounts/$ACCOUNT/access/apps/$AIG_ACCESS_APP" > /dev/null
+auth -X DELETE "$API/accounts/$ACCOUNT/access/service_tokens/$AIG_SVC_ID" > /dev/null
 
 wrangler delete > /dev/null 2>&1
 settle

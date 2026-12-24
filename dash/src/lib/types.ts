@@ -2,7 +2,24 @@
 // plus Selvedge's /selvedge/ extensions.
 
 export type AccountRole = "owner" | "developer" | "viewer";
-export type TokenScope = "full" | "deploy" | "read";
+export type TokenScope = "full" | "deploy" | "read" | "ai_gateway" | "custom";
+export type AccessLevel = "none" | "read" | "write";
+
+export type TokenPermissions = {
+  workers: AccessLevel;
+  kv: AccessLevel;
+  d1: AccessLevel;
+  r2: AccessLevel;
+  queues: AccessLevel;
+  containers: AccessLevel;
+  edge: AccessLevel;
+  access: AccessLevel;
+  observability: AccessLevel;
+  ai_gateway: AccessLevel;
+  account: AccessLevel;
+  ai_gateway_run: boolean;
+  ai_gateway_ids: string[];
+};
 
 export type Account = {
   id: string;
@@ -280,6 +297,7 @@ export type Token = {
   id: string;
   name: string;
   scope: TokenScope;
+  permissions?: TokenPermissions;
   expires_at: string | null;
   last_used_at: string | null;
   created_on: string;
@@ -290,6 +308,7 @@ export type NewToken = {
   id: string;
   name: string;
   scope: TokenScope;
+  permissions?: TokenPermissions;
   expires_at: string | null;
   value: string;
   s3: { access_key_id: string; secret_access_key: string };
@@ -682,6 +701,31 @@ export type AiGateway = {
   rate_limit_technique: string;
   guardrails_json: Record<string, unknown>;
   otlp_destinations: string[];
+  access_mode?: "disabled" | "optional" | "required";
+  access_app_id?: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AiPolicyIdentityRule = {
+  type: "everyone" | "email" | "email_domain" | "group" | "api_token" | "service_token" | "metadata";
+  value: string;
+};
+
+export type AiGatewayPolicy = {
+  id: string;
+  account_id: string;
+  gateway_id: string;
+  name: string;
+  priority: number;
+  action: "allow" | "deny";
+  enabled: boolean;
+  identities: AiPolicyIdentityRule[];
+  models: string[];
+  spend_limit_micros: number | null;
+  spend_window: "hourly" | "daily" | "weekly" | "monthly";
+  spend_scope: "per_identity" | "shared";
+  current_spent_micros: number;
   created_at: string;
   updated_at: string;
 };

@@ -14,8 +14,12 @@ use crate::{Db, SecretBox};
 pub enum Principal {
     /// A platform admin: an admin token, or an admin user of the dashboard.
     Admin,
-    /// An account API token, scoped to one account.
-    Account { id: AccountId, scope: crate::governance::TokenScope },
+    /// An account API token, scoped to one account with fine-grained permissions.
+    Account {
+        id: AccountId,
+        scope: crate::governance::TokenScope,
+        permissions: crate::governance::TokenPermissions,
+    },
     /// A dashboard user, with the accounts they may use and their role in each (RFC 0003, RFC 0007).
     User {
         id: String,
@@ -28,7 +32,7 @@ impl Principal {
     pub fn may_access(&self, account: &AccountId) -> bool {
         match self {
             Self::Admin => true,
-            Self::Account { id, .. } => id == account,
+            Self::Account { id, permissions, .. } => id == account && permissions.may_access_control_plane(),
             Self::User { accounts, .. } => accounts.contains(account),
         }
     }
@@ -36,7 +40,11 @@ impl Principal {
     pub fn role_for(&self, account: &AccountId) -> Option<crate::governance::AccountRole> {
         match self {
             Self::Admin => Some(crate::governance::AccountRole::Owner),
-            Self::Account { id, scope } if id == account => Some(scope.effective_role()),
+            Self::Account { id, permissions, .. }
+                if id == account && permissions.may_access_control_plane() =>
+            {
+                Some(permissions.effective_role())
+            }
             Self::Account { .. } => None,
             Self::User { roles, .. } => roles.get(account).copied(),
         }
@@ -49,12 +57,31 @@ impl Principal {
     pub fn may_manage_account(&self, account: &AccountId) -> bool {
         match self {
             Self::Admin => true,
-            Self::Account { id, scope } if id == account => *scope == crate::governance::TokenScope::Full,
+            Self::Account { id, permissions, .. } if id == account => permissions.requires_owner(),
             Self::Account { .. } => false,
             Self::User { roles, .. } => {
                 roles.get(account).copied().is_some_and(crate::governance::AccountRole::may_manage_account)
             }
         }
+    }
+
+    /// Checks fine-grained per-resource token permissions for a `/client/v4/...` request.
+    pub fn check_token_permission(&self, method: &str, path: &str) -> std::result::Result<(), String> {
+        let Self::Account { permissions, .. } = self else {
+            return Ok(());
+        };
+        if !permissions.may_access_control_plane() {
+            return Err(
+                "AI Gateway tokens are scoped to inference endpoints only and cannot access the control-plane API"
+                    .to_owned(),
+            );
+        }
+        if let Some((resource, needed)) = crate::governance::required_permission_for_path(method, path)
+            && !permissions.allows(resource, needed)
+        {
+            return Err(format!("API token lacks {}:{} permission", resource.as_str(), needed.as_str()));
+        }
+        Ok(())
     }
 }
 
@@ -335,31 +362,33 @@ impl Db {
         created_by: Option<&str>,
     ) -> Result<(String, String)> {
         let (id, token, _) = self
-            .create_token_scoped(account, name, created_by, crate::governance::TokenScope::Full, None)
+            .create_token_scoped(account, name, created_by, crate::governance::TokenScope::Full, None, None)
             .await?;
         Ok((id, token))
     }
 
-    /// Creates a token with an explicit permission scope and optional expiry in days.
+    /// Creates a token with an explicit permission scope/matrix and optional expiry in days.
     pub async fn create_token_scoped(
         &self,
         account: Option<&AccountId>,
         name: &str,
         created_by: Option<&str>,
         scope: crate::governance::TokenScope,
+        permissions: Option<&crate::governance::TokenPermissions>,
         expires_in_days: Option<u32>,
     ) -> Result<(String, String, Option<String>)> {
         let bytes: [u8; 24] = rand::random();
         let token = format!("slv_{}", hex::encode(bytes));
         let id = HexId::random().to_string();
         let days = expires_in_days.map(|d| i32::try_from(d).unwrap_or(3650));
+        let perms_json: Option<Value> = permissions.map(serde_json::to_value).transpose()?;
         let row = self
             .client()
             .await?
             .query_one(
-                "INSERT INTO api_tokens (token_sha256, account_id, name, id, created_by, scope, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6,
-                         CASE WHEN $7::int IS NULL THEN NULL ELSE now() + make_interval(days => $7) END)
+                "INSERT INTO api_tokens (token_sha256, account_id, name, id, created_by, scope, permissions_json, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7,
+                         CASE WHEN $8::int IS NULL THEN NULL ELSE now() + make_interval(days => $8) END)
                  RETURNING expires_at",
                 &[
                     &token_hash(&token),
@@ -368,6 +397,7 @@ impl Db {
                     &id,
                     &created_by,
                     &scope.as_str(),
+                    &perms_json,
                     &days,
                 ],
             )
@@ -378,19 +408,27 @@ impl Db {
 
     /// For R2's S3 API: an account token's secret (the SHA-256 of its value)
     /// and account, by the token's id. Admin tokens have no account and no S3
-    /// access. Expired tokens are refused.
+    /// access. Expired tokens and tokens without R2 permission are refused.
     pub async fn s3_credentials(&self, access_key_id: &str) -> Result<Option<(String, AccountId)>> {
         let row = self
             .client()
             .await?
             .query_opt(
-                "SELECT token_sha256, account_id FROM api_tokens
+                "SELECT token_sha256, account_id, scope, permissions_json FROM api_tokens
                  WHERE id = $1 AND account_id IS NOT NULL
                    AND (expires_at IS NULL OR expires_at > now())",
                 &[&access_key_id],
             )
             .await?;
-        row.map(|r| Ok((r.get(0), r.get::<_, String>(1).parse()?))).transpose()
+        let Some(r) = row else { return Ok(None) };
+        let scope_str: String = r.get(2);
+        let perms_raw: Option<Value> = r.get(3);
+        let scope = crate::governance::TokenScope::parse(&scope_str).unwrap_or_default();
+        let perms = crate::governance::TokenPermissions::from_db_json(scope, perms_raw);
+        if !perms.allows(crate::governance::TokenResource::R2, crate::governance::AccessLevel::Read) {
+            return Ok(None);
+        }
+        Ok(Some((r.get(0), r.get::<_, String>(1).parse()?)))
     }
 
     /// Ensures an admin token with this plaintext exists (bootstrap from config).
@@ -411,7 +449,7 @@ impl Db {
         let client = self.client().await?;
         let row = client
             .query_opt(
-                "SELECT id, name, account_id, scope,
+                "SELECT id, name, account_id, scope, permissions_json,
                         last_used_at IS NULL OR last_used_at < now() - interval '5 minutes'
                  FROM api_tokens
                  WHERE token_sha256 = $1
@@ -424,16 +462,18 @@ impl Db {
         let name: String = r.get(1);
         let account: Option<String> = r.get(2);
         let scope_str: String = r.get(3);
-        let touch: bool = r.get(4);
+        let perms_raw: Option<Value> = r.get(4);
+        let touch: bool = r.get(5);
         if touch {
             let _ = client
                 .execute("UPDATE api_tokens SET last_used_at = now() WHERE token_sha256 = $1", &[&hash])
                 .await;
         }
         let scope = crate::governance::TokenScope::parse(&scope_str).unwrap_or_default();
+        let permissions = crate::governance::TokenPermissions::from_db_json(scope, perms_raw);
         let principal = match account {
             None => Principal::Admin,
-            Some(a) => Principal::Account { id: a.parse()?, scope },
+            Some(a) => Principal::Account { id: a.parse()?, scope, permissions },
         };
         Ok(Some(VerifiedToken { id, name, principal }))
     }

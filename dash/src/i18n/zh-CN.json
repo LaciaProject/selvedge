@@ -1130,6 +1130,7 @@
     "creatorLeft": "创建者已不是成员",
     "tokenCreated": "已创建 Token {{name}}",
     "tokenOnce": "请现在复制，它不会再显示。",
+    "aiGatewayTokenHint": "仅限 AI Gateway 推理调用，无法访问 Workers、KV、D1、R2 S3 或任何控制面接口。",
     "wranglerSetup": "用于 wrangler 时，再加上平台 API 的地址：",
     "s3Keys": "用于 S3 API 时，它的访问密钥 ID 和密钥：",
     "tokenSaved": "我已保存",
@@ -1222,11 +1223,40 @@
     },
     "roleHelp": "所有者可管理成员与设置；开发者可部署与运维工作负载；只读成员仅可查看资源。",
     "scope": "权限范围",
-    "scopeHelp": "按最小权限原则选择该 Token 可执行的操作范围。",
+    "scopeHelp": "按最小权限原则选择权限；接入大模型客户端或 SDK 建议选择「仅 AI Gateway」。",
     "scopes": {
       "full": "完全访问",
       "deploy": "部署与运维",
-      "read": "仅只读"
+      "read": "仅只读",
+      "ai_gateway": "仅 AI Gateway",
+      "custom": "自定义"
+    },
+    "permissions": {
+      "templates": "快捷权限模板",
+      "presetR2": "仅 R2 存储",
+      "matrixTitle": "资源细粒度权限",
+      "aiRunLabel": "允许调用 AI Gateway 推理接口（/v1/…）",
+      "aiRunShort": "AI 推理",
+      "gatewayScope": "限定网关：",
+      "allGateways": "全部网关",
+      "levels": {
+        "none": "无",
+        "read": "只读",
+        "write": "编辑"
+      },
+      "resources": {
+        "workers": "Workers 与 Workflows",
+        "kv": "KV 存储",
+        "d1": "D1 数据库",
+        "r2": "R2 存储与 S3",
+        "queues": "Queues 队列",
+        "containers": "Containers 容器",
+        "edge": "域名、Zones 与边缘规则",
+        "access": "零信任 Access",
+        "observability": "可观测性与日志",
+        "ai_gateway": "AI Gateway 管理",
+        "account": "账号与治理"
+      }
     },
     "expires": "过期时间",
     "never": "永不过期",
@@ -1594,9 +1624,77 @@
     "tabs": {
       "overview": "概览",
       "keys": "Provider 密钥 (BYOK)",
+      "policies": "访问策略",
       "routes": "动态路由",
       "guardrails": "安全护栏 & DLP",
       "logs": "日志与数据集"
+    },
+    "accessModeLabel": "Selvedge Access 身份集成",
+    "accessAppLabel": "绑定 Access 应用",
+    "accessAutoMatch": "按域名自动匹配",
+    "accessModes": {
+      "disabled": "关闭（仅 API Key）",
+      "optional": "混合兼容（Access 或 API Key）",
+      "required": "强制零信任 Access"
+    },
+    "policiesTab": {
+      "title": "AI Gateway Policies (Beta)",
+      "help": "按身份精细控制允许调用的模型与供应商，并设置按人 / 按 Token / 按策略的费用预算上限。",
+      "kind": "AI Gateway 策略",
+      "add": "添加策略",
+      "edit": "编辑策略",
+      "saved": "策略已保存",
+      "deleted": "策略已删除",
+      "empty": "尚未配置访问策略",
+      "emptyHelp": "未启用策略时，通过鉴权的调用方可使用所有模型；添加策略后将开启细粒度模型访问与花费控制。",
+      "enforcingBadge": "默认拒绝已开启",
+      "openBadge": "未启用策略（放行）",
+      "denyByDefaultHint": "启用任意策略后，未命中允许规则的请求将返回 HTTP 403，超出预算上限返回 HTTP 429。",
+      "createBaseline": "一键创建兜底基线策略",
+      "priority": "优先级",
+      "action": "动作",
+      "identities": "适用身份",
+      "addIdentity": "添加身份条件",
+      "everyoneDesc": "匹配全部调用方（含 Access 用户、Service Token 与 API Token）",
+      "models": "模型与供应商",
+      "spendLimit": "预算上限",
+      "spendLimitUsd": "预算上限 (USD)",
+      "unlimitedPlaceholder": "不限制",
+      "windowLabel": "统计周期",
+      "scopeLabel": "计费维度",
+      "namePlaceholder": "例如：研发组旗舰模型配额",
+      "actions": {
+        "allow": "允许",
+        "deny": "拒绝"
+      },
+      "idTypes": {
+        "everyone": "所有人",
+        "email": "用户邮箱",
+        "email_domain": "邮箱域名",
+        "group": "IdP 分组",
+        "api_token": "API Token",
+        "service_token": "Service Token",
+        "metadata": "自定义元数据"
+      },
+      "idPlaceholders": {
+        "everyone": "",
+        "email": "alice@company.com",
+        "email_domain": "company.com",
+        "group": "engineering",
+        "api_token": "Token ID 或名称",
+        "service_token": "Service Token ID 或 client_id",
+        "metadata": "team=growth"
+      },
+      "windows": {
+        "hourly": "小时",
+        "daily": "天",
+        "weekly": "周",
+        "monthly": "月"
+      },
+      "scopes": {
+        "per_identity": "按单个身份",
+        "shared": "策略共享池"
+      }
     },
     "kpi": {
       "requests": "请求数",
@@ -1627,7 +1725,7 @@
     "alias": "别名",
     "baseUrl": "Base URL",
     "baseUrlOptional": "自定义 Base URL（可选）",
-    "apiKeySecret": "API Key / 密钥",
+    "apiKeySecret": "API 密钥",
     "keySaved": "Provider 密钥已保存",
     "keyDeleted": "Provider 密钥已删除",
     "noKeys": "暂无 BYOK 密钥",
@@ -1735,13 +1833,18 @@
     "providerModeBuiltin": "第三方模型提供商",
     "providerModeCustom": "自定义模型 API",
     "customSlug": "自定义供应商标识 (slug)",
-    "apiKeyOptional": "API Key（自定义或无需鉴权端点可留空）",
+    "apiKeyOptional": "API 密钥（可选）",
     "extraHeaders": "自定义上游请求头（JSON，可选）",
     "platformSharedTitle": "平台共享 Provider（当前账号可用）",
     "platformSharedHelp": "由平台管理员统一配置托管，未开启「仅限 BYOK」且请求未带密钥时自动回落使用。",
     "connect": {
       "title": "接入 {{id}}",
-      "help": "直接使用统一 /compat Base URL 对接 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages SDK，也可按原生路径调用任意内置或自定义供应商。",
+      "help": "直接使用统一 /compat Base URL 对接标准 OpenAI / Anthropic SDK 或第三方客户端，将账号 API Token 填入 apiKey 即可。",
+      "apiKeyTitle": "API Key：",
+      "apiKeyHint": "建议创建「仅 AI Gateway」专用密钥直接填入 SDK 的 apiKey（走标准 Authorization: Bearer 或 x-api-key），仅可调用模型推理，无法访问其他控制面资源。",
+      "generateKey": "生成专用密钥",
+      "keyCreated": "已生成 AI Gateway 专用密钥",
+      "manageTokens": "管理令牌",
       "hostHint": "配置 SELVEDGE_AI_GATEWAY_HOST（或 Helm gateway.aiGatewayHost）后，此处将自动展示真实公网域名。",
       "gatewayBaseUrl": "Gateway Base URL",
       "nativeBaseUrl": "Provider 原生 URL",

@@ -381,7 +381,7 @@ impl Db {
         let token = format!("slv_{}", hex::encode(bytes));
         let id = HexId::random().to_string();
         let days = expires_in_days.map(|d| i32::try_from(d).unwrap_or(3650));
-        let perms_json: Option<Value> = permissions.map(|p| serde_json::to_value(p)).transpose()?;
+        let perms_json: Option<Value> = permissions.map(serde_json::to_value).transpose()?;
         let row = self
             .client()
             .await?

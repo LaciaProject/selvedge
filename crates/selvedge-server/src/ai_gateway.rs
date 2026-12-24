@@ -836,6 +836,7 @@ fn try_verify_access_identity(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_gateway_auth(
     snap: &GatewayAiSnapshot,
     account_id: &str,
@@ -932,7 +933,9 @@ fn policy_matches_identity(
             if let Some((k, v)) = rule.value.split_once('=') {
                 meta.get(k.trim()).is_some_and(|mv| match mv {
                     Value::String(s) => s == v.trim(),
-                    other => other.to_string() == v.trim(),
+                    Value::Bool(b) => (if *b { "true" } else { "false" }) == v.trim(),
+                    Value::Number(n) => n.to_string().as_str() == v.trim(),
+                    _ => false,
                 })
             } else {
                 meta.contains_key(rule.value.trim())

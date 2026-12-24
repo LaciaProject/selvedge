@@ -2,7 +2,7 @@
 // plus Selvedge's /selvedge/ extensions.
 
 export type AccountRole = "owner" | "developer" | "viewer";
-export type TokenScope = "full" | "deploy" | "read";
+export type TokenScope = "full" | "deploy" | "read" | "ai_gateway";
 
 export type Account = {
   id: string;

@@ -142,19 +142,29 @@ pub struct DashCaller {
 impl FromRequestParts<State> for Caller {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &State) -> ApiResult<Self> {
-        if let Some(d) = parts.extensions.get::<DashCaller>() {
-            return Ok(Caller(d.principal.clone()));
+        let principal = if let Some(d) = parts.extensions.get::<DashCaller>() {
+            d.principal.clone()
+        } else if let Some(t) = parts.extensions.get::<selvedge_store::VerifiedToken>() {
+            t.principal.clone()
+        } else {
+            let token = parts
+                .headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .ok_or_else(ApiError::unauthorized)?;
+            state.db.verify_token(token.trim()).await?.ok_or_else(ApiError::unauthorized)?
+        };
+        if let Principal::Account { scope, .. } = &principal
+            && !scope.may_access_control_plane()
+        {
+            return Err(ApiError::new(
+                http::StatusCode::FORBIDDEN,
+                10044,
+                "AI Gateway tokens are scoped to inference endpoints only and cannot access the control-plane API",
+            ));
         }
-        if let Some(t) = parts.extensions.get::<selvedge_store::VerifiedToken>() {
-            return Ok(Caller(t.principal.clone()));
-        }
-        let token = parts
-            .headers
-            .get(http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or_else(ApiError::unauthorized)?;
-        state.db.verify_token(token.trim()).await?.map(Caller).ok_or_else(ApiError::unauthorized)
+        Ok(Caller(principal))
     }
 }
 

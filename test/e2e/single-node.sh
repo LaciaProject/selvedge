@@ -859,19 +859,25 @@ check "admin discover-models fetches upstream model list" "gpt-4o-mini" "$(admin
   -d "{\"provider\":\"custom/my-llm\",\"base_url\":\"http://127.0.0.1:$MOCK_LLM_PORT/v1\",\"api_protocol\":\"openai-chat\",\"allow_private_network\":true}" | json '["result"]["models"][0]')"
 settle
 
+AIG_ONLY_TOKEN=$(admin -X POST "$API/accounts/$ACCOUNT/selvedge/tokens" \
+  -d '{"name":"aig-only-e2e","scope":"ai_gateway"}' | json '["result"]["value"]')
+check "ai_gateway-scoped token is refused by control-plane API (403)" "403" "$(curl -s -o /dev/null -w '%{http_code}' \
+  -H "Authorization: Bearer $AIG_ONLY_TOKEN" "$API/accounts/$ACCOUNT/workers/scripts")"
+settle
+
 ANTH_OUT=$(curl -s -X POST \
   -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
-  -H "x-api-key: $TOKEN" -H "cf-aig-skip-cache: true" \
+  -H "x-api-key: $AIG_ONLY_TOKEN" -H "cf-aig-skip-cache: true" \
   -d '{"model":"custom/my-llm/gpt-4o-mini","max_tokens":128,"messages":[{"role":"user","content":"anth-hello"}]}' \
   "$AI_URL/compat/messages")
-check "Anthropic Messages compat accepts standard x-api-key token and routes custom/<slug>/<model>" "yes" "$(printf '%s' "$ANTH_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); txt=(d.get("content") or [{}])[0].get("text",""); print("yes" if d.get("type")=="message" and "mock-reply:anth-hello" in txt else d)')"
+check "Anthropic Messages compat accepts ai_gateway x-api-key token and routes custom/<slug>/<model>" "yes" "$(printf '%s' "$ANTH_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); txt=(d.get("content") or [{}])[0].get("text",""); print("yes" if d.get("type")=="message" and "mock-reply:anth-hello" in txt else d)')"
 
 RESP_OUT=$(curl -s -X POST \
   -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN" -H "cf-aig-skip-cache: true" \
+  -H "Authorization: Bearer $AIG_ONLY_TOKEN" -H "cf-aig-skip-cache: true" \
   -d '{"model":"custom/my-llm/gpt-4o-mini","input":"resp-hello"}' \
   "$AI_URL/compat/responses")
-check "OpenAI Responses compat accepts standard Authorization Bearer token and routes custom/<slug>/<model>" "yes" "$(printf '%s' "$RESP_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if d.get("object")=="response" and "mock-resp:resp-hello" in d.get("output_text","") else d)')"
+check "OpenAI Responses compat accepts ai_gateway Authorization Bearer token and routes custom/<slug>/<model>" "yes" "$(printf '%s' "$RESP_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if d.get("object")=="response" and "mock-resp:resp-hello" in d.get("output_text","") else d)')"
 
 wrangler delete > /dev/null 2>&1
 settle

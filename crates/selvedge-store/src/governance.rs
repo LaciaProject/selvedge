@@ -61,12 +61,13 @@ impl AccountRole {
 
 /// Permission scope of an account API token.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum TokenScope {
     #[default]
     Full,
     Deploy,
     Read,
+    AiGateway,
 }
 
 impl TokenScope {
@@ -75,6 +76,7 @@ impl TokenScope {
             Self::Full => "full",
             Self::Deploy => "deploy",
             Self::Read => "read",
+            Self::AiGateway => "ai_gateway",
         }
     }
 
@@ -83,6 +85,7 @@ impl TokenScope {
             "full" => Some(Self::Full),
             "deploy" => Some(Self::Deploy),
             "read" => Some(Self::Read),
+            "ai_gateway" | "ai-gateway" | "aig" => Some(Self::AiGateway),
             _ => None,
         }
     }
@@ -91,12 +94,18 @@ impl TokenScope {
         match self {
             Self::Full => AccountRole::Owner,
             Self::Deploy => AccountRole::Developer,
-            Self::Read => AccountRole::Viewer,
+            Self::Read | Self::AiGateway => AccountRole::Viewer,
         }
     }
 
+    /// Whether this token may call `/client/v4/...` control-plane APIs, log into
+    /// the dashboard, or authenticate against R2 S3 endpoints.
+    pub fn may_access_control_plane(self) -> bool {
+        !matches!(self, Self::AiGateway)
+    }
+
     pub fn may_write(self) -> bool {
-        !matches!(self, Self::Read)
+        matches!(self, Self::Full | Self::Deploy)
     }
 }
 
@@ -286,13 +295,16 @@ mod tests {
         assert!(!AccountRole::Viewer.may_write());
         assert_eq!(AccountRole::Viewer.max(AccountRole::Developer), AccountRole::Developer);
 
-        for s in [TokenScope::Full, TokenScope::Deploy, TokenScope::Read] {
+        for s in [TokenScope::Full, TokenScope::Deploy, TokenScope::Read, TokenScope::AiGateway] {
             assert_eq!(TokenScope::parse(s.as_str()), Some(s));
         }
         assert_eq!(TokenScope::Full.effective_role(), AccountRole::Owner);
         assert_eq!(TokenScope::Deploy.effective_role(), AccountRole::Developer);
         assert_eq!(TokenScope::Read.effective_role(), AccountRole::Viewer);
         assert!(!TokenScope::Read.may_write());
+        assert!(!TokenScope::AiGateway.may_write());
+        assert!(!TokenScope::AiGateway.may_access_control_plane());
+        assert!(TokenScope::Read.may_access_control_plane());
     }
 
     #[test]

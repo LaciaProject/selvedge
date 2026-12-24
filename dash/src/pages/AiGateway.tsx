@@ -51,6 +51,7 @@ import type {
   AiGateway,
   AiGatewayLog,
   AiProviderKey,
+  NewToken,
 } from "../lib/types";
 
 const BUILTIN_PROVIDERS: readonly { id: string; label: string; defaultUrl: string; sampleModel: string }[] = [
@@ -360,7 +361,7 @@ function ApiConnectDrawer({
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { account } = useAccountApi();
+  const { account, call } = useAccountApi();
   const keys = useAccountQuery<AiProviderKey[]>(
     ["ai-keys", gw.id],
     `/ai-gateway/gateways/${encodeURIComponent(gw.id)}/provider-keys`,
@@ -369,6 +370,21 @@ function ApiConnectDrawer({
   const [protocol, setProtocol] = useState<ConnectProtocol>(initialProtocol);
   const [selectedProv, setSelectedProv] = useState<string>("openai");
   const [selectedModelOverride, setSelectedModelOverride] = useState<string>("");
+  const [mintedToken, setMintedToken] = useState<NewToken | null>(null);
+
+  const mintKey = useChange(
+    () => {
+      const stamp = new Date().toISOString().slice(0, 10);
+      return call<NewToken>("/selvedge/tokens", {
+        method: "POST",
+        json: { name: `ai-gateway-${gw.id}-${stamp}`, scope: "ai_gateway" },
+      });
+    },
+    {
+      done: t("ai.connect.keyCreated"),
+      invalidate: [["tokens"]],
+    },
+  );
 
   const providerOptions = (() => {
     const map = new Map<string, { label: string; sampleModel: string; models: string[] }>();
@@ -467,22 +483,47 @@ function ApiConnectDrawer({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-kumo-hairline bg-kumo-canvas px-3.5 py-2.5">
-          <div className="min-w-0 flex-1 text-xs leading-relaxed text-kumo-subtle">
-            <span className="font-medium text-kumo-default">{t("ai.connect.apiKeyTitle")}</span>{" "}
-            {t("ai.connect.apiKeyHint")}
+        <div className="flex flex-col gap-2.5 rounded-lg border border-kumo-hairline bg-kumo-canvas px-3.5 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1 text-xs leading-relaxed text-kumo-subtle">
+              <span className="font-medium text-kumo-default">{t("ai.connect.apiKeyTitle")}</span>{" "}
+              {t("ai.connect.apiKeyHint")}
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="primary"
+                icon={KeyIcon}
+                loading={mintKey.isPending}
+                onClick={async () => {
+                  const created = await mintKey.mutateAsync();
+                  setMintedToken(created);
+                }}
+              >
+                {t("ai.connect.generateKey")}
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  onClose();
+                  navigate({ to: "/accounts/$account/settings", params: { account }, search: { tab: "tokens" } });
+                }}
+              >
+                {t("ai.connect.manageTokens")}
+              </Button>
+            </div>
           </div>
-          <Button
-            size="sm"
-            variant="secondary"
-            icon={KeyIcon}
-            onClick={() => {
-              onClose();
-              navigate({ to: "/accounts/$account/settings", params: { account }, search: { tab: "tokens" } });
-            }}
-          >
-            {t("ai.connect.manageTokens")}
-          </Button>
+          {mintedToken && (
+            <div className="flex flex-col gap-1.5 rounded-md border border-kumo-brand/30 bg-kumo-base p-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-kumo-default">{mintedToken.name}</span>
+                <Badge variant="success">{t("governance.scopes.ai_gateway")}</Badge>
+              </div>
+              <CopyChip value={mintedToken.value} label={mintedToken.value} className="w-full justify-between" />
+              <span className="text-[11px] text-kumo-subtle">{t("settings.tokenOnce")}</span>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 gap-3 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3.5">

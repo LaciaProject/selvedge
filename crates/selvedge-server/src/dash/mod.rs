@@ -1075,8 +1075,17 @@ async fn token_login(
         return Err(ApiError::new(StatusCode::FORBIDDEN, 10000, "Logging in with a token is turned off"));
     }
     let token = body.token.trim();
-    if d.api.db.verify_token(token).await?.is_none() {
+    let Some(principal) = d.api.db.verify_token(token).await? else {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, 10000, "Invalid API token"));
+    };
+    if let Principal::Account { scope, .. } = principal
+        && !scope.may_access_control_plane()
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            10000,
+            "AI Gateway tokens cannot log in to the dashboard",
+        ));
     }
     let session = d.api.db.create_session(SessionStart::Token(token), d.cfg.session_max).await?;
     Ok(([(header::SET_COOKIE, d.set_cookie("session", &session, d.cfg.session_max))], ok(json!({})))

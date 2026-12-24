@@ -1130,6 +1130,7 @@
     "creatorLeft": "Creator is no longer a member",
     "tokenCreated": "Token {{name}} created",
     "tokenOnce": "Copy it now: it is not shown again.",
+    "aiGatewayTokenHint": "Scoped to AI Gateway inference only — cannot access Workers, KV, D1, R2 S3, or control-plane APIs.",
     "wranglerSetup": "For wrangler, with the platform's API address:",
     "s3Keys": "For the S3 API, its access key ID and secret:",
     "tokenSaved": "I have saved it",
@@ -1222,11 +1223,12 @@
     },
     "roleHelp": "Owners manage members and settings; Developers deploy workloads; Viewers have read-only access.",
     "scope": "Scope",
-    "scopeHelp": "Choose the minimum permissions this token needs.",
+    "scopeHelp": "Choose the minimum permissions this token needs. Use AI Gateway only for LLM clients and SDKs.",
     "scopes": {
       "full": "Full access",
       "deploy": "Deploy & operate",
-      "read": "Read only"
+      "read": "Read only",
+      "ai_gateway": "AI Gateway only"
     },
     "expires": "Expires",
     "never": "Never",
@@ -1743,7 +1745,9 @@
       "title": "Connect to {{id}}",
       "help": "Use the unified /compat Base URL with standard OpenAI or Anthropic SDKs — just pass your account API token as apiKey.",
       "apiKeyTitle": "API Key:",
-      "apiKeyHint": "Pass an account API token directly as apiKey (Authorization: Bearer or x-api-key) to route through BYOK / Platform keys. Dual-header cf-aig-authorization + upstream key is also supported.",
+      "apiKeyHint": "Pass an AI Gateway-scoped token directly as apiKey (Authorization: Bearer or x-api-key) — works with OpenAI / Anthropic SDKs and never grants control-plane access.",
+      "generateKey": "Create AI Gateway key",
+      "keyCreated": "AI Gateway key created",
       "manageTokens": "API Tokens",
       "hostHint": "Set SELVEDGE_AI_GATEWAY_HOST (or Helm gateway.aiGatewayHost) so the real public domain appears here automatically.",
       "gatewayBaseUrl": "Gateway Base URL",

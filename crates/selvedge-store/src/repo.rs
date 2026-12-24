@@ -28,7 +28,7 @@ impl Principal {
     pub fn may_access(&self, account: &AccountId) -> bool {
         match self {
             Self::Admin => true,
-            Self::Account { id, .. } => id == account,
+            Self::Account { id, scope } => id == account && scope.may_access_control_plane(),
             Self::User { accounts, .. } => accounts.contains(account),
         }
     }
@@ -36,7 +36,9 @@ impl Principal {
     pub fn role_for(&self, account: &AccountId) -> Option<crate::governance::AccountRole> {
         match self {
             Self::Admin => Some(crate::governance::AccountRole::Owner),
-            Self::Account { id, scope } if id == account => Some(scope.effective_role()),
+            Self::Account { id, scope } if id == account && scope.may_access_control_plane() => {
+                Some(scope.effective_role())
+            }
             Self::Account { .. } => None,
             Self::User { roles, .. } => roles.get(account).copied(),
         }
@@ -386,6 +388,7 @@ impl Db {
             .query_opt(
                 "SELECT token_sha256, account_id FROM api_tokens
                  WHERE id = $1 AND account_id IS NOT NULL
+                   AND scope <> 'ai_gateway'
                    AND (expires_at IS NULL OR expires_at > now())",
                 &[&access_key_id],
             )

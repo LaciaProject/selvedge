@@ -175,8 +175,9 @@ function roleVariant(role: AccountRole): "info" | "neutral" | "warning" {
   return "neutral";
 }
 
-function scopeVariant(scope: TokenScope): "info" | "neutral" | "warning" {
+function scopeVariant(scope: TokenScope): "info" | "neutral" | "warning" | "success" {
   if (scope === "full") return "info";
+  if (scope === "ai_gateway") return "success";
   if (scope === "read") return "warning";
   return "neutral";
 }
@@ -472,14 +473,20 @@ function TokenList({ canCreateFull }: { canCreateFull: boolean }) {
             <div className="flex flex-col gap-3 pt-2">
               <span>{t("settings.tokenOnce")}</span>
               <ClipboardText text={created.value} size="base" />
-              <span>{t("settings.wranglerSetup")}</span>
-              <Code
-                lang="bash"
-                code={`export CLOUDFLARE_API_BASE_URL=<API URL>/client/v4\nexport CLOUDFLARE_API_TOKEN=${created.value}\nexport CLOUDFLARE_ACCOUNT_ID=${account}`}
-              />
-              <span>{t("settings.s3Keys")}</span>
-              <ClipboardText text={created.s3.access_key_id} size="sm" />
-              <ClipboardText text={created.s3.secret_access_key} size="sm" masked />
+              {created.scope === "ai_gateway" ? (
+                <span className="text-xs text-kumo-subtle">{t("settings.aiGatewayTokenHint")}</span>
+              ) : (
+                <>
+                  <span>{t("settings.wranglerSetup")}</span>
+                  <Code
+                    lang="bash"
+                    code={`export CLOUDFLARE_API_BASE_URL=<API URL>/client/v4\nexport CLOUDFLARE_API_TOKEN=${created.value}\nexport CLOUDFLARE_ACCOUNT_ID=${account}`}
+                  />
+                  <span>{t("settings.s3Keys")}</span>
+                  <ClipboardText text={created.s3.access_key_id} size="sm" />
+                  <ClipboardText text={created.s3.secret_access_key} size="sm" masked />
+                </>
+              )}
             </div>
           }
           action={
@@ -496,8 +503,8 @@ function TokenList({ canCreateFull }: { canCreateFull: boolean }) {
         toolbar={
           (tokens.data?.length ?? 0) > 0 ? (
             <div className="flex w-full flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1">
-                {(["all", "full", "deploy", "read"] as const).map((sc) => (
+              <div className="flex flex-wrap items-center gap-1">
+                {(["all", "full", "deploy", "read", "ai_gateway"] as const).map((sc) => (
                   <Button
                     key={sc}
                     size="sm"
@@ -622,7 +629,9 @@ function CreateToken(props: {
       silentError: true,
     },
   );
-  const availableScopes: TokenScope[] = props.canCreateFull ? ["full", "deploy", "read"] : ["deploy", "read"];
+  const availableScopes: TokenScope[] = props.canCreateFull
+    ? ["full", "deploy", "read", "ai_gateway"]
+    : ["deploy", "read", "ai_gateway"];
   const scopeItems = Object.fromEntries(availableScopes.map((s) => [s, t(`governance.scopes.${s}`)]));
   const expiryKeys = ["never", "7", "30", "90", "365"] as const;
   const expiryItems = Object.fromEntries(expiryKeys.map((k) => [k, t(`governance.expiryOptions.${k}`)]));

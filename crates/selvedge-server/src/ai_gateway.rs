@@ -25,7 +25,7 @@ use hyper::body::{Frame, Incoming};
 use selvedge_core::{new_uuid_v7, sha256_hex};
 use selvedge_store::ai_gateway::{
     AiAnalyticsDelta, AiCreditSettlementDelta, AiDynamicRoute, AiGateway, AiGatewayLogInput, AiModelPrice,
-    GatewayAiSnapshot, GatewayByokKey, GatewayPlatformProvider, GatewayTokenEntry,
+    GatewayAiSnapshot, GatewayByokKey, GatewayPlatformProvider,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -3414,6 +3414,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
+        use selvedge_store::ai_gateway::GatewayTokenEntry;
         let snap = GatewayAiSnapshot {
             gateways: vec![gw.clone()],
             byok_keys: vec![GatewayByokKey {

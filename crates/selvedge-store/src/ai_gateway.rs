@@ -536,6 +536,15 @@ pub struct GatewayPlatformProvider {
     pub allowed_accounts: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayTokenEntry {
+    pub token_sha256: String,
+    pub account_id: Option<String>,
+    /// Empty means all gateways in the account; non-empty restricts inference to listed gateway IDs.
+    #[serde(default)]
+    pub ai_gateway_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GatewayAiSnapshot {
     pub gateways: Vec<AiGateway>,
@@ -544,9 +553,9 @@ pub struct GatewayAiSnapshot {
     pub credits: Vec<AiAccountCredits>,
     pub prices: Vec<AiModelPrice>,
     pub routes: Vec<AiDynamicRoute>,
-    /// Valid API token hashes per account (`sha256 -> Option<account_id>` where `None` = admin)
-    /// so `cf-aig-authorization: Bearer <token>` authenticates in-memory with zero DB round-trips.
-    pub token_hashes: Vec<(String, Option<String>)>,
+    /// Valid API token hashes authorized for AI Gateway inference (`account_id = None` for admin)
+    /// so data-plane requests authenticate in-memory with zero DB round-trips.
+    pub token_hashes: Vec<GatewayTokenEntry>,
 }
 
 // ---- Row Decoders ----
@@ -2109,12 +2118,35 @@ impl Db {
 
         let token_rows = c
             .query(
-                "SELECT token_sha256, account_id FROM api_tokens
+                "SELECT token_sha256, account_id, scope, permissions_json FROM api_tokens
                  WHERE expires_at IS NULL OR expires_at > now()",
                 &[],
             )
             .await?;
-        let token_hashes = token_rows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
+        let mut token_hashes = Vec::with_capacity(token_rows.len());
+        for r in token_rows {
+            let token_sha256: String = r.get(0);
+            let account_id: Option<String> = r.get(1);
+            if account_id.is_none() {
+                token_hashes.push(GatewayTokenEntry {
+                    token_sha256,
+                    account_id: None,
+                    ai_gateway_ids: Vec::new(),
+                });
+                continue;
+            }
+            let scope_str: String = r.get(2);
+            let perms_raw: Option<Value> = r.get(3);
+            let scope = crate::governance::TokenScope::parse(&scope_str).unwrap_or_default();
+            let perms = crate::governance::TokenPermissions::from_db_json(scope, perms_raw);
+            if perms.ai_gateway_run {
+                token_hashes.push(GatewayTokenEntry {
+                    token_sha256,
+                    account_id,
+                    ai_gateway_ids: perms.ai_gateway_ids,
+                });
+            }
+        }
 
         Ok(GatewayAiSnapshot {
             gateways,

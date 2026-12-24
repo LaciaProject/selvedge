@@ -25,7 +25,7 @@ use hyper::body::{Frame, Incoming};
 use selvedge_core::{new_uuid_v7, sha256_hex};
 use selvedge_store::ai_gateway::{
     AiAnalyticsDelta, AiCreditSettlementDelta, AiDynamicRoute, AiGateway, AiGatewayLogInput, AiModelPrice,
-    GatewayAiSnapshot, GatewayByokKey, GatewayPlatformProvider,
+    GatewayAiSnapshot, GatewayByokKey, GatewayPlatformProvider, GatewayTokenEntry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -561,15 +561,31 @@ fn strip_bearer(raw: &str) -> &str {
     trimmed.strip_prefix("Bearer ").or_else(|| trimmed.strip_prefix("bearer ")).unwrap_or(trimmed).trim()
 }
 
-fn matches_account_token(snap: &GatewayAiSnapshot, account_id: &str, raw: &str) -> bool {
+fn matches_account_token(snap: &GatewayAiSnapshot, account_id: &str, gateway_id: &str, raw: &str) -> bool {
     let tok = strip_bearer(raw);
     if tok.is_empty() {
         return false;
     }
     let hash = sha256_hex(tok.as_bytes());
-    snap.token_hashes
-        .iter()
-        .any(|(h, acct)| *h == hash && (acct.is_none() || acct.as_deref() == Some(account_id)))
+    snap.token_hashes.iter().any(|entry| {
+        entry.token_sha256 == hash
+            && (entry.account_id.is_none()
+                || (entry.account_id.as_deref() == Some(account_id)
+                    && (entry.ai_gateway_ids.is_empty()
+                        || entry.ai_gateway_ids.iter().any(|g| g == gateway_id))))
+    })
+}
+
+fn is_known_platform_token(snap: &GatewayAiSnapshot, account_id: &str, raw: &str) -> bool {
+    let tok = strip_bearer(raw);
+    if tok.is_empty() {
+        return false;
+    }
+    let hash = sha256_hex(tok.as_bytes());
+    snap.token_hashes.iter().any(|entry| {
+        entry.token_sha256 == hash
+            && (entry.account_id.is_none() || entry.account_id.as_deref() == Some(account_id))
+    })
 }
 
 fn is_placeholder_api_key(raw: &str) -> bool {
@@ -604,7 +620,7 @@ fn verify_gateway_auth(
             continue;
         }
         saw_any = true;
-        if matches_account_token(snap, account_id, raw) {
+        if matches_account_token(snap, account_id, &gw.id, raw) {
             return Ok(());
         }
     }
@@ -647,7 +663,7 @@ fn resolve_credentials(
     if let Some(val) =
         req_headers.get(auth_name).and_then(|v| v.to_str().ok()).filter(|s| !s.trim().is_empty()).filter(
             |s| {
-                !matches_account_token(snap, account_id, s)
+                !is_known_platform_token(snap, account_id, s)
                     && !(opts.authorization.is_some() && is_placeholder_api_key(s))
             },
         )
@@ -3411,7 +3427,18 @@ mod tests {
                 secrets: vec!["sk-real-upstream".into()],
                 extra_headers: BTreeMap::new(),
             }],
-            token_hashes: vec![(sha256_hex(tok.as_bytes()), Some("acct-1".into()))],
+            token_hashes: vec![
+                GatewayTokenEntry {
+                    token_sha256: sha256_hex(tok.as_bytes()),
+                    account_id: Some("acct-1".into()),
+                    ai_gateway_ids: vec![],
+                },
+                GatewayTokenEntry {
+                    token_sha256: sha256_hex(b"slv-prod-only-token"),
+                    account_id: Some("acct-1".into()),
+                    ai_gateway_ids: vec!["prod".into()],
+                },
+            ],
             ..GatewayAiSnapshot::default()
         };
         // 1) OpenAI SDK: standard Authorization: Bearer <selvedge-token>
@@ -3422,6 +3449,15 @@ mod tests {
         let res_oai = resolve_credentials(&st, &snap, "acct-1", &gw, "openai", &h_oai, &o_oai, true).unwrap();
         assert_eq!(res_oai.tier, "byok");
         assert_eq!(res_oai.auth_candidates[0].1, "Bearer sk-real-upstream");
+
+        // 1b) Gateway-restricted token (`ai_gateway_ids: ["prod"]`) is rejected on `default`
+        let mut h_prod = HeaderMap::new();
+        h_prod.insert("authorization", "Bearer slv-prod-only-token".parse().unwrap());
+        let o_prod = parse_aig_options(&h_prod).unwrap();
+        assert!(verify_gateway_auth(&snap, "acct-1", &gw, &o_prod, &h_prod, false).is_err());
+        let mut gw_prod = gw.clone();
+        gw_prod.id = "prod".into();
+        assert!(verify_gateway_auth(&snap, "acct-1", &gw_prod, &o_prod, &h_prod, false).is_ok());
 
         // 2) Anthropic SDK: standard x-api-key: <selvedge-token>
         let mut h_anth = HeaderMap::new();

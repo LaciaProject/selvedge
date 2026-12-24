@@ -860,10 +860,26 @@ check "admin discover-models fetches upstream model list" "gpt-4o-mini" "$(admin
 settle
 
 AIG_ONLY_TOKEN=$(admin -X POST "$API/accounts/$ACCOUNT/selvedge/tokens" \
-  -d '{"name":"aig-only-e2e","scope":"ai_gateway"}' | json '["result"]["value"]')
+  -d '{"name":"aig-only-e2e","permissions":{"ai_gateway_run":true,"ai_gateway_ids":["default"]}}' | json '["result"]["value"]')
 check "ai_gateway-scoped token is refused by control-plane API (403)" "403" "$(curl -s -o /dev/null -w '%{http_code}' \
   -H "Authorization: Bearer $AIG_ONLY_TOKEN" "$API/accounts/$ACCOUNT/workers/scripts")"
+
+CUSTOM_TOKEN=$(admin -X POST "$API/accounts/$ACCOUNT/selvedge/tokens" \
+  -d '{"name":"kv-read-other-gw","permissions":{"kv":"read","ai_gateway_run":true,"ai_gateway_ids":["other-gw"]}}' | json '["result"]["value"]')
+check "fine-grained custom token can read KV (200)" "200" "$(curl -s -o /dev/null -w '%{http_code}' \
+  -H "Authorization: Bearer $CUSTOM_TOKEN" "$API/accounts/$ACCOUNT/storage/kv/namespaces")"
+check "fine-grained custom token cannot write KV (403)" "403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $CUSTOM_TOKEN" -H "Content-Type: application/json" \
+  -d '{"title":"denied"}' "$API/accounts/$ACCOUNT/storage/kv/namespaces")"
+check "fine-grained custom token cannot read Workers (403)" "403" "$(curl -s -o /dev/null -w '%{http_code}' \
+  -H "Authorization: Bearer $CUSTOM_TOKEN" "$API/accounts/$ACCOUNT/workers/scripts")"
 settle
+
+check "gateway-restricted token for other-gw is refused on default (401)" "401" "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $CUSTOM_TOKEN" \
+  -d '{"model":"custom/my-llm/gpt-4o-mini","messages":[{"role":"user","content":"nope"}]}' \
+  "$AI_URL/compat/chat/completions")"
 
 ANTH_OUT=$(curl -s -X POST \
   -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \

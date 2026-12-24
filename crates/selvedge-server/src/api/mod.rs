@@ -155,14 +155,8 @@ impl FromRequestParts<State> for Caller {
                 .ok_or_else(ApiError::unauthorized)?;
             state.db.verify_token(token.trim()).await?.ok_or_else(ApiError::unauthorized)?
         };
-        if let Principal::Account { scope, .. } = &principal
-            && !scope.may_access_control_plane()
-        {
-            return Err(ApiError::new(
-                http::StatusCode::FORBIDDEN,
-                10044,
-                "AI Gateway tokens are scoped to inference endpoints only and cannot access the control-plane API",
-            ));
+        if let Err(msg) = principal.check_token_permission(parts.method.as_str(), parts.uri.path()) {
+            return Err(ApiError::new(http::StatusCode::FORBIDDEN, 10044, msg));
         }
         Ok(Caller(principal))
     }
@@ -314,7 +308,9 @@ async fn guard_and_audit(
                 None => "Account is suspended".to_owned(),
             };
             blocked = Some(ApiError::new(http::StatusCode::FORBIDDEN, 10043, msg).into_response());
-        } else if !a.principal.may_write(aid) {
+        } else if let Err(msg) = a.principal.check_token_permission(method.as_str(), &path) {
+            blocked = Some(ApiError::new(http::StatusCode::FORBIDDEN, 10044, msg).into_response());
+        } else if !matches!(a.principal, Principal::Account { .. }) && !a.principal.may_write(aid) {
             blocked = Some(
                 ApiError::new(
                     http::StatusCode::FORBIDDEN,

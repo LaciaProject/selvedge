@@ -377,7 +377,24 @@ function ApiConnectDrawer({
       const stamp = new Date().toISOString().slice(0, 10);
       return call<NewToken>("/selvedge/tokens", {
         method: "POST",
-        json: { name: `ai-gateway-${gw.id}-${stamp}`, scope: "ai_gateway" },
+        json: {
+          name: `ai-gateway-${gw.id}-${stamp}`,
+          permissions: {
+            workers: "none",
+            kv: "none",
+            d1: "none",
+            r2: "none",
+            queues: "none",
+            containers: "none",
+            edge: "none",
+            access: "none",
+            observability: "none",
+            ai_gateway: "none",
+            account: "none",
+            ai_gateway_run: true,
+            ai_gateway_ids: [gw.id],
+          },
+        },
       });
     },
     {
@@ -518,7 +535,10 @@ function ApiConnectDrawer({
             <div className="flex flex-col gap-1.5 rounded-md border border-kumo-brand/30 bg-kumo-base p-2.5">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-medium text-kumo-default">{mintedToken.name}</span>
-                <Badge variant="success">{t("governance.scopes.ai_gateway")}</Badge>
+                <div className="flex items-center gap-1.5">
+                  <Badge variant="success">{t("governance.scopes.ai_gateway")}</Badge>
+                  <Badge variant="neutral">{gw.id}</Badge>
+                </div>
               </div>
               <CopyChip value={mintedToken.value} label={mintedToken.value} className="w-full justify-between" />
               <span className="text-[11px] text-kumo-subtle">{t("settings.tokenOnce")}</span>

@@ -1228,7 +1228,35 @@
       "full": "完全访问",
       "deploy": "部署与运维",
       "read": "仅只读",
-      "ai_gateway": "仅 AI Gateway"
+      "ai_gateway": "仅 AI Gateway",
+      "custom": "自定义"
+    },
+    "permissions": {
+      "templates": "快捷权限模板",
+      "presetR2": "仅 R2 存储",
+      "matrixTitle": "资源细粒度权限",
+      "aiRunLabel": "允许调用 AI Gateway 推理接口（/v1/…）",
+      "aiRunShort": "AI 推理",
+      "gatewayScope": "限定网关：",
+      "allGateways": "全部网关",
+      "levels": {
+        "none": "无",
+        "read": "只读",
+        "write": "编辑"
+      },
+      "resources": {
+        "workers": "Workers 与 Workflows",
+        "kv": "KV 存储",
+        "d1": "D1 数据库",
+        "r2": "R2 存储与 S3",
+        "queues": "Queues 队列",
+        "containers": "Containers 容器",
+        "edge": "域名、Zones 与边缘规则",
+        "access": "零信任 Access",
+        "observability": "可观测性与日志",
+        "ai_gateway": "AI Gateway 管理",
+        "account": "账号与治理"
+      }
     },
     "expires": "过期时间",
     "never": "永不过期",

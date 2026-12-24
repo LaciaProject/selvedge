@@ -1228,7 +1228,35 @@
       "full": "Full access",
       "deploy": "Deploy & operate",
       "read": "Read only",
-      "ai_gateway": "AI Gateway only"
+      "ai_gateway": "AI Gateway only",
+      "custom": "Custom"
+    },
+    "permissions": {
+      "templates": "Quick templates",
+      "presetR2": "R2 storage only",
+      "matrixTitle": "Resource permissions",
+      "aiRunLabel": "Allow AI Gateway inference calls (/v1/…)",
+      "aiRunShort": "AI Inference",
+      "gatewayScope": "Gateways:",
+      "allGateways": "All gateways",
+      "levels": {
+        "none": "None",
+        "read": "Read",
+        "write": "Edit"
+      },
+      "resources": {
+        "workers": "Workers & Workflows",
+        "kv": "KV Storage",
+        "d1": "D1 Database",
+        "r2": "R2 Storage & S3",
+        "queues": "Queues",
+        "containers": "Containers",
+        "edge": "Domains, Zones & Edge",
+        "access": "Zero Trust Access",
+        "observability": "Observability & Logs",
+        "ai_gateway": "AI Gateway Admin",
+        "account": "Account & Governance"
+      }
     },
     "expires": "Expires",
     "never": "Never",

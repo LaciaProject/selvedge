@@ -2,7 +2,24 @@
 // plus Selvedge's /selvedge/ extensions.
 
 export type AccountRole = "owner" | "developer" | "viewer";
-export type TokenScope = "full" | "deploy" | "read" | "ai_gateway";
+export type TokenScope = "full" | "deploy" | "read" | "ai_gateway" | "custom";
+export type AccessLevel = "none" | "read" | "write";
+
+export type TokenPermissions = {
+  workers: AccessLevel;
+  kv: AccessLevel;
+  d1: AccessLevel;
+  r2: AccessLevel;
+  queues: AccessLevel;
+  containers: AccessLevel;
+  edge: AccessLevel;
+  access: AccessLevel;
+  observability: AccessLevel;
+  ai_gateway: AccessLevel;
+  account: AccessLevel;
+  ai_gateway_run: boolean;
+  ai_gateway_ids: string[];
+};
 
 export type Account = {
   id: string;
@@ -280,6 +297,7 @@ export type Token = {
   id: string;
   name: string;
   scope: TokenScope;
+  permissions?: TokenPermissions;
   expires_at: string | null;
   last_used_at: string | null;
   created_on: string;
@@ -290,6 +308,7 @@ export type NewToken = {
   id: string;
   name: string;
   scope: TokenScope;
+  permissions?: TokenPermissions;
   expires_at: string | null;
   value: string;
   s3: { access_key_id: string; secret_access_key: string };

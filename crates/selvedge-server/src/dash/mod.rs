@@ -1078,8 +1078,8 @@ async fn token_login(
     let Some(principal) = d.api.db.verify_token(token).await? else {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, 10000, "Invalid API token"));
     };
-    if let Principal::Account { scope, .. } = principal
-        && !scope.may_access_control_plane()
+    if let Principal::Account { permissions, .. } = principal
+        && !permissions.may_access_control_plane()
     {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -1120,14 +1120,18 @@ async fn me(AxState(d): AxState<State>, headers: HeaderMap) -> ApiResult<Respons
         },
         _ => None,
     };
-    let token_scope = match &caller.principal {
-        Principal::Account { scope, .. } => Some(*scope),
-        _ => None,
+    let (token_scope, token_permissions) = match &caller.principal {
+        Principal::Account { scope, permissions, .. } => (Some(*scope), Some(permissions)),
+        _ => (None, None),
     };
     Ok(ok(json!({
         "user": caller.user,
         "groups": caller.user.as_ref().map(|u| u.groups.as_slice()).unwrap_or(&[]),
-        "token": token_name.map(|name| json!({ "name": name, "scope": token_scope })),
+        "token": token_name.map(|name| json!({
+            "name": name,
+            "scope": token_scope,
+            "permissions": token_permissions,
+        })),
         "admin": caller.principal == Principal::Admin,
         "accounts": accounts
             .iter()

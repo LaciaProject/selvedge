@@ -22,11 +22,19 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import {
+  API_PROTOCOLS,
+  AiModelListEditor,
+  type AiApiProtocol,
+  defaultProtocolForProvider,
+  protocolShortLabel,
+} from "../components/AiModelListEditor";
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
 import { Drawer } from "../components/Drawer";
 import { UrlTabs } from "../components/TabbedPage";
 import { Async, CopyChip, EmptyState, Facts, KpiCard, Mono, Page, SearchField, Section, Time } from "../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
+import { notifyDone, notifyFailed } from "../lib/toast";
 import type {
   AiAccountCredits,
   AiAnalyticsReport,
@@ -60,7 +68,13 @@ const BUILTIN_PROVIDERS: readonly { id: string; label: string; defaultUrl: strin
   { id: "huggingface", label: "Hugging Face", defaultUrl: "https://router.huggingface.co/v1", sampleModel: "Qwen/Qwen2.5-72B-Instruct" },
 ];
 
-type PlatformProviderSummary = { provider: string; display_name: string; is_custom?: boolean };
+type PlatformProviderSummary = {
+  provider: string;
+  display_name: string;
+  api_protocol?: string;
+  models?: string[];
+  is_custom?: boolean;
+};
 
 function resolveGatewayBaseUrl(aiGatewayHost: string | null | undefined, account: string, gwId: string): {
   configured: boolean;
@@ -340,28 +354,41 @@ function ApiConnectDrawer({
 
   const [protocol, setProtocol] = useState<ConnectProtocol>("chat");
   const [selectedProv, setSelectedProv] = useState<string>("openai");
+  const [selectedModelOverride, setSelectedModelOverride] = useState<string>("");
 
   const providerOptions = (() => {
-    const map = new Map<string, { label: string; sampleModel: string }>();
+    const map = new Map<string, { label: string; sampleModel: string; models: string[] }>();
     for (const bp of BUILTIN_PROVIDERS) {
-      map.set(bp.id, { label: bp.label, sampleModel: bp.sampleModel });
+      map.set(bp.id, { label: bp.label, sampleModel: bp.sampleModel, models: [bp.sampleModel] });
     }
     for (const pp of platformProviders) {
-      if (!map.has(pp.provider)) {
-        map.set(pp.provider, { label: `${pp.display_name} (${pp.provider})`, sampleModel: "your-model" });
-      }
+      const prev = map.get(pp.provider);
+      const merged = [...new Set([...(pp.models ?? []), ...(prev?.models ?? [])])];
+      map.set(pp.provider, {
+        label: prev ? prev.label : `${pp.display_name} (${pp.provider})`,
+        sampleModel: merged[0] ?? prev?.sampleModel ?? "your-model",
+        models: merged,
+      });
     }
     for (const k of keys.data ?? []) {
-      if (!map.has(k.provider)) {
-        map.set(k.provider, { label: k.provider, sampleModel: "your-model" });
-      }
+      const prev = map.get(k.provider);
+      const merged = [...new Set([...(k.models ?? []), ...(prev?.models ?? [])])];
+      map.set(k.provider, {
+        label: k.display_name ? `${k.display_name} (${k.provider})` : prev?.label ?? k.provider,
+        sampleModel: merged[0] ?? prev?.sampleModel ?? "your-model",
+        models: merged,
+      });
     }
     return [...map.entries()];
   })();
 
   const activeEntry = providerOptions.find(([id]) => id === selectedProv) ?? providerOptions[0];
   const provId = activeEntry[0];
-  const sampleModel = activeEntry[1].sampleModel;
+  const availModels = activeEntry[1].models;
+  const sampleModel =
+    selectedModelOverride && availModels.includes(selectedModelOverride)
+      ? selectedModelOverride
+      : activeEntry[1].sampleModel;
   const fullModel = `${provId}/${sampleModel}`;
   const compatBase = `${baseUrl}/compat`;
   const authHeaderLine = gw.auth_required ? `  -H "cf-aig-authorization: Bearer $SELVEDGE_API_TOKEN" \\\n` : "";
@@ -460,19 +487,40 @@ function ApiConnectDrawer({
           </div>
         </div>
 
-        <Select
-          label={t("ai.connect.targetProvider")}
-          className="w-full"
-          value={provId}
-          onValueChange={(v) => v && setSelectedProv(String(v))}
-          items={Object.fromEntries(providerOptions.map(([id, info]) => [id, info.label]))}
-        >
-          {providerOptions.map(([id, info]) => (
-            <Select.Option key={id} value={id}>
-              {info.label}
-            </Select.Option>
-          ))}
-        </Select>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Select
+            label={t("ai.connect.targetProvider")}
+            className="w-full"
+            value={provId}
+            onValueChange={(v) => {
+              if (!v) return;
+              setSelectedProv(String(v));
+              setSelectedModelOverride("");
+            }}
+            items={Object.fromEntries(providerOptions.map(([id, info]) => [id, info.label]))}
+          >
+            {providerOptions.map(([id, info]) => (
+              <Select.Option key={id} value={id}>
+                {info.label}
+              </Select.Option>
+            ))}
+          </Select>
+          {availModels.length > 0 && (
+            <Select
+              label={t("ai.model")}
+              className="w-full"
+              value={sampleModel}
+              onValueChange={(v) => v && setSelectedModelOverride(String(v))}
+              items={Object.fromEntries(availModels.map((m) => [m, m]))}
+            >
+              {availModels.map((m) => (
+                <Select.Option key={m} value={m}>
+                  {m}
+                </Select.Option>
+              ))}
+            </Select>
+          )}
+        </div>
 
         {protocol !== "worker" && (
           <div className="flex flex-col gap-1">
@@ -746,8 +794,9 @@ function ProviderKeysTab({
               <Table.Header>
                 <Table.Row>
                   <Table.Head>{t("ai.provider")}</Table.Head>
+                  <Table.Head>{t("ai.apiProtocol")}</Table.Head>
+                  <Table.Head>{t("ai.modelsSection")}</Table.Head>
                   <Table.Head>{t("ai.compatModelPrefix")}</Table.Head>
-                  <Table.Head>{t("ai.alias")}</Table.Head>
                   <Table.Head>{t("ai.baseUrl")}</Table.Head>
                   <Table.Head>{t("common.status")}</Table.Head>
                   <Table.Head />
@@ -757,19 +806,36 @@ function ProviderKeysTab({
                 {list.map((k) => {
                   const isCustom = k.provider.startsWith("custom/");
                   const builtin = BUILTIN_PROVIDERS.find((b) => b.id === k.provider);
+                  const firstModel = k.models?.[0] ?? builtin?.sampleModel ?? "model";
                   return (
                     <Table.Row key={k.id}>
                       <Table.Cell>
-                        <div className="flex items-center gap-1.5">
-                          <Mono className="text-xs font-medium">{k.provider}</Mono>
-                          {isCustom && <Badge variant="info">{t("ai.customBadge")}</Badge>}
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <Mono className="text-xs font-medium">{k.provider}</Mono>
+                            {isCustom && <Badge variant="info">{t("ai.customBadge")}</Badge>}
+                            {k.alias !== "default" && <Badge variant="neutral">{k.alias}</Badge>}
+                          </div>
+                          {k.display_name && <span className="text-xs text-kumo-subtle">{k.display_name}</span>}
                         </div>
                       </Table.Cell>
-                      <Table.Cell>
-                        <CopyChip value={`${k.provider}/${builtin?.sampleModel ?? "model"}`} label={`${k.provider}/…`} />
+                      <Table.Cell className="whitespace-nowrap">
+                        <Badge variant="neutral">{protocolShortLabel(k.api_protocol)}</Badge>
+                      </Table.Cell>
+                      <Table.Cell className="whitespace-nowrap">
+                        {k.models && k.models.length > 0 ? (
+                          <div className="flex items-center gap-1">
+                            <Mono className="max-w-36 truncate text-xs">{k.models[0]}</Mono>
+                            {k.models.length > 1 && (
+                              <Badge variant="neutral" className="tabular-nums">{`+${k.models.length - 1}`}</Badge>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-xs text-kumo-subtle">{"—"}</span>
+                        )}
                       </Table.Cell>
                       <Table.Cell>
-                        <Badge variant="neutral">{k.alias}</Badge>
+                        <CopyChip value={`${k.provider}/${firstModel}`} label={`${k.provider}/${firstModel}`} />
                       </Table.Cell>
                       <Table.Cell>
                         <Mono className="max-w-xs truncate text-xs text-kumo-subtle">
@@ -889,6 +955,12 @@ function ProviderKeyDialog({
   const [customSlug, setCustomSlug] = useState<string>(
     initialIsCustom && initial ? initial.provider.replace(/^custom\//, "") : "",
   );
+  const [displayName, setDisplayName] = useState<string>(initial?.display_name ?? "");
+  const [apiProtocol, setApiProtocol] = useState<AiApiProtocol>(
+    (initial?.api_protocol as AiApiProtocol) ?? defaultProtocolForProvider(initial?.provider ?? "openai"),
+  );
+  const [models, setModels] = useState<string[]>(initial?.models ?? []);
+  const [discovering, setDiscovering] = useState(false);
   const [alias, setAlias] = useState(initial?.alias ?? "default");
   const [baseUrl, setBaseUrl] = useState(initial?.base_url ?? "");
   const [secret, setSecret] = useState("");
@@ -925,6 +997,9 @@ function ProviderKeyDialog({
         json: {
           provider: resolvedProvider,
           alias: alias.trim() || "default",
+          display_name: displayName.trim() || null,
+          api_protocol: apiProtocol,
+          models,
           base_url: baseUrl.trim() || null,
           secret: secret.trim() ? secret.trim() : null,
           extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
@@ -934,47 +1009,82 @@ function ProviderKeyDialog({
     { done: t("ai.keySaved"), invalidate: [["ai-keys", gwId]] },
   );
 
+  const discoverModels = async () => {
+    setDiscovering(true);
+    try {
+      const res = await call<{ models: string[] }>(
+        `/ai-gateway/gateways/${encodeURIComponent(gwId)}/provider-keys/discover-models`,
+        {
+          method: "POST",
+          json: {
+            provider: resolvedProvider,
+            alias: alias.trim() || "default",
+            base_url: baseUrl.trim() || null,
+            api_protocol: apiProtocol,
+            secret: secret.trim() ? secret.trim() : null,
+            extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
+          },
+        },
+      );
+      const merged = [...new Set([...models, ...(res.models ?? [])])];
+      setModels(merged);
+      notifyDone(t("ai.modelsFetched", { count: res.models?.length ?? 0 }));
+    } catch (e) {
+      notifyFailed(e, t);
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
   const missingCustomFields = mode === "custom" && (!normalizedSlug || !baseUrl.trim());
   const missingBuiltinSecret = mode === "builtin" && !initial && !secret.trim();
   const selectedBuiltin = BUILTIN_PROVIDERS.find((p) => p.id === builtinProvider);
+  const canDiscover = mode === "custom" ? Boolean(baseUrl.trim()) : true;
 
   return (
     <FormDialog
       open
       onOpenChange={(o) => !o && onClose()}
       title={initial ? t("ai.editKey") : t("ai.addKey")}
-      description={t("ai.keysHelp")}
       submitLabel={t("common.save")}
       disabled={missingCustomFields || missingBuiltinSecret || !parsedHeaders.ok}
       onSubmit={async () => {
         await save.mutateAsync();
       }}
     >
-      <div className="flex flex-col gap-3.5">
+      <div className="flex flex-col gap-4">
         {!initial && (
-          <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-kumo-line bg-kumo-canvas p-1">
-            <button
-              type="button"
-              onClick={() => setMode("builtin")}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                mode === "builtin"
-                  ? "bg-kumo-base text-kumo-default shadow-xs"
-                  : "text-kumo-subtle hover:text-kumo-default"
-              }`}
-            >
-              {t("ai.providerModeBuiltin")}
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("custom")}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                mode === "custom"
-                  ? "bg-kumo-base text-kumo-default shadow-xs"
-                  : "text-kumo-subtle hover:text-kumo-default"
-              }`}
-            >
-              {t("ai.providerModeCustom")}
-            </button>
+          <div className="flex flex-col gap-2">
+            <div className="inline-grid w-fit grid-cols-2 gap-1 rounded-lg border border-kumo-line bg-kumo-canvas p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("builtin");
+                  setApiProtocol(defaultProtocolForProvider(builtinProvider));
+                }}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  mode === "builtin"
+                    ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
+                    : "text-kumo-subtle hover:text-kumo-default"
+                }`}
+              >
+                {t("ai.providerModeBuiltin")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode("custom")}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  mode === "custom"
+                    ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
+                    : "text-kumo-subtle hover:text-kumo-default"
+                }`}
+              >
+                {t("ai.providerModeCustom")}
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed text-kumo-subtle">
+              {mode === "custom" ? t("ai.customProviderHelp") : t("ai.keysHelp")}
+            </p>
           </div>
         )}
 
@@ -985,7 +1095,12 @@ function ProviderKeyDialog({
               className="w-full"
               disabled={Boolean(initial)}
               value={builtinProvider}
-              onValueChange={(v) => v && setBuiltinProvider(String(v))}
+              onValueChange={(v) => {
+                if (!v) return;
+                const next = String(v);
+                setBuiltinProvider(next);
+                setApiProtocol(defaultProtocolForProvider(next));
+              }}
               items={Object.fromEntries(BUILTIN_PROVIDERS.map((p) => [p.id, `${p.label} (${p.id})`]))}
             >
               {BUILTIN_PROVIDERS.map((p) => (
@@ -995,56 +1110,98 @@ function ProviderKeyDialog({
               ))}
             </Select>
             <Input
-              label={t("ai.alias")}
-              value={alias}
-              disabled={Boolean(initial)}
-              onChange={(e) => setAlias(e.target.value)}
+              label={t("ai.displayName")}
+              placeholder={selectedBuiltin?.label ?? "OpenAI"}
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
             />
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Input
-              label={t("ai.customSlug")}
-              description={normalizedSlug ? `custom/${normalizedSlug}` : "custom/<slug>"}
-              placeholder="my-vllm"
+              label={t("ai.providerId")}
+              description={t("ai.providerIdHelp", { id: normalizedSlug ? `custom/${normalizedSlug}` : "custom/<id>" })}
+              placeholder="acme-gateway"
               value={customSlug}
               disabled={Boolean(initial)}
               onChange={(e) => setCustomSlug(e.target.value)}
               required
             />
             <Input
+              label={t("ai.displayName")}
+              placeholder={t("ai.displayName")}
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+            />
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Select
+            label={t("ai.apiProtocol")}
+            className="w-full"
+            value={apiProtocol}
+            onValueChange={(v) => v && setApiProtocol(String(v) as AiApiProtocol)}
+            items={Object.fromEntries(API_PROTOCOLS.map((p) => [p.id, p.label]))}
+          >
+            {API_PROTOCOLS.map((p) => (
+              <Select.Option key={p.id} value={p.id}>
+                {p.label}
+              </Select.Option>
+            ))}
+          </Select>
+          <Input
+            label={mode === "custom" ? t("ai.apiBaseUrl") : t("ai.baseUrlOptional")}
+            placeholder={
+              mode === "custom"
+                ? "https://gateway.example/v1"
+                : selectedBuiltin?.defaultUrl ?? "https://api.example.com/v1"
+            }
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            required={mode === "custom"}
+          />
+        </div>
+
+        <Input
+          label={mode === "custom" ? t("ai.apiKeyOptional") : t("ai.apiKeySecret")}
+          type="password"
+          placeholder={initial ? t("obs.keepSecret") : t("ai.apiKeyPlaceholder")}
+          value={secret}
+          onChange={(e) => setSecret(e.target.value)}
+          required={mode === "builtin" && !initial}
+        />
+
+        <AiModelListEditor
+          models={models}
+          onChange={setModels}
+          onDiscover={discoverModels}
+          discovering={discovering}
+          canDiscover={canDiscover}
+        />
+
+        <details className="rounded-lg border border-kumo-hairline bg-kumo-canvas px-3.5 py-2.5 text-xs">
+          <summary className="cursor-pointer font-medium text-kumo-subtle select-none">
+            {t("ai.advancedOptions")}
+          </summary>
+          <div className="mt-3 flex flex-col gap-3">
+            <Input
               label={t("ai.alias")}
               value={alias}
               disabled={Boolean(initial)}
               onChange={(e) => setAlias(e.target.value)}
             />
+            <InputArea
+              label={t("ai.extraHeaders")}
+              placeholder='{"x-api-key": "..."}'
+              value={headersText}
+              onValueChange={setHeadersText}
+              rows={2}
+              spellCheck={false}
+            />
+            <Switch label={t("edge.enabled")} checked={enabled} onCheckedChange={setEnabled} />
           </div>
-        )}
-
-        <Input
-          label={mode === "custom" ? t("ai.baseUrl") : t("ai.baseUrlOptional")}
-          placeholder={mode === "custom" ? "https://llm.example.com/v1" : selectedBuiltin?.defaultUrl ?? "https://api.example.com/v1"}
-          value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
-          required={mode === "custom"}
-        />
-        <Input
-          label={mode === "custom" ? t("ai.apiKeyOptional") : t("ai.apiKeySecret")}
-          type="password"
-          placeholder={initial ? t("obs.keepSecret") : ""}
-          value={secret}
-          onChange={(e) => setSecret(e.target.value)}
-          required={mode === "builtin" && !initial}
-        />
-        <InputArea
-          label={t("ai.extraHeaders")}
-          placeholder='{"x-api-key": "..."}'
-          value={headersText}
-          onValueChange={setHeadersText}
-          rows={3}
-          spellCheck={false}
-        />
-        <Switch label={t("edge.enabled")} checked={enabled} onCheckedChange={setEnabled} />
+        </details>
       </div>
     </FormDialog>
   );

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use axum::Router;
 use axum::extract::{Path, Query, State as AxState};
 use axum::response::Response;
-use axum::routing::{delete, get, put};
+use axum::routing::{delete, get, post, put};
 use selvedge_store::Principal;
 use selvedge_store::ai_gateway::{
     AiGatewayInput, AiLogFilter, AiModelPriceInput, AiPlatformProviderInput, AiProviderKeyInput,
@@ -24,10 +24,14 @@ pub fn routes() -> Router<State> {
             "/client/v4/accounts/{account}/ai-gateway/gateways/{id}",
             get(get_gateway).put(update_gateway).delete(delete_gateway),
         )
-        // Tenant BYOK Provider Keys
+        // Tenant BYOK Provider Keys & Model Discovery
         .route(
             "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/provider-keys",
             get(list_provider_keys).put(upsert_provider_key).post(upsert_provider_key),
+        )
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/provider-keys/discover-models",
+            post(discover_tenant_models),
         )
         .route(
             "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/provider-keys/{key_id}",
@@ -67,6 +71,7 @@ pub fn routes() -> Router<State> {
             "/client/v4/admin/ai-gateway/providers",
             get(admin_list_providers).post(admin_upsert_provider).put(admin_upsert_provider),
         )
+        .route("/client/v4/admin/ai-gateway/providers/discover-models", post(admin_discover_models))
         .route("/client/v4/admin/ai-gateway/providers/{provider}", delete(admin_delete_provider))
         .route(
             "/client/v4/admin/ai-gateway/prices",
@@ -259,6 +264,12 @@ struct ProviderKeyBody {
     #[serde(default = "default_alias")]
     alias: String,
     #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    api_protocol: Option<String>,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
     base_url: Option<String>,
     #[serde(default)]
     secret: Option<String>,
@@ -270,6 +281,42 @@ struct ProviderKeyBody {
 
 fn default_alias() -> String {
     "default".into()
+}
+
+fn default_protocol_for(provider: &str) -> &'static str {
+    match provider {
+        "anthropic" => "anthropic-messages",
+        "google-ai-studio" => "gemini",
+        _ => "openai-chat",
+    }
+}
+
+fn normalize_api_protocol(raw: Option<&str>, provider: &str) -> ApiResult<String> {
+    let proto = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| default_protocol_for(provider).to_owned());
+    if !matches!(proto.as_str(), "openai-chat" | "openai-responses" | "anthropic-messages" | "gemini") {
+        return Err(ApiError::bad_request(
+            "api_protocol must be `openai-chat`, `openai-responses`, `anthropic-messages`, or `gemini`",
+        ));
+    }
+    Ok(proto)
+}
+
+fn normalize_models(models: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in models {
+        let s = m.trim().to_owned();
+        if !s.is_empty() && s.len() <= 200 && !out.contains(&s) {
+            out.push(s);
+            if out.len() >= 200 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 async fn list_provider_keys(
@@ -307,6 +354,14 @@ async fn upsert_provider_key(
     if provider.starts_with("custom/") && base_url.is_none() {
         return Err(ApiError::bad_request("custom/<slug> providers require a public base_url"));
     }
+    let api_protocol = normalize_api_protocol(body.api_protocol.as_deref(), &provider)?;
+    let display_name = body
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect::<String>());
+    let models = normalize_models(body.models);
     let key = state
         .db
         .upsert_ai_provider_key(
@@ -316,6 +371,9 @@ async fn upsert_provider_key(
             &AiProviderKeyInput {
                 provider,
                 alias,
+                display_name,
+                api_protocol,
+                models,
                 base_url,
                 secret: body.secret,
                 extra_headers: body.extra_headers,
@@ -325,6 +383,142 @@ async fn upsert_provider_key(
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(ok(json!(key)))
+}
+
+#[derive(Deserialize)]
+struct DiscoverModelsBody {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default = "default_alias")]
+    alias: String,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_protocol: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    allow_private_network: bool,
+}
+
+async fn run_discover_models(
+    base_url: &str,
+    api_protocol: &str,
+    secret: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+) -> ApiResult<Vec<String>> {
+    let base = base_url.trim().trim_end_matches('/');
+    let url = match api_protocol {
+        "anthropic-messages" => {
+            if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            }
+        }
+        "gemini" => format!("{base}/v1beta/models"),
+        _ => format!("{base}/models"),
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(anyhow::Error::from)?;
+    let mut req = client.get(&url);
+    if let Some(sec) = secret.map(str::trim).filter(|s| !s.is_empty()) {
+        match api_protocol {
+            "anthropic-messages" => {
+                req = req.header("x-api-key", sec).header("anthropic-version", "2023-06-01");
+            }
+            "gemini" => {
+                req = req.header("x-goog-api-key", sec);
+            }
+            _ => {
+                let val = if sec.contains(' ') { sec.to_owned() } else { format!("Bearer {sec}") };
+                req = req.header("authorization", val);
+            }
+        }
+    } else if api_protocol == "anthropic-messages" {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
+    for (k, v) in extra_headers {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Failed to reach upstream models endpoint: {e}")))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let preview: String = body.chars().take(240).collect();
+        return Err(ApiError::bad_request(format!("Upstream returned HTTP {}: {preview}", status.as_u16())));
+    }
+    let json_val: Value = serde_json::from_str(&body)
+        .map_err(|_| ApiError::bad_request("Upstream /models response was not valid JSON"))?;
+    let mut found = Vec::new();
+    if let Some(arr) = json_val.get("data").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                found.push(id.to_owned());
+            }
+        }
+    } else if let Some(arr) = json_val.get("models").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(name) = item.get("name").or_else(|| item.get("id")).and_then(Value::as_str) {
+                found.push(name.strip_prefix("models/").unwrap_or(name).to_owned());
+            }
+        }
+    } else if let Some(arr) = json_val.as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                found.push(s.to_owned());
+            } else if let Some(id) = item.get("id").and_then(Value::as_str) {
+                found.push(id.to_owned());
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found.truncate(200);
+    Ok(found)
+}
+
+async fn discover_tenant_models(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, gw_id)): Path<(String, String)>,
+    JsonBody(body): JsonBody<DiscoverModelsBody>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    if state.db.get_ai_gateway(account_id.as_str(), &gw_id).await?.is_none() {
+        return Err(ApiError::not_found("AI Gateway not found"));
+    }
+    let prov = body.provider.as_deref().map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let api_protocol = normalize_api_protocol(body.api_protocol.as_deref(), &prov)?;
+    let raw_url = match body.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => u.to_owned(),
+        None => crate::ai_gateway::builtin_provider_base_url(&prov)
+            .ok_or_else(|| ApiError::bad_request("base_url is required to discover models"))?
+            .to_owned(),
+    };
+    let validated_url =
+        crate::ai_gateway::validate_public_provider_url(&raw_url).map_err(ApiError::bad_request)?;
+    let stored_secret = if body.secret.as_deref().map(str::trim).unwrap_or("").is_empty() && !prov.is_empty()
+    {
+        state
+            .db
+            .get_ai_provider_key_secret(&state.secrets, account_id.as_str(), &gw_id, &prov, body.alias.trim())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let secret = body.secret.as_deref().map(str::trim).filter(|s| !s.is_empty()).or(stored_secret.as_deref());
+    let models = run_discover_models(&validated_url, &api_protocol, secret, &body.extra_headers).await?;
+    Ok(ok(json!({ "models": models })))
 }
 
 async fn delete_provider_key(
@@ -558,6 +752,8 @@ async fn get_account_credits(
             json!({
                 "provider": p.provider,
                 "display_name": p.display_name,
+                "api_protocol": p.api_protocol,
+                "models": p.models,
                 "is_custom": p.provider.starts_with("custom/"),
             })
         })
@@ -576,6 +772,10 @@ async fn get_account_credits(
 struct PlatformProviderBody {
     provider: String,
     display_name: String,
+    #[serde(default)]
+    api_protocol: Option<String>,
+    #[serde(default)]
+    models: Vec<String>,
     base_url: String,
     #[serde(default)]
     allow_private_network: bool,
@@ -619,6 +819,8 @@ async fn admin_upsert_provider(
     if !body.allow_private_network {
         crate::ai_gateway::validate_public_provider_url(&base_url).map_err(ApiError::bad_request)?;
     }
+    let api_protocol = normalize_api_protocol(body.api_protocol.as_deref(), &provider)?;
+    let models = normalize_models(body.models);
     let saved = state
         .db
         .upsert_ai_platform_provider(
@@ -626,6 +828,8 @@ async fn admin_upsert_provider(
             &AiPlatformProviderInput {
                 provider,
                 display_name,
+                api_protocol,
+                models,
                 base_url,
                 allow_private_network: body.allow_private_network,
                 secret: body.secret,
@@ -637,6 +841,38 @@ async fn admin_upsert_provider(
         )
         .await?;
     Ok(ok(json!(saved)))
+}
+
+async fn admin_discover_models(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    JsonBody(body): JsonBody<DiscoverModelsBody>,
+) -> ApiResult<Response> {
+    require_admin(&caller)?;
+    let prov = body.provider.as_deref().map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let api_protocol = normalize_api_protocol(body.api_protocol.as_deref(), &prov)?;
+    let base_url = match body.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => u.trim_end_matches('/').to_owned(),
+        None => crate::ai_gateway::builtin_provider_base_url(&prov)
+            .ok_or_else(|| ApiError::bad_request("base_url is required to discover models"))?
+            .to_owned(),
+    };
+    let parsed = url::Url::parse(&base_url).map_err(|_| ApiError::bad_request("invalid base_url"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::bad_request("base_url must use http or https"));
+    }
+    if !body.allow_private_network {
+        crate::ai_gateway::validate_public_provider_url(&base_url).map_err(ApiError::bad_request)?;
+    }
+    let stored_secret = if body.secret.as_deref().map(str::trim).unwrap_or("").is_empty() && !prov.is_empty()
+    {
+        state.db.get_ai_platform_provider_secret(&state.secrets, &prov).await.ok().flatten()
+    } else {
+        None
+    };
+    let secret = body.secret.as_deref().map(str::trim).filter(|s| !s.is_empty()).or(stored_secret.as_deref());
+    let models = run_discover_models(&base_url, &api_protocol, secret, &body.extra_headers).await?;
+    Ok(ok(json!({ "models": models })))
 }
 
 async fn admin_delete_provider(

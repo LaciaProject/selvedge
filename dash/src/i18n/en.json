@@ -1732,8 +1732,8 @@
     "compatModelPrefix": "Compat model prefix",
     "customBadge": "Custom",
     "editKey": "Edit provider key",
-    "providerModeBuiltin": "Built-in provider",
-    "providerModeCustom": "Custom provider (custom/*)",
+    "providerModeBuiltin": "Third-party provider",
+    "providerModeCustom": "Custom model API",
     "customSlug": "Custom provider slug",
     "apiKeyOptional": "API key (optional for custom / keyless endpoints)",
     "extraHeaders": "Custom upstream headers (JSON, optional)",
@@ -1749,6 +1749,19 @@
       "targetProvider": "Target provider (for sample snippet)",
       "endpoint": "Request endpoint",
       "universal": "Universal Fallback"
-    }
+    },
+    "customProviderHelp": "Connect a relay, self-hosted vLLM/Ollama service, or any OpenAI / Anthropic / Gemini compatible API with its URL, protocol, and models.",
+    "providerId": "Provider ID",
+    "providerIdHelp": "Lowercase identifier used in model routing ({{id}}).",
+    "displayName": "Display name",
+    "apiProtocol": "API protocol",
+    "apiBaseUrl": "API base URL",
+    "apiKeyPlaceholder": "Enter API key",
+    "modelsSection": "Models",
+    "fetchModels": "Fetch models",
+    "addModel": "Add model",
+    "modelIdPlaceholder": "Model ID (e.g. gpt-4o-mini or claude-sonnet-4-5)",
+    "modelsFetched": "Discovered {{count}} available models",
+    "advancedOptions": "Advanced options (alias, custom headers, status)"
   }
 }

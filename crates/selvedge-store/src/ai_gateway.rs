@@ -78,6 +78,9 @@ pub struct AiProviderKey {
     pub gateway_id: String,
     pub provider: String,
     pub alias: String,
+    pub display_name: Option<String>,
+    pub api_protocol: String,
+    pub models: Vec<String>,
     pub base_url: Option<String>,
     pub extra_headers: BTreeMap<String, String>,
     pub enabled: bool,
@@ -89,6 +92,9 @@ pub struct AiProviderKey {
 pub struct AiProviderKeyInput {
     pub provider: String,
     pub alias: String,
+    pub display_name: Option<String>,
+    pub api_protocol: String,
+    pub models: Vec<String>,
     pub base_url: Option<String>,
     /// `None` on update keeps existing secret when a key already exists.
     pub secret: Option<String>,
@@ -101,6 +107,8 @@ pub struct AiPlatformProvider {
     pub id: String,
     pub provider: String,
     pub display_name: String,
+    pub api_protocol: String,
+    pub models: Vec<String>,
     pub base_url: String,
     pub allow_private_network: bool,
     pub has_secret: bool,
@@ -116,6 +124,8 @@ pub struct AiPlatformProvider {
 pub struct AiPlatformProviderInput {
     pub provider: String,
     pub display_name: String,
+    pub api_protocol: String,
+    pub models: Vec<String>,
     pub base_url: String,
     pub allow_private_network: bool,
     /// `None` keeps existing secret on update; `Some("")` clears secret (for keyless internal vLLM).
@@ -356,6 +366,7 @@ pub struct GatewayByokKey {
     pub gateway_id: String,
     pub provider: String,
     pub alias: String,
+    pub api_protocol: String,
     pub base_url: Option<String>,
     pub secret: String,
     pub extra_headers: BTreeMap<String, String>,
@@ -365,6 +376,7 @@ pub struct GatewayByokKey {
 pub struct GatewayPlatformProvider {
     pub provider: String,
     pub display_name: String,
+    pub api_protocol: String,
     pub base_url: String,
     pub allow_private_network: bool,
     pub secret: Option<String>,
@@ -423,6 +435,7 @@ fn row_to_provider_key(r: &tokio_postgres::Row) -> AiProviderKey {
     let created: SystemTime = r.get(8);
     let updated: SystemTime = r.get(9);
     let extra_headers: BTreeMap<String, String> = serde_json::from_value(r.get(6)).unwrap_or_default();
+    let models: Vec<String> = serde_json::from_value(r.get(12)).unwrap_or_default();
     AiProviderKey {
         id: r.get(0),
         account_id: r.get(1),
@@ -434,6 +447,9 @@ fn row_to_provider_key(r: &tokio_postgres::Row) -> AiProviderKey {
         enabled: r.get(7),
         created_at: rfc3339(created),
         updated_at: rfc3339(updated),
+        display_name: r.get(10),
+        api_protocol: r.get(11),
+        models,
     }
 }
 
@@ -443,6 +459,7 @@ fn row_to_platform_provider(r: &tokio_postgres::Row) -> AiPlatformProvider {
     let allowed_accounts: Vec<String> = serde_json::from_value(r.get(8)).unwrap_or_default();
     let created: SystemTime = r.get(10);
     let updated: SystemTime = r.get(11);
+    let models: Vec<String> = serde_json::from_value(r.get(13)).unwrap_or_default();
     AiPlatformProvider {
         id: r.get(0),
         provider: r.get(1),
@@ -456,6 +473,8 @@ fn row_to_platform_provider(r: &tokio_postgres::Row) -> AiPlatformProvider {
         enabled: r.get(9),
         created_at: rfc3339(created),
         updated_at: rfc3339(updated),
+        api_protocol: r.get(12),
+        models,
     }
 }
 
@@ -688,7 +707,8 @@ impl Db {
         let c = self.client().await?;
         let rows = c
             .query(
-                "SELECT id, account_id, gateway_id, provider, alias, base_url, extra_headers, enabled, created_at, updated_at
+                "SELECT id, account_id, gateway_id, provider, alias, base_url, extra_headers, enabled,
+                        created_at, updated_at, display_name, api_protocol, models_json
                  FROM ai_provider_keys
                  WHERE account_id = $1 AND gateway_id = $2
                  ORDER BY provider ASC, alias ASC",
@@ -696,6 +716,30 @@ impl Db {
             )
             .await?;
         Ok(rows.iter().map(row_to_provider_key).collect())
+    }
+
+    pub async fn get_ai_provider_key_secret(
+        &self,
+        secrets: &SecretBox,
+        account_id: &str,
+        gateway_id: &str,
+        provider: &str,
+        alias: &str,
+    ) -> Result<Option<String>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                "SELECT secret_enc FROM ai_provider_keys
+                 WHERE account_id = $1 AND gateway_id = $2 AND provider = $3 AND alias = $4",
+                &[&account_id, &gateway_id, &provider, &alias],
+            )
+            .await?;
+        let Some(r) = row else { return Ok(None) };
+        let enc: Vec<u8> = r.get(0);
+        let aad = byok_aad(account_id, gateway_id, provider, alias);
+        let plain = secrets.open(&enc, &aad)?;
+        let s = String::from_utf8_lossy(&plain).into_owned();
+        Ok((!s.is_empty()).then_some(s))
     }
 
     pub async fn upsert_ai_provider_key(
@@ -723,18 +767,24 @@ impl Db {
         };
         let id = HexId::random().to_string();
         let headers = serde_json::to_value(&input.extra_headers)?;
+        let models_json = serde_json::to_value(&input.models)?;
         let row = c
             .query_one(
                 "INSERT INTO ai_provider_keys
-                    (id, account_id, gateway_id, provider, alias, base_url, secret_enc, extra_headers, enabled)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                    (id, account_id, gateway_id, provider, alias, base_url, secret_enc, extra_headers,
+                     enabled, display_name, api_protocol, models_json)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
                  ON CONFLICT (account_id, gateway_id, provider, alias) DO UPDATE SET
                     base_url = EXCLUDED.base_url,
                     secret_enc = EXCLUDED.secret_enc,
                     extra_headers = EXCLUDED.extra_headers,
                     enabled = EXCLUDED.enabled,
+                    display_name = EXCLUDED.display_name,
+                    api_protocol = EXCLUDED.api_protocol,
+                    models_json = EXCLUDED.models_json,
                     updated_at = now()
-                 RETURNING id, account_id, gateway_id, provider, alias, base_url, extra_headers, enabled, created_at, updated_at",
+                 RETURNING id, account_id, gateway_id, provider, alias, base_url, extra_headers, enabled,
+                           created_at, updated_at, display_name, api_protocol, models_json",
                 &[
                     &id,
                     &account_id,
@@ -745,6 +795,9 @@ impl Db {
                     &secret_enc,
                     &headers,
                     &input.enabled,
+                    &input.display_name,
+                    &input.api_protocol,
+                    &models_json,
                 ],
             )
             .await?;
@@ -770,12 +823,30 @@ impl Db {
         let rows = c
             .query(
                 "SELECT id, provider, display_name, base_url, allow_private_network, secret_enc,
-                        extra_headers, default_allowed, allowed_accounts, enabled, created_at, updated_at
+                        extra_headers, default_allowed, allowed_accounts, enabled, created_at, updated_at,
+                        api_protocol, models_json
                  FROM ai_platform_providers ORDER BY provider ASC",
                 &[],
             )
             .await?;
         Ok(rows.iter().map(row_to_platform_provider).collect())
+    }
+
+    pub async fn get_ai_platform_provider_secret(
+        &self,
+        secrets: &SecretBox,
+        provider: &str,
+    ) -> Result<Option<String>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt("SELECT secret_enc FROM ai_platform_providers WHERE provider = $1", &[&provider])
+            .await?;
+        let Some(r) = row else { return Ok(None) };
+        let enc: Option<Vec<u8>> = r.get(0);
+        let Some(ct) = enc else { return Ok(None) };
+        let plain = secrets.open(&ct, &platform_aad(provider))?;
+        let s = String::from_utf8_lossy(&plain).into_owned();
+        Ok((!s.is_empty()).then_some(s))
     }
 
     pub async fn upsert_ai_platform_provider(
@@ -798,12 +869,13 @@ impl Db {
         let id = HexId::random().to_string();
         let headers = serde_json::to_value(&input.extra_headers)?;
         let allowed = serde_json::to_value(&input.allowed_accounts)?;
+        let models_json = serde_json::to_value(&input.models)?;
         let row = c
             .query_one(
                 "INSERT INTO ai_platform_providers (
                     id, provider, display_name, base_url, allow_private_network, secret_enc,
-                    extra_headers, default_allowed, allowed_accounts, enabled
-                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                    extra_headers, default_allowed, allowed_accounts, enabled, api_protocol, models_json
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
                  ON CONFLICT (provider) DO UPDATE SET
                     display_name = EXCLUDED.display_name,
                     base_url = EXCLUDED.base_url,
@@ -813,9 +885,12 @@ impl Db {
                     default_allowed = EXCLUDED.default_allowed,
                     allowed_accounts = EXCLUDED.allowed_accounts,
                     enabled = EXCLUDED.enabled,
+                    api_protocol = EXCLUDED.api_protocol,
+                    models_json = EXCLUDED.models_json,
                     updated_at = now()
                  RETURNING id, provider, display_name, base_url, allow_private_network, secret_enc,
-                           extra_headers, default_allowed, allowed_accounts, enabled, created_at, updated_at",
+                           extra_headers, default_allowed, allowed_accounts, enabled, created_at, updated_at,
+                           api_protocol, models_json",
                 &[
                     &id,
                     &input.provider,
@@ -827,6 +902,8 @@ impl Db {
                     &input.default_allowed,
                     &allowed,
                     &input.enabled,
+                    &input.api_protocol,
+                    &models_json,
                 ],
             )
             .await?;
@@ -1715,7 +1792,7 @@ impl Db {
 
         let key_rows = c
             .query(
-                "SELECT account_id, gateway_id, provider, alias, base_url, secret_enc, extra_headers
+                "SELECT account_id, gateway_id, provider, alias, base_url, secret_enc, extra_headers, api_protocol
                  FROM ai_provider_keys WHERE enabled = TRUE",
                 &[],
             )
@@ -1730,12 +1807,14 @@ impl Db {
             let enc: Vec<u8> = r.get(5);
             let extra_headers: BTreeMap<String, String> =
                 serde_json::from_value(r.get(6)).unwrap_or_default();
+            let api_protocol: String = r.get(7);
             if let Ok(plain) = secrets.open(&enc, &byok_aad(&account_id, &gateway_id, &provider, &alias)) {
                 byok_keys.push(GatewayByokKey {
                     account_id,
                     gateway_id,
                     provider,
                     alias,
+                    api_protocol,
                     base_url,
                     secret: String::from_utf8_lossy(&plain).into_owned(),
                     extra_headers,
@@ -1746,7 +1825,7 @@ impl Db {
         let pp_rows = c
             .query(
                 "SELECT provider, display_name, base_url, allow_private_network, secret_enc,
-                        extra_headers, default_allowed, allowed_accounts
+                        extra_headers, default_allowed, allowed_accounts, api_protocol
                  FROM ai_platform_providers WHERE enabled = TRUE",
                 &[],
             )
@@ -1764,6 +1843,7 @@ impl Db {
             platform_providers.push(GatewayPlatformProvider {
                 provider,
                 display_name: r.get(1),
+                api_protocol: r.get(8),
                 base_url: r.get(2),
                 allow_private_network: r.get(3),
                 secret,

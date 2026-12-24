@@ -660,6 +660,17 @@ counter = {"n": 0}
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
+    def do_GET(self):
+        if self.path.endswith("/models"):
+            out = json.dumps({"object": "list", "data": [{"id": "gpt-4o-mini"}, {"id": "qwen2.5-72b"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        self.send_response(404)
+        self.end_headers()
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
@@ -831,7 +842,9 @@ check "Worker env.AI binding calls AI Gateway and returns logId" "yes" "$(printf
 # OpenAI Responses, and Custom Provider (`custom/<slug>`) unified compat support.
 check "AI Gateway credits API exposes ai_gateway_host" "ai.selvedge.test" "$(auth "$API/accounts/$ACCOUNT/ai-gateway/credits" | json '["result"]["ai_gateway_host"]')"
 check "admin creates custom/<slug> wholesale provider" "custom/my-llm" "$(admin -X POST "$API/admin/ai-gateway/providers" \
-  -d "{\"provider\":\"custom/my-llm\",\"display_name\":\"My Custom LLM\",\"base_url\":\"http://127.0.0.1:$MOCK_LLM_PORT/v1\",\"allow_private_network\":true,\"secret\":\"\",\"default_allowed\":true,\"enabled\":true}" | json '["result"]["provider"]')"
+  -d "{\"provider\":\"custom/my-llm\",\"display_name\":\"My Custom LLM\",\"api_protocol\":\"openai-chat\",\"models\":[\"gpt-4o-mini\",\"qwen2.5-72b\"],\"base_url\":\"http://127.0.0.1:$MOCK_LLM_PORT/v1\",\"allow_private_network\":true,\"secret\":\"\",\"default_allowed\":true,\"enabled\":true}" | json '["result"]["provider"]')"
+check "admin discover-models fetches upstream model list" "gpt-4o-mini" "$(admin -X POST "$API/admin/ai-gateway/providers/discover-models" \
+  -d "{\"provider\":\"custom/my-llm\",\"base_url\":\"http://127.0.0.1:$MOCK_LLM_PORT/v1\",\"api_protocol\":\"openai-chat\",\"allow_private_network\":true}" | json '["result"]["models"][0]')"
 settle
 
 ANTH_OUT=$(curl -s -X POST \

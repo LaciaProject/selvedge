@@ -9,10 +9,18 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import {
+  API_PROTOCOLS,
+  AiModelListEditor,
+  type AiApiProtocol,
+  defaultProtocolForProvider,
+  protocolShortLabel,
+} from "../../components/AiModelListEditor";
 import { ConfirmDelete, FormDialog } from "../../components/dialogs";
 import { Async, EmptyState, Mono, Section } from "../../components/ui";
 import { api } from "../../lib/api";
 import { useChange } from "../../lib/hooks";
+import { notifyDone, notifyFailed } from "../../lib/toast";
 import type { Account, AiAccountCredits, AiModelPrice, AiPlatformProvider } from "../../lib/types";
 
 function fmtUsd(micros: number): string {
@@ -77,6 +85,8 @@ export function AiWholesaleTab() {
               <Table.Header>
                 <Table.Row>
                   <Table.Head>{t("ai.provider")}</Table.Head>
+                  <Table.Head>{t("ai.apiProtocol")}</Table.Head>
+                  <Table.Head>{t("ai.modelsSection")}</Table.Head>
                   <Table.Head>{t("ai.baseUrl")}</Table.Head>
                   <Table.Head>{t("ai.admin.network")}</Table.Head>
                   <Table.Head>{t("common.status")}</Table.Head>
@@ -94,6 +104,21 @@ export function AiWholesaleTab() {
                         </div>
                         <span className="text-xs text-kumo-subtle">{p.display_name}</span>
                       </div>
+                    </Table.Cell>
+                    <Table.Cell className="whitespace-nowrap">
+                      <Badge variant="neutral">{protocolShortLabel(p.api_protocol)}</Badge>
+                    </Table.Cell>
+                    <Table.Cell className="whitespace-nowrap">
+                      {p.models && p.models.length > 0 ? (
+                        <div className="flex items-center gap-1">
+                          <Mono className="max-w-36 truncate text-xs">{p.models[0]}</Mono>
+                          {p.models.length > 1 && (
+                            <Badge variant="neutral" className="tabular-nums">{`+${p.models.length - 1}`}</Badge>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-xs text-kumo-subtle">{"—"}</span>
+                      )}
                     </Table.Cell>
                     <Table.Cell>
                       <Mono className="text-xs">{p.base_url}</Mono>
@@ -274,6 +299,11 @@ function PlatformProviderDialog({
     initialIsCustom && initial ? initial.provider.replace(/^custom\//, "") : "",
   );
   const [displayName, setDisplayName] = useState(initial?.display_name ?? "OpenAI Wholesale");
+  const [apiProtocol, setApiProtocol] = useState<AiApiProtocol>(
+    (initial?.api_protocol as AiApiProtocol) ?? defaultProtocolForProvider(initial?.provider ?? "openai"),
+  );
+  const [models, setModels] = useState<string[]>(initial?.models ?? []);
+  const [discovering, setDiscovering] = useState(false);
   const [baseUrl, setBaseUrl] = useState(initial?.base_url ?? "https://api.openai.com/v1");
   const [secret, setSecret] = useState("");
   const [headersText, setHeadersText] = useState(
@@ -310,6 +340,8 @@ function PlatformProviderDialog({
         json: {
           provider: resolvedProvider,
           display_name: displayName.trim(),
+          api_protocol: apiProtocol,
+          models,
           base_url: baseUrl.trim(),
           secret: secret.trim() ? secret.trim() : null,
           extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
@@ -320,6 +352,30 @@ function PlatformProviderDialog({
       }),
     { done: t("ai.admin.providerSaved"), invalidate: [["admin", "ai-providers"]] },
   );
+
+  const discoverModels = async () => {
+    setDiscovering(true);
+    try {
+      const res = await api<{ models: string[] }>("/client/v4/admin/ai-gateway/providers/discover-models", {
+        method: "POST",
+        json: {
+          provider: resolvedProvider,
+          base_url: baseUrl.trim(),
+          api_protocol: apiProtocol,
+          secret: secret.trim() ? secret.trim() : null,
+          extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
+          allow_private_network: allowPrivate,
+        },
+      });
+      const merged = [...new Set([...models, ...(res.models ?? [])])];
+      setModels(merged);
+      notifyDone(t("ai.modelsFetched", { count: res.models?.length ?? 0 }));
+    } catch (e) {
+      notifyFailed(e, t);
+    } finally {
+      setDiscovering(false);
+    }
+  };
 
   return (
     <FormDialog
@@ -334,38 +390,47 @@ function PlatformProviderDialog({
         await save.mutateAsync();
       }}
     >
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-4">
         {!initial && (
-          <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-kumo-line bg-kumo-canvas p-1">
-            <button
-              type="button"
-              onClick={() => setMode("builtin")}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                mode === "builtin"
-                  ? "bg-kumo-base text-kumo-default shadow-xs"
-                  : "text-kumo-subtle hover:text-kumo-default"
-              }`}
-            >
-              {t("ai.providerModeBuiltin")}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode("custom");
-                setAllowPrivate(true);
-                if (baseUrl === "https://api.openai.com/v1") setBaseUrl("");
-                if (displayName === "OpenAI Wholesale") setDisplayName("");
-              }}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                mode === "custom"
-                  ? "bg-kumo-base text-kumo-default shadow-xs"
-                  : "text-kumo-subtle hover:text-kumo-default"
-              }`}
-            >
-              {t("ai.providerModeCustom")}
-            </button>
+          <div className="flex flex-col gap-2">
+            <div className="inline-grid w-fit grid-cols-2 gap-1 rounded-lg border border-kumo-line bg-kumo-canvas p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("builtin");
+                  setApiProtocol(defaultProtocolForProvider(builtinProvider));
+                }}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  mode === "builtin"
+                    ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
+                    : "text-kumo-subtle hover:text-kumo-default"
+                }`}
+              >
+                {t("ai.providerModeBuiltin")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("custom");
+                  setAllowPrivate(true);
+                  if (baseUrl === "https://api.openai.com/v1") setBaseUrl("");
+                  if (displayName === "OpenAI Wholesale") setDisplayName("");
+                }}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  mode === "custom"
+                    ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
+                    : "text-kumo-subtle hover:text-kumo-default"
+                }`}
+              >
+                {t("ai.providerModeCustom")}
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed text-kumo-subtle">
+              {mode === "custom" ? t("ai.customProviderHelp") : t("ai.admin.providersHelp")}
+            </p>
           </div>
         )}
+
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {mode === "builtin" ? (
             <Select
@@ -377,6 +442,7 @@ function PlatformProviderDialog({
                 if (!v) return;
                 const next = String(v);
                 setBuiltinProvider(next);
+                setApiProtocol(defaultProtocolForProvider(next));
                 const found = ADMIN_BUILTIN_PROVIDERS.find((b) => b.id === next);
                 if (found && !initial) {
                   setBaseUrl(found.defaultUrl);
@@ -393,43 +459,83 @@ function PlatformProviderDialog({
             </Select>
           ) : (
             <Input
-              label={t("ai.customSlug")}
-              description={normalizedSlug ? `custom/${normalizedSlug}` : "custom/<slug>"}
-              placeholder="internal-vllm"
+              label={t("ai.providerId")}
+              description={t("ai.providerIdHelp", { id: normalizedSlug ? `custom/${normalizedSlug}` : "custom/<id>" })}
+              placeholder="acme-gateway"
               value={customSlug}
               disabled={Boolean(initial)}
               onChange={(e) => setCustomSlug(e.target.value)}
               required
             />
           )}
-          <Input label={t("common.name")} value={displayName} onChange={(e) => setDisplayName(e.target.value)} required />
+          <Input
+            label={t("ai.displayName")}
+            placeholder={t("ai.displayName")}
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            required
+          />
         </div>
-        <Input
-          label={t("ai.baseUrl")}
-          placeholder={mode === "custom" ? "http://vllm.ai.svc.cluster.local:8000/v1" : "https://api.openai.com/v1"}
-          value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
-          required
-        />
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Select
+            label={t("ai.apiProtocol")}
+            className="w-full"
+            value={apiProtocol}
+            onValueChange={(v) => v && setApiProtocol(String(v) as AiApiProtocol)}
+            items={Object.fromEntries(API_PROTOCOLS.map((p) => [p.id, p.label]))}
+          >
+            {API_PROTOCOLS.map((p) => (
+              <Select.Option key={p.id} value={p.id}>
+                {p.label}
+              </Select.Option>
+            ))}
+          </Select>
+          <Input
+            label={t("ai.apiBaseUrl")}
+            placeholder={mode === "custom" ? "https://gateway.example/v1" : "https://api.openai.com/v1"}
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            required
+          />
+        </div>
+
         <Input
           label={t("ai.apiKeyOptional")}
           type="password"
-          placeholder={initial ? t("obs.keepSecret") : ""}
+          placeholder={initial ? t("obs.keepSecret") : t("ai.apiKeyPlaceholder")}
           value={secret}
           onChange={(e) => setSecret(e.target.value)}
         />
-        <InputArea
-          label={t("ai.extraHeaders")}
-          placeholder='{"x-api-key": "..."}'
-          value={headersText}
-          onValueChange={setHeadersText}
-          rows={2}
-          spellCheck={false}
+
+        <AiModelListEditor
+          models={models}
+          onChange={setModels}
+          onDiscover={discoverModels}
+          discovering={discovering}
+          canDiscover={Boolean(baseUrl.trim())}
         />
+
         <div className="flex flex-col gap-2.5 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3">
           <Switch label={t("ai.admin.allowPrivateNet")} checked={allowPrivate} onCheckedChange={setAllowPrivate} />
           <Switch label={t("ai.admin.defaultAllowed")} checked={defaultAllowed} onCheckedChange={setDefaultAllowed} />
         </div>
+
+        <details className="rounded-lg border border-kumo-hairline bg-kumo-canvas px-3.5 py-2.5 text-xs">
+          <summary className="cursor-pointer font-medium text-kumo-subtle select-none">
+            {t("ai.advancedOptions")}
+          </summary>
+          <div className="mt-3">
+            <InputArea
+              label={t("ai.extraHeaders")}
+              placeholder='{"x-api-key": "..."}'
+              value={headersText}
+              onValueChange={setHeadersText}
+              rows={2}
+              spellCheck={false}
+            />
+          </div>
+        </details>
       </div>
     </FormDialog>
   );

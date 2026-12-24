@@ -69,11 +69,42 @@ fn provider_auth_header(provider: &str) -> &'static str {
     }
 }
 
-fn format_provider_auth_value(provider: &str, secret: &str) -> String {
-    if provider_auth_header(provider) == "authorization" && !secret.contains(' ') {
+fn protocol_auth_header(provider: &str, api_protocol: &str) -> &'static str {
+    match api_protocol {
+        "anthropic-messages" => "x-api-key",
+        "gemini" => "x-goog-api-key",
+        _ => provider_auth_header(provider),
+    }
+}
+
+fn format_protocol_auth_value(provider: &str, api_protocol: &str, secret: &str) -> String {
+    if protocol_auth_header(provider, api_protocol) == "authorization" && !secret.contains(' ') {
         format!("Bearer {secret}")
     } else {
         secret.to_owned()
+    }
+}
+
+fn resolve_upstream_protocol<'a>(
+    snap: &'a GatewayAiSnapshot,
+    account_id: &str,
+    gw_id: &str,
+    provider: &str,
+) -> &'a str {
+    if let Some(k) = snap
+        .byok_keys
+        .iter()
+        .find(|k| k.account_id == account_id && k.gateway_id == gw_id && k.provider == provider)
+    {
+        return k.api_protocol.as_str();
+    }
+    if let Some(pp) = snap.platform_providers.iter().find(|p| p.provider == provider) {
+        return pp.api_protocol.as_str();
+    }
+    match provider {
+        "anthropic" => "anthropic-messages",
+        "google-ai-studio" => "gemini",
+        _ => "openai-chat",
     }
 }
 
@@ -579,12 +610,20 @@ fn resolve_credentials(
                 })?
                 .to_owned(),
         };
+        let proto = k.api_protocol.as_str();
+        let hdr_name = protocol_auth_header(provider, proto);
+        let mut extra_headers = k.extra_headers.clone();
+        if proto == "anthropic-messages"
+            && !extra_headers.keys().any(|h| h.eq_ignore_ascii_case("anthropic-version"))
+        {
+            extra_headers.insert("anthropic-version".into(), "2023-06-01".into());
+        }
         return Ok(ResolvedUpstream {
             tier: "byok",
             base_url,
             auth_header: (!k.secret.trim().is_empty())
-                .then(|| (auth_name.to_owned(), format_provider_auth_value(provider, &k.secret))),
-            extra_headers: k.extra_headers.clone(),
+                .then(|| (hdr_name.to_owned(), format_protocol_auth_value(provider, proto, &k.secret))),
+            extra_headers,
         });
     }
 
@@ -649,16 +688,24 @@ fn resolve_credentials(
         }
     }
 
+    let proto = pp.api_protocol.as_str();
+    let hdr_name = protocol_auth_header(provider, proto);
+    let mut extra_headers = pp.extra_headers.clone();
+    if proto == "anthropic-messages"
+        && !extra_headers.keys().any(|h| h.eq_ignore_ascii_case("anthropic-version"))
+    {
+        extra_headers.insert("anthropic-version".into(), "2023-06-01".into());
+    }
     let auth_header = pp
         .secret
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(|s| (auth_name.to_owned(), format_provider_auth_value(provider, s)));
+        .map(|s| (hdr_name.to_owned(), format_protocol_auth_value(provider, proto, s)));
     Ok(ResolvedUpstream {
         tier: "wholesale",
         base_url: pp.base_url.trim_end_matches('/').to_owned(),
         auth_header,
-        extra_headers: pp.extra_headers.clone(),
+        extra_headers,
     })
 }
 
@@ -1901,6 +1948,7 @@ async fn handle_compat(
     let mut last_resp: Option<Response<Body>> = None;
     for (idx, cand) in candidates.into_iter().enumerate() {
         let mut payload = body_json.clone();
+        let upstream_proto = resolve_upstream_protocol(snap, &gw.account_id, &gw.id, &cand.provider);
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("model".into(), Value::String(cand.model.clone()));
             for (k, v) in &cand.extra_params {
@@ -1909,14 +1957,14 @@ async fn handle_compat(
             // Auto-inject `stream_options.include_usage` for OpenAI-compatible streaming usage accounting
             if stream_req
                 && norm_ep == "chat/completions"
-                && !matches!(cand.provider.as_str(), "anthropic" | "google-ai-studio")
+                && !matches!(upstream_proto, "anthropic-messages" | "gemini")
                 && !obj.contains_key("stream_options")
             {
                 obj.insert("stream_options".into(), json!({ "include_usage": true }));
             }
         }
-        let (upstream_path, query_str, final_body, translate_mode) = match norm_ep {
-            "chat/completions" if cand.provider == "anthropic" => {
+        let (upstream_path, query_str, final_body, translate_mode) = match (norm_ep, upstream_proto) {
+            ("chat/completions", "anthropic-messages") => {
                 let anth = translate_openai_to_anthropic(&payload, &cand.model);
                 (
                     "v1/messages".to_owned(),
@@ -1925,7 +1973,7 @@ async fn handle_compat(
                     TranslateMode::AnthropicToOpenAi(cand.model.clone()),
                 )
             }
-            "chat/completions" if cand.provider == "google-ai-studio" => {
+            ("chat/completions", "gemini") => {
                 let gem = translate_openai_to_gemini(&payload);
                 let ep = if stream_req {
                     format!("v1beta/models/{}:streamGenerateContent", cand.model)
@@ -1939,14 +1987,13 @@ async fn handle_compat(
                     TranslateMode::GeminiToOpenAi(cand.model.clone()),
                 )
             }
-            // Anthropic Messages unified compat: pass-through to Anthropic, or translate for OpenAI-compatible / Gemini providers
-            "messages" if cand.provider == "anthropic" => (
+            ("messages", "anthropic-messages") => (
                 "v1/messages".to_owned(),
                 None,
                 Bytes::from(serde_json::to_vec(&payload).unwrap_or_default()),
                 TranslateMode::None,
             ),
-            "messages" if cand.provider == "google-ai-studio" => {
+            ("messages", "gemini") => {
                 let openai_req = translate_anthropic_to_openai_req(&payload, &cand.model);
                 let gem = translate_openai_to_gemini(&openai_req);
                 let ep = if stream_req {
@@ -1961,7 +2008,7 @@ async fn handle_compat(
                     TranslateMode::GeminiToAnthropic(cand.model.clone()),
                 )
             }
-            "messages" => {
+            ("messages", _) => {
                 let openai_req = translate_anthropic_to_openai_req(&payload, &cand.model);
                 (
                     "chat/completions".to_owned(),
@@ -1970,8 +2017,7 @@ async fn handle_compat(
                     TranslateMode::OpenAiToAnthropic(cand.model.clone()),
                 )
             }
-            // OpenAI Responses unified compat: pass-through for OpenAI / custom/*; translate for Anthropic / Gemini / Chat-only providers
-            "responses" if cand.provider == "anthropic" => {
+            ("responses", "anthropic-messages") => {
                 let chat_req = translate_responses_to_chat_req(&payload, &cand.model);
                 let anth = translate_openai_to_anthropic(&chat_req, &cand.model);
                 (
@@ -1981,7 +2027,7 @@ async fn handle_compat(
                     TranslateMode::AnthropicToResponses(cand.model.clone()),
                 )
             }
-            "responses" if cand.provider == "google-ai-studio" => {
+            ("responses", "gemini") => {
                 let chat_req = translate_responses_to_chat_req(&payload, &cand.model);
                 let gem = translate_openai_to_gemini(&chat_req);
                 let ep = if stream_req {
@@ -1996,9 +2042,19 @@ async fn handle_compat(
                     TranslateMode::GeminiToResponses(cand.model.clone()),
                 )
             }
-            "responses"
-                if !matches!(cand.provider.as_str(), "openai") && !cand.provider.starts_with("custom/") =>
-            {
+            ("responses", "openai-responses") => (
+                "responses".to_owned(),
+                None,
+                Bytes::from(serde_json::to_vec(&payload).unwrap_or_default()),
+                TranslateMode::None,
+            ),
+            ("responses", _) if cand.provider == "openai" || cand.provider.starts_with("custom/") => (
+                "responses".to_owned(),
+                None,
+                Bytes::from(serde_json::to_vec(&payload).unwrap_or_default()),
+                TranslateMode::None,
+            ),
+            ("responses", _) => {
                 let chat_req = translate_responses_to_chat_req(&payload, &cand.model);
                 (
                     "chat/completions".to_owned(),
@@ -2346,7 +2402,12 @@ async fn execute_single_attempt(
 
     let upstream_url = {
         let base = resolved.base_url.trim_end_matches('/');
-        let path = call.upstream_path.trim_start_matches('/');
+        let raw_path = call.upstream_path.trim_start_matches('/');
+        let path = if base.ends_with("/v1") && raw_path.starts_with("v1/") {
+            raw_path.strip_prefix("v1/").unwrap_or(raw_path)
+        } else {
+            raw_path
+        };
         let mut u = if path.is_empty() { base.to_owned() } else { format!("{base}/{path}") };
         if let Some(q) = &call.query_str {
             u.push('?');

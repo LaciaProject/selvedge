@@ -692,6 +692,9 @@ export type AiProviderKey = {
   gateway_id: string;
   provider: string;
   alias: string;
+  display_name?: string | null;
+  api_protocol: string;
+  models: string[];
   base_url: string | null;
   extra_headers: Record<string, string>;
   enabled: boolean;
@@ -703,6 +706,8 @@ export type AiPlatformProvider = {
   id: string;
   provider: string;
   display_name: string;
+  api_protocol: string;
+  models: string[];
   base_url: string;
   allow_private_network: boolean;
   has_secret: boolean;

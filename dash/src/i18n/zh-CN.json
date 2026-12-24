@@ -1732,8 +1732,8 @@
     "compatModelPrefix": "兼容模型前缀",
     "customBadge": "自定义",
     "editKey": "编辑 Provider 密钥",
-    "providerModeBuiltin": "内置供应商",
-    "providerModeCustom": "自定义供应商 (custom/*)",
+    "providerModeBuiltin": "第三方模型提供商",
+    "providerModeCustom": "自定义模型 API",
     "customSlug": "自定义供应商标识 (slug)",
     "apiKeyOptional": "API Key（自定义或无需鉴权端点可留空）",
     "extraHeaders": "自定义上游请求头（JSON，可选）",
@@ -1749,6 +1749,19 @@
       "targetProvider": "示例目标供应商",
       "endpoint": "请求端点",
       "universal": "Universal 自动降级"
-    }
+    },
+    "customProviderHelp": "连接中转站、自部署服务或其他兼容 OpenAI / Anthropic / Gemini 协议的接口，需填写 API 地址、协议和模型。",
+    "providerId": "Provider ID",
+    "providerIdHelp": "以小写字母开头的标识，在请求中唯一标识该提供商（{{id}}）。",
+    "displayName": "显示名称",
+    "apiProtocol": "API 协议",
+    "apiBaseUrl": "API 地址",
+    "apiKeyPlaceholder": "输入 API 密钥",
+    "modelsSection": "模型",
+    "fetchModels": "获取可用模型",
+    "addModel": "添加模型",
+    "modelIdPlaceholder": "输入模型 ID（如 gpt-4o-mini、claude-sonnet-4-5）",
+    "modelsFetched": "已获取 {{count}} 个可用模型",
+    "advancedOptions": "高级选项（别名、自定义请求头、启用状态）"
   }
 }

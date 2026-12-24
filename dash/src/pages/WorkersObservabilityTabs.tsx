@@ -22,7 +22,7 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
 import { Drawer } from "../components/Drawer";
-import { Async, CopyChip, EmptyState, Facts, Mono, Section, Time } from "../components/ui";
+import { Async, CopyChip, EmptyState, Facts, Mono, SearchField, Section, Time } from "../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import { notifyDone, notifyFailed } from "../lib/toast";
 import type {
@@ -237,236 +237,264 @@ export function QueryBuilderTab({ onOpenTrace }: { onOpenTrace: (traceId: string
             </Button>
           </div>
         }
-      >
-        <div className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Select
-              aria-label={t("obs.timeframe")}
-              value={range}
-              onValueChange={(v) => setRange(String(v))}
-              items={{ "1h": "1h", "6h": "6h", "24h": "24h", "7d": "7d" }}
-            >
-              {RANGE_OPTIONS.map((r) => (
-                <Select.Option key={r.value} value={r.value}>
-                  {r.value}
-                </Select.Option>
-              ))}
-            </Select>
-            <Select
-              aria-label={t("obs.view")}
-              value={view}
-              onValueChange={(v) => setView(v as "invocations" | "calculations")}
-              items={{
-                invocations: t("obs.views.invocations"),
-                calculations: t("obs.views.calculations"),
-              }}
-            >
-              <Select.Option value="invocations">{t("obs.views.invocations")}</Select.Option>
-              <Select.Option value="calculations">{t("obs.views.calculations")}</Select.Option>
-            </Select>
-            {view === "calculations" && (
-              <Select
-                aria-label={t("obs.groupBy")}
-                value={groupBy}
-                onValueChange={(v) => setGroupBy(v as "hour" | "script" | "status" | "outcome")}
-                items={{
-                  hour: t("obs.groups.hour"),
-                  script: t("obs.groups.script"),
-                  status: t("obs.groups.status"),
-                  outcome: t("obs.groups.outcome"),
-                }}
+        toolbar={
+          <div className="flex w-full flex-col gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <SearchField
+                value={search}
+                onChange={setSearch}
+                placeholder={t("obs.searchPlaceholder")}
+                className="min-w-52 max-w-none flex-1"
+              />
+              <div
+                role="group"
+                aria-label={t("obs.timeframe")}
+                className="inline-flex items-center rounded-lg border border-kumo-line bg-kumo-canvas p-0.5"
               >
-                <Select.Option value="hour">{t("obs.groups.hour")}</Select.Option>
-                <Select.Option value="script">{t("obs.groups.script")}</Select.Option>
-                <Select.Option value="status">{t("obs.groups.status")}</Select.Option>
-                <Select.Option value="outcome">{t("obs.groups.outcome")}</Select.Option>
-              </Select>
-            )}
-            <Select
-              aria-label={t("obs.worker")}
-              value={script}
-              onValueChange={(v) => setScript(String(v))}
-              items={{
-                all: t("obs.allWorkers"),
-                ...Object.fromEntries((scripts.data ?? []).map((s) => [s.id, s.id])),
-              }}
-            >
-              <Select.Option value="all">{t("obs.allWorkers")}</Select.Option>
-              {(scripts.data ?? []).map((s) => (
-                <Select.Option key={s.id} value={s.id}>
-                  {s.id}
-                </Select.Option>
-              ))}
-            </Select>
-            <Select
-              aria-label={t("common.status")}
-              value={statusClass}
-              onValueChange={(v) => setStatusClass(String(v))}
-              items={{ all: t("logs.all"), "2xx": "2xx", "3xx": "3xx", "4xx": "4xx", "5xx": "5xx" }}
-            >
-              <Select.Option value="all">{t("logs.all")}</Select.Option>
-              {(["2xx", "3xx", "4xx", "5xx"] as const).map((cls) => (
-                <Select.Option key={cls} value={cls}>
-                  {cls}
-                </Select.Option>
-              ))}
-            </Select>
-            <Select
-              aria-label={t("obs.outcome")}
-              value={outcome}
-              onValueChange={(v) => setOutcome(String(v))}
-              items={{ all: t("obs.allOutcomes"), ok: "ok", exception: "exception", canceled: "canceled" }}
-            >
-              <Select.Option value="all">{t("obs.allOutcomes")}</Select.Option>
-              {(["ok", "exception", "canceled"] as const).map((o) => (
-                <Select.Option key={o} value={o}>
-                  {o}
-                </Select.Option>
-              ))}
-            </Select>
-            <Input
-              aria-label={t("logs.search")}
-              placeholder={t("obs.searchPlaceholder")}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="min-w-48 flex-1"
-            />
-            <Switch label={t("obs.onlyExceptions")} checked={onlyErrors} onCheckedChange={setOnlyErrors} />
-          </div>
-
-          {savedQueries.data && savedQueries.data.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className="text-kumo-subtle">{t("obs.savedQueries")}:</span>
-              {savedQueries.data.map((sq) => (
-                <span
-                  key={sq.id}
-                  className="inline-flex items-center gap-1 rounded-md border border-kumo-hairline bg-kumo-tint px-2 py-0.5"
-                >
+                {RANGE_OPTIONS.map((r) => (
                   <button
+                    key={r.value}
                     type="button"
-                    className="hover:underline"
-                    onClick={() => applySaved(sq.query_json)}
+                    onClick={() => setRange(r.value)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                      range === r.value
+                        ? "bg-kumo-base text-kumo-default shadow-xs"
+                        : "text-kumo-subtle hover:text-kumo-default"
+                    }`}
                   >
-                    {sq.name}
+                    {r.value}
                   </button>
-                  <button
-                    type="button"
-                    aria-label={t("common.delete")}
-                    className="text-kumo-subtle hover:text-kumo-danger"
-                    onClick={() => deleteSaved.mutate(sq.id)}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
+                ))}
+              </div>
+              <Switch label={t("obs.onlyExceptions")} checked={onlyErrors} onCheckedChange={setOnlyErrors} />
             </div>
-          )}
 
-          {view === "calculations" ? (
-            !result || result.calculations.length === 0 ? (
-              <EmptyState icon={<MagnifyingGlassIcon size={32} />} title={t("obs.noLogs")} description={t("obs.noLogsHelp")} />
-            ) : (
-              <Table>
-                <Table.Header>
-                  <Table.Row>
-                    <Table.Head>{t("obs.group")}</Table.Head>
-                    <Table.Head>{t("obs.count")}</Table.Head>
-                    <Table.Head>{t("logs.errors")}</Table.Head>
-                    <Table.Head>{"Avg"}</Table.Head>
-                    <Table.Head>{"p50"}</Table.Head>
-                    <Table.Head>{"p95"}</Table.Head>
-                    <Table.Head>{"p99"}</Table.Head>
-                  </Table.Row>
-                </Table.Header>
-                <Table.Body>
-                  {result.calculations.map((b) => (
-                    <Table.Row key={b.group}>
-                      <Table.Cell>
-                        <Mono className="text-xs">{b.group}</Mono>
-                      </Table.Cell>
-                      <Table.Cell>
-                        <div className="flex items-center gap-2">
-                          <span className="w-14 text-right font-mono text-xs">{b.count}</span>
-                          <div className="h-2 w-28 overflow-hidden rounded bg-kumo-tint">
-                            <div
-                              className="h-full bg-kumo-brand"
-                              style={{ width: `${Math.max(4, Math.round((b.count / maxCount) * 100))}%` }}
-                            />
-                          </div>
-                        </div>
-                      </Table.Cell>
-                      <Table.Cell>
-                        <Badge variant={b.errors > 0 ? "error" : "neutral"}>{b.errors}</Badge>
-                      </Table.Cell>
-                      <Table.Cell className="font-mono text-xs">{`${b.avg_duration_ms.toFixed(1)} ms`}</Table.Cell>
-                      <Table.Cell className="font-mono text-xs">{`${b.p50_duration_ms.toFixed(1)} ms`}</Table.Cell>
-                      <Table.Cell className="font-mono text-xs">{`${b.p95_duration_ms.toFixed(1)} ms`}</Table.Cell>
-                      <Table.Cell className="font-mono text-xs">{`${b.p99_duration_ms.toFixed(1)} ms`}</Table.Cell>
-                    </Table.Row>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="w-36">
+                <Select
+                  aria-label={t("obs.view")}
+                  className="w-full"
+                  value={view}
+                  onValueChange={(v) => setView(v as "invocations" | "calculations")}
+                  items={{
+                    invocations: t("obs.views.invocations"),
+                    calculations: t("obs.views.calculations"),
+                  }}
+                >
+                  <Select.Option value="invocations">{t("obs.views.invocations")}</Select.Option>
+                  <Select.Option value="calculations">{t("obs.views.calculations")}</Select.Option>
+                </Select>
+              </div>
+              {view === "calculations" && (
+                <div className="w-36">
+                  <Select
+                    aria-label={t("obs.groupBy")}
+                    className="w-full"
+                    value={groupBy}
+                    onValueChange={(v) => setGroupBy(v as "hour" | "script" | "status" | "outcome")}
+                    items={{
+                      hour: t("obs.groups.hour"),
+                      script: t("obs.groups.script"),
+                      status: t("obs.groups.status"),
+                      outcome: t("obs.groups.outcome"),
+                    }}
+                  >
+                    <Select.Option value="hour">{t("obs.groups.hour")}</Select.Option>
+                    <Select.Option value="script">{t("obs.groups.script")}</Select.Option>
+                    <Select.Option value="status">{t("obs.groups.status")}</Select.Option>
+                    <Select.Option value="outcome">{t("obs.groups.outcome")}</Select.Option>
+                  </Select>
+                </div>
+              )}
+              <div className="w-44">
+                <Select
+                  aria-label={t("obs.worker")}
+                  className="w-full"
+                  value={script}
+                  onValueChange={(v) => setScript(String(v))}
+                  items={{
+                    all: t("obs.allWorkers"),
+                    ...Object.fromEntries((scripts.data ?? []).map((s) => [s.id, s.id])),
+                  }}
+                >
+                  <Select.Option value="all">{t("obs.allWorkers")}</Select.Option>
+                  {(scripts.data ?? []).map((s) => (
+                    <Select.Option key={s.id} value={s.id}>
+                      {s.id}
+                    </Select.Option>
                   ))}
-                </Table.Body>
-              </Table>
-            )
-          ) : !result || result.invocations.length === 0 ? (
+                </Select>
+              </div>
+              <div className="w-36">
+                <Select
+                  aria-label={t("common.status")}
+                  className="w-full"
+                  value={statusClass}
+                  onValueChange={(v) => setStatusClass(String(v))}
+                  items={{ all: t("obs.allStatuses"), "2xx": "2xx", "3xx": "3xx", "4xx": "4xx", "5xx": "5xx" }}
+                >
+                  <Select.Option value="all">{t("obs.allStatuses")}</Select.Option>
+                  {(["2xx", "3xx", "4xx", "5xx"] as const).map((cls) => (
+                    <Select.Option key={cls} value={cls}>
+                      {cls}
+                    </Select.Option>
+                  ))}
+                </Select>
+              </div>
+              <div className="w-36">
+                <Select
+                  aria-label={t("obs.outcome")}
+                  className="w-full"
+                  value={outcome}
+                  onValueChange={(v) => setOutcome(String(v))}
+                  items={{ all: t("obs.allOutcomes"), ok: "ok", exception: "exception", canceled: "canceled" }}
+                >
+                  <Select.Option value="all">{t("obs.allOutcomes")}</Select.Option>
+                  {(["ok", "exception", "canceled"] as const).map((o) => (
+                    <Select.Option key={o} value={o}>
+                      {o}
+                    </Select.Option>
+                  ))}
+                </Select>
+              </div>
+            </div>
+
+            {savedQueries.data && savedQueries.data.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 border-t border-kumo-hairline pt-2 text-xs">
+                <span className="text-kumo-subtle">{t("obs.savedQueries")}:</span>
+                {savedQueries.data.map((sq) => (
+                  <span
+                    key={sq.id}
+                    className="inline-flex items-center gap-1 rounded-full border border-kumo-line bg-kumo-canvas px-2.5 py-0.5"
+                  >
+                    <button
+                      type="button"
+                      className="font-medium hover:text-kumo-brand"
+                      onClick={() => applySaved(sq.query_json)}
+                    >
+                      {sq.name}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t("common.delete")}
+                      className="text-kumo-subtle hover:text-kumo-danger"
+                      onClick={() => deleteSaved.mutate(sq.id)}
+                    >
+                      {"×"}
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        }
+        flush
+      >
+        {view === "calculations" ? (
+          !result || result.calculations.length === 0 ? (
             <EmptyState icon={<MagnifyingGlassIcon size={32} />} title={t("obs.noLogs")} description={t("obs.noLogsHelp")} />
           ) : (
             <Table>
               <Table.Header>
                 <Table.Row>
-                  <Table.Head>{t("obs.time")}</Table.Head>
-                  <Table.Head>{t("obs.worker")}</Table.Head>
-                  <Table.Head>{t("obs.request")}</Table.Head>
-                  <Table.Head>{t("common.status")}</Table.Head>
-                  <Table.Head>{t("obs.outcome")}</Table.Head>
-                  <Table.Head>{t("obs.duration")}</Table.Head>
+                  <Table.Head>{t("obs.group")}</Table.Head>
+                  <Table.Head>{t("obs.count")}</Table.Head>
+                  <Table.Head>{t("logs.errors")}</Table.Head>
+                  <Table.Head>{"Avg"}</Table.Head>
+                  <Table.Head>{"p50"}</Table.Head>
+                  <Table.Head>{"p95"}</Table.Head>
+                  <Table.Head>{"p99"}</Table.Head>
                 </Table.Row>
               </Table.Header>
               <Table.Body>
-                {result.invocations.map((inv) => (
-                  <Table.Row key={inv.id} className="cursor-pointer hover:bg-kumo-tint" onClick={() => setSelected(inv)}>
-                    <Table.Cell className="whitespace-nowrap text-xs">
-                      <Time value={inv.occurred_at} />
+                {result.calculations.map((b) => (
+                  <Table.Row key={b.group}>
+                    <Table.Cell>
+                      <Mono className="text-xs">{b.group}</Mono>
                     </Table.Cell>
                     <Table.Cell>
-                      <Mono className="text-xs">{inv.script_name}</Mono>
-                    </Table.Cell>
-                    <Table.Cell>
-                      <div className="flex flex-col gap-0.5">
-                        <Mono className="text-xs">
-                          {inv.method ?? inv.event_type} {inv.path ?? ""}
-                        </Mono>
-                        {inv.logs_json.length > 0 && (
-                          <span className="truncate text-xs text-kumo-subtle">
-                            {`${inv.logs_json.length} logs`}
-                          </span>
-                        )}
+                      <div className="flex items-center gap-2">
+                        <span className="w-14 text-right font-mono text-xs tabular-nums">{b.count}</span>
+                        <div className="h-2 w-28 overflow-hidden rounded-full bg-kumo-tint">
+                          <div
+                            className="h-full rounded-full bg-kumo-brand"
+                            style={{ width: `${Math.max(4, Math.round((b.count / maxCount) * 100))}%` }}
+                          />
+                        </div>
                       </div>
                     </Table.Cell>
                     <Table.Cell>
-                      <Badge
-                        variant={
-                          inv.status && inv.status >= 500
-                            ? "error"
-                            : inv.status && inv.status >= 400
-                              ? "warning"
-                              : "neutral"
-                        }
-                      >
-                        {inv.status ?? "—"}
-                      </Badge>
+                      <Badge variant={b.errors > 0 ? "error" : "neutral"}>{b.errors}</Badge>
                     </Table.Cell>
-                    <Table.Cell>
-                      <Badge variant={inv.has_exception || inv.outcome !== "ok" ? "error" : "success"}>
-                        {inv.outcome}
-                      </Badge>
-                    </Table.Cell>
-                    <Table.Cell className="whitespace-nowrap font-mono text-xs">{`${inv.duration_ms} ms`}</Table.Cell>
+                    <Table.Cell className="font-mono text-xs tabular-nums">{`${b.avg_duration_ms.toFixed(1)} ms`}</Table.Cell>
+                    <Table.Cell className="font-mono text-xs tabular-nums">{`${b.p50_duration_ms.toFixed(1)} ms`}</Table.Cell>
+                    <Table.Cell className="font-mono text-xs tabular-nums">{`${b.p95_duration_ms.toFixed(1)} ms`}</Table.Cell>
+                    <Table.Cell className="font-mono text-xs tabular-nums">{`${b.p99_duration_ms.toFixed(1)} ms`}</Table.Cell>
                   </Table.Row>
                 ))}
               </Table.Body>
             </Table>
-          )}
-        </div>
+          )
+        ) : !result || result.invocations.length === 0 ? (
+          <EmptyState icon={<MagnifyingGlassIcon size={32} />} title={t("obs.noLogs")} description={t("obs.noLogsHelp")} />
+        ) : (
+          <Table>
+            <Table.Header>
+              <Table.Row>
+                <Table.Head>{t("obs.time")}</Table.Head>
+                <Table.Head>{t("obs.worker")}</Table.Head>
+                <Table.Head>{t("obs.request")}</Table.Head>
+                <Table.Head>{t("common.status")}</Table.Head>
+                <Table.Head>{t("obs.outcome")}</Table.Head>
+                <Table.Head>{t("obs.duration")}</Table.Head>
+              </Table.Row>
+            </Table.Header>
+            <Table.Body>
+              {result.invocations.map((inv) => (
+                <Table.Row key={inv.id} className="cursor-pointer" onClick={() => setSelected(inv)}>
+                  <Table.Cell className="whitespace-nowrap text-xs">
+                    <Time value={inv.occurred_at} />
+                  </Table.Cell>
+                  <Table.Cell>
+                    <Mono className="text-xs font-medium">{inv.script_name}</Mono>
+                  </Table.Cell>
+                  <Table.Cell>
+                    <div className="flex flex-col gap-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <Badge variant="neutral">{inv.method ?? inv.event_type}</Badge>
+                        <Mono className="max-w-xs truncate text-xs">{inv.path ?? ""}</Mono>
+                      </div>
+                      {inv.logs_json.length > 0 && (
+                        <span className="truncate text-xs text-kumo-subtle">
+                          {`${inv.logs_json.length} logs`}
+                        </span>
+                      )}
+                    </div>
+                  </Table.Cell>
+                  <Table.Cell>
+                    <Badge
+                      variant={
+                        inv.status && inv.status >= 500
+                          ? "error"
+                          : inv.status && inv.status >= 400
+                            ? "warning"
+                            : "neutral"
+                      }
+                    >
+                      {inv.status ?? "—"}
+                    </Badge>
+                  </Table.Cell>
+                  <Table.Cell>
+                    <Badge variant={inv.has_exception || inv.outcome !== "ok" ? "error" : "success"}>
+                      {inv.outcome}
+                    </Badge>
+                  </Table.Cell>
+                  <Table.Cell className="whitespace-nowrap font-mono text-xs tabular-nums">{`${inv.duration_ms} ms`}</Table.Cell>
+                </Table.Row>
+              ))}
+            </Table.Body>
+          </Table>
+        )}
       </Section>
 
       {selected && (
@@ -651,25 +679,30 @@ function TraceWaterfall({ detail }: { detail: TraceDetail }) {
 
   return (
     <div className="flex flex-col gap-5">
+      <div className="flex items-center justify-between rounded-md border border-kumo-hairline bg-kumo-canvas px-3 py-1.5 font-mono text-[11px] text-kumo-subtle tabular-nums">
+        <span>{"0 ms"}</span>
+        <span>{`${(totalUs / 2000).toFixed(2)} ms`}</span>
+        <span>{`${(totalUs / 1000).toFixed(2)} ms`}</span>
+      </div>
       <div className="flex flex-col gap-2">
         {detail.spans.map((sp) => {
           const leftPct = Math.max(0, Math.min(98, ((sp.start_time_us - minStart) / totalUs) * 100));
           const widthPct = Math.max(2, Math.min(100 - leftPct, (Math.max(1, sp.duration_us) / totalUs) * 100));
           return (
-            <div key={sp.span_id} className="rounded-lg border border-kumo-hairline p-2.5">
+            <div key={sp.span_id} className="rounded-lg border border-kumo-hairline bg-kumo-base p-3">
               <div className="flex items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   <Badge variant={sp.status_code === "error" ? "error" : "info"}>{sp.service_name}</Badge>
-                  <Mono>{sp.operation}</Mono>
+                  <Mono className="truncate">{sp.operation}</Mono>
                 </div>
-                <span className="font-mono text-kumo-subtle">{`${(sp.duration_us / 1000).toFixed(2)} ms`}</span>
+                <span className="shrink-0 font-mono text-kumo-subtle tabular-nums">{`${(sp.duration_us / 1000).toFixed(2)} ms`}</span>
               </div>
-              <div className="relative mt-2 h-2.5 w-full rounded bg-kumo-tint">
+              <div className="relative mt-2.5 h-2 w-full overflow-hidden rounded-full bg-kumo-tint">
                 <div
                   className={
                     sp.status_code === "error"
-                      ? "absolute top-0 h-full rounded bg-kumo-danger"
-                      : "absolute top-0 h-full rounded bg-kumo-brand"
+                      ? "absolute top-0 h-full rounded-full bg-kumo-danger"
+                      : "absolute top-0 h-full rounded-full bg-kumo-brand"
                   }
                   style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                 />

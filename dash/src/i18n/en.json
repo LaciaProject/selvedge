@@ -1384,7 +1384,7 @@
   "obs": {
     "title": "Observability",
     "description": "Query persisted Workers Logs, inspect distributed W3C Traces, track grouped Issues, export via OTLP/Logpush, and configure Webhook alerts.",
-    "retentionBadge": "7d Logs & Traces",
+    "retentionBadge": "7-day retention",
     "tabs": {
       "query": "Query Builder",
       "traces": "Traces",
@@ -1554,7 +1554,18 @@
     "observed": "Observed / Threshold",
     "failed": "Failed",
     "deliveryError": "Delivery error",
-    "deliveryPayload": "Raw delivery record"
+    "deliveryPayload": "Raw delivery record",
+    "allStatuses": "All statuses",
+    "kpi": {
+      "invocations24h": "Invocations (24h)",
+      "errorsHint": "{{count}} with errors",
+      "openIssues": "Open issues",
+      "issuesHint": "Auto-clustered exceptions",
+      "exports": "Telemetry exports",
+      "exportsHint": "{{otlp}} OTLP · {{logpush}} Logpush",
+      "alerts": "Alert rules",
+      "alertsHint": "{{active}} active"
+    }
   },
   "bulk": {
     "selected": "{{count}} selected",
@@ -1576,10 +1587,10 @@
     "authRequired": "Require authentication token",
     "collectLogs": "Collect request logs",
     "cacheEnabled": "Enable response cache",
-    "cacheTtl": "Default cache TTL (seconds)",
+    "cacheTtl": "Cache TTL (sec)",
     "byokOnly": "BYOK only (disable Platform Wholesale)",
-    "rpmLimit": "Rate limit (RPM, 0 = unlimited)",
-    "tpmLimit": "Token rate limit (TPM, 0 = unlimited)",
+    "rpmLimit": "RPM limit (0 = off)",
+    "tpmLimit": "TPM limit (0 = off)",
     "tabs": {
       "overview": "Overview",
       "keys": "Provider keys (BYOK)",
@@ -1694,7 +1705,68 @@
       "monthlyLimitUsd": "Monthly limit (USD)",
       "topupDeltaUsd": "Top-up / adjustment delta (USD)",
       "note": "Ledger note",
-      "creditsSaved": "Account credits updated"
-    }
+      "creditsSaved": "Account credits updated",
+      "editProvider": "Edit platform provider"
+    },
+    "endpointPath": "Endpoint",
+    "cacheStatus": "Cache",
+    "latency": "Latency",
+    "flags": {
+      "auth": "Auth required",
+      "public": "Open access",
+      "byokOnly": "BYOK only",
+      "wholesale": "BYOK + Wholesale",
+      "cache": "Cache",
+      "logs": "Logging",
+      "guardrails": "Guardrails"
+    },
+    "kpiHints": {
+      "window24h": "Last 24 hours",
+      "streamingTtft": "Mean time to first token"
+    },
+    "apiButton": "API",
+    "connectButton": "Connect",
+    "compatBaseUrl": "Compat Base URL",
+    "hostNotConfigured": "SELVEDGE_AI_GATEWAY_HOST not set",
+    "protocolsLabel": "Unified protocols:",
+    "compatModelPrefix": "Compat model prefix",
+    "customBadge": "Custom",
+    "editKey": "Edit provider key",
+    "providerModeBuiltin": "Third-party provider",
+    "providerModeCustom": "Custom model API",
+    "customSlug": "Custom provider slug",
+    "apiKeyOptional": "API key (optional for custom / keyless endpoints)",
+    "extraHeaders": "Custom upstream headers (JSON, optional)",
+    "platformSharedTitle": "Platform Wholesale providers (available to this account)",
+    "platformSharedHelp": "Managed by platform administrators. Requests automatically fall back to these unless BYOK-only is enabled.",
+    "connect": {
+      "title": "Connect to {{id}}",
+      "help": "Use the unified /compat Base URL with OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages SDKs — or call any provider natively.",
+      "hostHint": "Set SELVEDGE_AI_GATEWAY_HOST (or Helm gateway.aiGatewayHost) so the real public domain appears here automatically.",
+      "gatewayBaseUrl": "Gateway Base URL",
+      "nativeBaseUrl": "Provider Native URL",
+      "protocol": "Protocol / SDK",
+      "targetProvider": "Target provider (for sample snippet)",
+      "endpoint": "Request endpoint",
+      "universal": "Universal Fallback"
+    },
+    "customProviderHelp": "Connect a relay, self-hosted vLLM/Ollama service, or any OpenAI / Anthropic / Gemini compatible API with its URL, protocol, and models.",
+    "providerId": "Provider ID",
+    "providerIdHelp": "Lowercase identifier used in model routing ({{id}}).",
+    "displayName": "Display name",
+    "apiProtocol": "API protocol",
+    "apiBaseUrl": "API base URL",
+    "apiKeyPlaceholder": "Enter API key",
+    "modelsSection": "Models",
+    "fetchModels": "Fetch models",
+    "addModel": "Add model",
+    "modelIdPlaceholder": "Model ID (e.g. gpt-4o-mini or claude-sonnet-4-5)",
+    "modelsFetched": "Discovered {{count}} available models",
+    "advancedOptions": "Advanced options (alias, custom headers, status)",
+    "addApiKey": "Add API key",
+    "keyPoolActiveHint": "{{count}} keys · Round-Robin & auto-failover",
+    "keyPoolCount": "{{count}} keys",
+    "keyLabelPlaceholder": "Label",
+    "keyKeepMasked": "{{masked}} (leave blank to keep)"
   }
 }

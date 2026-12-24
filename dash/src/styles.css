@@ -77,3 +77,25 @@ main,
 [data-sidebar="viewport"] {
   scrollbar-width: thin;
 }
+
+/* Prevent Kumo Select triggers & inputs from overflowing grid/flex tracks and
+   overlapping sibling controls when labels are long (e.g. localized rule types). */
+[data-kumo-component="Select"][data-kumo-part="trigger"] {
+  max-width: 100%;
+  min-width: 0;
+}
+
+form [data-kumo-component="Select"][data-kumo-part="trigger"],
+.grid [data-kumo-component="Select"][data-kumo-part="trigger"] {
+  width: 100%;
+}
+
+.grid > *,
+form [data-kumo-component="Field"] {
+  min-width: 0;
+}
+
+input:not([type="checkbox"]):not([type="radio"]) {
+  min-width: 0;
+  max-width: 100%;
+}

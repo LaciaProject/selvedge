@@ -7,6 +7,7 @@ import { Table } from "@cloudflare/kumo/components/table";
 import {
   ArrowsClockwiseIcon,
   ChartBarIcon,
+  CodeIcon,
   FlowArrowIcon,
   KeyIcon,
   ListBulletsIcon,
@@ -21,11 +22,26 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import {
+  AiKeyPoolEditor,
+  buildKeyPoolPayload,
+  firstEnteredSecret,
+  initKeyPoolDraft,
+  type KeyPoolDraftRow,
+} from "../components/AiKeyPoolEditor";
+import {
+  API_PROTOCOLS,
+  AiModelListEditor,
+  type AiApiProtocol,
+  defaultProtocolForProvider,
+  protocolShortLabel,
+} from "../components/AiModelListEditor";
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
 import { Drawer } from "../components/Drawer";
 import { UrlTabs } from "../components/TabbedPage";
-import { Async, CopyChip, EmptyState, Facts, KpiCard, Mono, Page, Section, Time } from "../components/ui";
+import { Async, CopyChip, EmptyState, Facts, KpiCard, Mono, Page, SearchField, Section, Time } from "../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
+import { notifyDone, notifyFailed } from "../lib/toast";
 import type {
   AiAccountCredits,
   AiAnalyticsReport,
@@ -37,16 +53,53 @@ import type {
   AiProviderKey,
 } from "../lib/types";
 
-const PROVIDERS = [
-  "openai",
-  "anthropic",
-  "google-ai-studio",
-  "deepseek",
-  "groq",
-  "mistral",
-  "openrouter",
-  "openai-compatible",
-] as const;
+const BUILTIN_PROVIDERS: readonly { id: string; label: string; defaultUrl: string; sampleModel: string }[] = [
+  { id: "openai", label: "OpenAI", defaultUrl: "https://api.openai.com/v1", sampleModel: "gpt-4o-mini" },
+  { id: "anthropic", label: "Anthropic", defaultUrl: "https://api.anthropic.com", sampleModel: "claude-sonnet-4-5" },
+  {
+    id: "google-ai-studio",
+    label: "Google AI Studio",
+    defaultUrl: "https://generativelanguage.googleapis.com",
+    sampleModel: "gemini-2.5-flash",
+  },
+  { id: "deepseek", label: "DeepSeek", defaultUrl: "https://api.deepseek.com/v1", sampleModel: "deepseek-chat" },
+  { id: "groq", label: "Groq", defaultUrl: "https://api.groq.com/openai/v1", sampleModel: "llama-3.3-70b-versatile" },
+  { id: "mistral", label: "Mistral", defaultUrl: "https://api.mistral.ai/v1", sampleModel: "mistral-large-latest" },
+  { id: "openrouter", label: "OpenRouter", defaultUrl: "https://openrouter.ai/api/v1", sampleModel: "openai/gpt-4o-mini" },
+  { id: "xai", label: "xAI (Grok)", defaultUrl: "https://api.x.ai/v1", sampleModel: "grok-3-mini" },
+  { id: "perplexity", label: "Perplexity", defaultUrl: "https://api.perplexity.ai", sampleModel: "sonar" },
+  { id: "cohere", label: "Cohere", defaultUrl: "https://api.cohere.ai/compatibility/v1", sampleModel: "command-r-plus" },
+  { id: "together", label: "Together AI", defaultUrl: "https://api.together.xyz/v1", sampleModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo" },
+  { id: "fireworks", label: "Fireworks AI", defaultUrl: "https://api.fireworks.ai/inference/v1", sampleModel: "accounts/fireworks/models/llama-v3p3-70b-instruct" },
+  { id: "cerebras", label: "Cerebras", defaultUrl: "https://api.cerebras.ai/v1", sampleModel: "llama3.3-70b" },
+  { id: "huggingface", label: "Hugging Face", defaultUrl: "https://router.huggingface.co/v1", sampleModel: "Qwen/Qwen2.5-72B-Instruct" },
+];
+
+type PlatformProviderSummary = {
+  provider: string;
+  display_name: string;
+  api_protocol?: string;
+  models?: string[];
+  is_custom?: boolean;
+};
+
+function resolveGatewayBaseUrl(aiGatewayHost: string | null | undefined, account: string, gwId: string): {
+  configured: boolean;
+  baseUrl: string;
+} {
+  const host = aiGatewayHost?.trim();
+  if (!host) {
+    return {
+      configured: false,
+      baseUrl: `https://<ai-gateway-host>/v1/${account}/${gwId}`,
+    };
+  }
+  const origin = /^https?:\/\//i.test(host) ? host.replace(/\/+$/, "") : `https://${host.replace(/\/+$/, "")}`;
+  return {
+    configured: true,
+    baseUrl: `${origin}/v1/${account}/${gwId}`,
+  };
+}
 
 const STARTER_ROUTE_GRAPH = JSON.stringify(
   {
@@ -77,21 +130,25 @@ export function AiGatewayPage() {
   const search = useSearch({ strict: false }) as { tab?: string; gw?: string };
   const gateways = useAccountQuery<AiGateway[]>(["ai-gateways"], "/ai-gateway/gateways");
   const creditsInfo = useAccountQuery<{
+    ai_gateway_host?: string | null;
     credits: AiAccountCredits;
     ledger: AiCreditLedgerEntry[];
-    platform_providers: { provider: string; display_name: string }[];
+    platform_providers: PlatformProviderSummary[];
   }>(["ai-credits"], "/ai-gateway/credits");
 
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<AiGateway>();
   const [deleting, setDeleting] = useState<AiGateway>();
-  const { call } = useAccountApi();
+  const [apiDrawerOpen, setApiDrawerOpen] = useState(false);
+  const { account, call } = useAccountApi();
 
   const list = gateways.data ?? [];
   const activeGw = list.find((g) => g.id === search.gw) ?? list[0];
 
   const selectGw = (id: string) =>
     navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, gw: id }), replace: true });
+  const jumpTab = (tab: string) =>
+    navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, tab }), replace: true });
 
   const remove = useChange((id: string) => call(`/ai-gateway/gateways/${encodeURIComponent(id)}`, { method: "DELETE" }), {
     done: t("ai.gatewayDeleted"),
@@ -100,13 +157,18 @@ export function AiGatewayPage() {
   });
 
   const credits = creditsInfo.data?.credits;
+  const aiGatewayHost = creditsInfo.data?.ai_gateway_host;
+  const platformProviders = creditsInfo.data?.platform_providers ?? [];
+  const resolvedUrl = activeGw
+    ? resolveGatewayBaseUrl(aiGatewayHost, account, activeGw.id)
+    : undefined;
 
   return (
     <Page
       title={t("ai.title")}
       description={t("ai.description")}
       actions={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {list.length > 0 && activeGw && (
             <Select
               aria-label={t("ai.selectGateway")}
@@ -123,6 +185,9 @@ export function AiGatewayPage() {
           )}
           {activeGw && (
             <>
+              <Button size="sm" variant="secondary" icon={CodeIcon} onClick={() => setApiDrawerOpen(true)}>
+                {t("ai.apiButton")}
+              </Button>
               <Button size="sm" variant="secondary" icon={PencilSimpleIcon} onClick={() => setEditing(activeGw)}>
                 {t("common.edit")}
               </Button>
@@ -154,14 +219,35 @@ export function AiGatewayPage() {
         }
       >
         {() =>
-          activeGw ? (
+          activeGw && resolvedUrl ? (
             <div className="flex flex-col gap-5">
-              <GatewaySummaryStrip gw={activeGw} credits={credits} />
+              <GatewayQuickBar
+                gw={activeGw}
+                baseUrl={resolvedUrl.baseUrl}
+                hostConfigured={resolvedUrl.configured}
+                onOpenApi={() => setApiDrawerOpen(true)}
+              />
+              <GatewaySummaryStrip
+                gw={activeGw}
+                credits={credits}
+                activeTab={search.tab ?? "overview"}
+                onJumpTab={jumpTab}
+              />
               <UrlTabs
                 current={search.tab}
                 tabs={[
                   { value: "overview", label: t("ai.tabs.overview"), render: () => <AnalyticsTab gw={activeGw} /> },
-                  { value: "keys", label: t("ai.tabs.keys"), render: () => <ProviderKeysTab gw={activeGw} /> },
+                  {
+                    value: "keys",
+                    label: t("ai.tabs.keys"),
+                    render: () => (
+                      <ProviderKeysTab
+                        gw={activeGw}
+                        baseUrl={resolvedUrl.baseUrl}
+                        platformProviders={platformProviders}
+                      />
+                    ),
+                  },
                   { value: "routes", label: t("ai.tabs.routes"), render: () => <DynamicRoutesTab gw={activeGw} /> },
                   { value: "guardrails", label: t("ai.tabs.guardrails"), render: () => <GuardrailsTab gw={activeGw} /> },
                   { value: "logs", label: t("ai.tabs.logs"), render: () => <AiLogsTab gw={activeGw} /> },
@@ -172,6 +258,15 @@ export function AiGatewayPage() {
         }
       </Async>
 
+      {apiDrawerOpen && activeGw && resolvedUrl && (
+        <ApiConnectDrawer
+          gw={activeGw}
+          baseUrl={resolvedUrl.baseUrl}
+          hostConfigured={resolvedUrl.configured}
+          platformProviders={platformProviders}
+          onClose={() => setApiDrawerOpen(false)}
+        />
+      )}
       {creating && <GatewayDialog onClose={() => setCreating(false)} />}
       {editing && <GatewayDialog initial={editing} onClose={() => setEditing(undefined)} />}
       <ConfirmDelete
@@ -187,7 +282,299 @@ export function AiGatewayPage() {
   );
 }
 
-function GatewaySummaryStrip({ gw, credits }: { gw: AiGateway; credits?: AiAccountCredits }) {
+function GatewayQuickBar({
+  gw,
+  baseUrl,
+  hostConfigured,
+  onOpenApi,
+}: {
+  gw: AiGateway;
+  baseUrl: string;
+  hostConfigured: boolean;
+  onOpenApi: () => void;
+}) {
+  const { t } = useTranslation();
+  const guardrailsOn = Boolean((gw.guardrails_json as { enabled?: boolean } | null)?.enabled);
+  const compatBase = `${baseUrl}/compat`;
+  return (
+    <div className="flex flex-col gap-2.5 rounded-lg border border-kumo-line bg-kumo-base px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-kumo-subtle">{t("ai.compatBaseUrl")}</span>
+          <CopyChip value={compatBase} label={compatBase} />
+          {!hostConfigured && <Badge variant="warning">{t("ai.hostNotConfigured")}</Badge>}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant={gw.auth_required ? "info" : "neutral"}>
+            {gw.auth_required ? t("ai.flags.auth") : t("ai.flags.public")}
+          </Badge>
+          <Badge variant={gw.byok_only ? "warning" : "neutral"}>
+            {gw.byok_only ? t("ai.flags.byokOnly") : t("ai.flags.wholesale")}
+          </Badge>
+          {gw.cache_enabled && <Badge variant="success">{`${t("ai.flags.cache")} ${gw.cache_ttl_secs}s`}</Badge>}
+          {gw.collect_logs && <Badge variant="neutral">{t("ai.flags.logs")}</Badge>}
+          {guardrailsOn && <Badge variant="info">{t("ai.flags.guardrails")}</Badge>}
+          <Button size="sm" variant="secondary" icon={CodeIcon} onClick={onOpenApi}>
+            {t("ai.connectButton")}
+          </Button>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-kumo-hairline pt-2 text-xs text-kumo-subtle">
+        <span className="font-medium text-kumo-default">{t("ai.protocolsLabel")}</span>
+        <span className="inline-flex items-center gap-1">
+          <span>{"OpenAI Chat Completions"}</span>
+          <Mono className="text-[11px] text-kumo-subtle">{"/compat/chat/completions"}</Mono>
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <span>{"OpenAI Responses"}</span>
+          <Mono className="text-[11px] text-kumo-subtle">{"/compat/responses"}</Mono>
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <span>{"Anthropic Messages"}</span>
+          <Mono className="text-[11px] text-kumo-subtle">{"/compat/messages"}</Mono>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+type ConnectProtocol = "chat" | "responses" | "anthropic" | "universal" | "worker";
+
+function ApiConnectDrawer({
+  gw,
+  baseUrl,
+  hostConfigured,
+  platformProviders,
+  onClose,
+}: {
+  gw: AiGateway;
+  baseUrl: string;
+  hostConfigured: boolean;
+  platformProviders: PlatformProviderSummary[];
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const keys = useAccountQuery<AiProviderKey[]>(
+    ["ai-keys", gw.id],
+    `/ai-gateway/gateways/${encodeURIComponent(gw.id)}/provider-keys`,
+  );
+
+  const [protocol, setProtocol] = useState<ConnectProtocol>("chat");
+  const [selectedProv, setSelectedProv] = useState<string>("openai");
+  const [selectedModelOverride, setSelectedModelOverride] = useState<string>("");
+
+  const providerOptions = (() => {
+    const map = new Map<string, { label: string; sampleModel: string; models: string[] }>();
+    for (const bp of BUILTIN_PROVIDERS) {
+      map.set(bp.id, { label: bp.label, sampleModel: bp.sampleModel, models: [bp.sampleModel] });
+    }
+    for (const pp of platformProviders) {
+      const prev = map.get(pp.provider);
+      const merged = [...new Set([...(pp.models ?? []), ...(prev?.models ?? [])])];
+      map.set(pp.provider, {
+        label: prev ? prev.label : `${pp.display_name} (${pp.provider})`,
+        sampleModel: merged[0] ?? prev?.sampleModel ?? "your-model",
+        models: merged,
+      });
+    }
+    for (const k of keys.data ?? []) {
+      const prev = map.get(k.provider);
+      const merged = [...new Set([...(k.models ?? []), ...(prev?.models ?? [])])];
+      map.set(k.provider, {
+        label: k.display_name ? `${k.display_name} (${k.provider})` : prev?.label ?? k.provider,
+        sampleModel: merged[0] ?? prev?.sampleModel ?? "your-model",
+        models: merged,
+      });
+    }
+    return [...map.entries()];
+  })();
+
+  const activeEntry = providerOptions.find(([id]) => id === selectedProv) ?? providerOptions[0];
+  const provId = activeEntry[0];
+  const availModels = activeEntry[1].models;
+  const sampleModel =
+    selectedModelOverride && availModels.includes(selectedModelOverride)
+      ? selectedModelOverride
+      : activeEntry[1].sampleModel;
+  const fullModel = `${provId}/${sampleModel}`;
+  const compatBase = `${baseUrl}/compat`;
+  const authHeaderLine = gw.auth_required ? `  -H "cf-aig-authorization: Bearer $SELVEDGE_API_TOKEN" \\\n` : "";
+
+  const endpointUrl =
+    protocol === "chat"
+      ? `${compatBase}/chat/completions`
+      : protocol === "responses"
+        ? `${compatBase}/responses`
+        : protocol === "anthropic"
+          ? `${compatBase}/messages`
+          : baseUrl;
+
+  const curlSnippet =
+    protocol === "chat"
+      ? `curl "${compatBase}/chat/completions" \\\n  -H "Content-Type: application/json" \\\n${authHeaderLine}  -d '{\n    "model": "${fullModel}",\n    "messages": [{"role": "user", "content": "Hello from Selvedge AI Gateway"}]\n  }'`
+      : protocol === "responses"
+        ? `curl "${compatBase}/responses" \\\n  -H "Content-Type: application/json" \\\n${authHeaderLine}  -d '{\n    "model": "${fullModel}",\n    "input": "Hello from Selvedge AI Gateway"\n  }'`
+        : protocol === "anthropic"
+          ? `curl "${compatBase}/messages" \\\n  -H "Content-Type: application/json" \\\n  -H "anthropic-version: 2023-06-01" \\\n${authHeaderLine}  -d '{\n    "model": "${fullModel}",\n    "max_tokens": 1024,\n    "messages": [{"role": "user", "content": "Hello from Selvedge AI Gateway"}]\n  }'`
+          : protocol === "universal"
+            ? `curl "${baseUrl}" \\\n  -H "Content-Type: application/json" \\\n${authHeaderLine}  -d '[\n    {\n      "provider": "${provId}",\n      "endpoint": "chat/completions",\n      "query": {"model": "${sampleModel}", "messages": [{"role": "user", "content": "Hello"}]}\n    },\n    {\n      "provider": "deepseek",\n      "endpoint": "chat/completions",\n      "query": {"model": "deepseek-chat", "messages": [{"role": "user", "content": "Hello"}]}\n    }\n  ]'`
+            : `// wrangler.jsonc\n{\n  "ai": { "binding": "AI" }\n}\n\n// index.js\nexport default {\n  async fetch(_req, env) {\n    const res = await env.AI.run(\n      "${fullModel}",\n      { messages: [{ role: "user", content: "Hello" }] },\n      { gateway: { id: "${gw.id}" } }\n    );\n    return Response.json({ logId: await env.AI.aiGatewayLogId, res });\n  }\n};`;
+
+  const sdkSnippet =
+    protocol === "chat"
+      ? `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "${compatBase}",\n  apiKey: process.env.PROVIDER_API_KEY || "byok",\n${gw.auth_required ? `  defaultHeaders: { "cf-aig-authorization": \`Bearer \${process.env.SELVEDGE_API_TOKEN}\` },\n` : ""}});\n\nconst out = await client.chat.completions.create({\n  model: "${fullModel}",\n  messages: [{ role: "user", content: "Hello" }],\n});`
+      : protocol === "responses"
+        ? `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "${compatBase}",\n  apiKey: process.env.PROVIDER_API_KEY || "byok",\n${gw.auth_required ? `  defaultHeaders: { "cf-aig-authorization": \`Bearer \${process.env.SELVEDGE_API_TOKEN}\` },\n` : ""}});\n\nconst out = await client.responses.create({\n  model: "${fullModel}",\n  input: "Hello",\n});`
+        : protocol === "anthropic"
+          ? `import Anthropic from "@anthropic-ai/sdk";\n\nconst client = new Anthropic({\n  baseURL: "${compatBase}",\n  apiKey: process.env.PROVIDER_API_KEY || "byok",\n${gw.auth_required ? `  defaultHeaders: { "cf-aig-authorization": \`Bearer \${process.env.SELVEDGE_API_TOKEN}\` },\n` : ""}});\n\nconst out = await client.messages.create({\n  model: "${fullModel}",\n  max_tokens: 1024,\n  messages: [{ role: "user", content: "Hello" }],\n});`
+          : null;
+
+  const protocols: { id: ConnectProtocol; label: string }[] = [
+    { id: "chat", label: "OpenAI Chat Completions" },
+    { id: "responses", label: "OpenAI Responses" },
+    { id: "anthropic", label: "Anthropic Messages" },
+    { id: "universal", label: t("ai.connect.universal") },
+    { id: "worker", label: "Workers env.AI" },
+  ];
+
+  return (
+    <Drawer
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={t("ai.connect.title", { id: gw.id })}
+      description={t("ai.connect.help")}
+      footer={
+        <>
+          <span />
+          <Button type="button" variant="secondary" onClick={onClose}>
+            {t("common.close")}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-5">
+        {!hostConfigured && (
+          <div className="rounded-lg border border-kumo-warning/40 bg-kumo-warning/10 p-3 text-xs text-kumo-default">
+            {t("ai.connect.hostHint")}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-3 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3.5">
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-medium text-kumo-subtle">{t("ai.connect.gatewayBaseUrl")}</span>
+            <CopyChip value={baseUrl} label={baseUrl} className="w-full justify-between" />
+          </div>
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-medium text-kumo-subtle">{t("ai.compatBaseUrl")}</span>
+            <CopyChip value={compatBase} label={compatBase} className="w-full justify-between" />
+          </div>
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-medium text-kumo-subtle">{t("ai.connect.nativeBaseUrl")}</span>
+            <CopyChip value={`${baseUrl}/${provId}`} label={`${baseUrl}/${provId}`} className="w-full justify-between" />
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <span className="text-xs font-medium text-kumo-subtle">{t("ai.connect.protocol")}</span>
+          <div className="flex flex-wrap gap-1.5">
+            {protocols.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setProtocol(p.id)}
+                className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  protocol === p.id
+                    ? "border-kumo-brand bg-kumo-brand/10 text-kumo-brand"
+                    : "border-kumo-line bg-kumo-base text-kumo-subtle hover:text-kumo-default"
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Select
+            label={t("ai.connect.targetProvider")}
+            className="w-full"
+            value={provId}
+            onValueChange={(v) => {
+              if (!v) return;
+              setSelectedProv(String(v));
+              setSelectedModelOverride("");
+            }}
+            items={Object.fromEntries(providerOptions.map(([id, info]) => [id, info.label]))}
+          >
+            {providerOptions.map(([id, info]) => (
+              <Select.Option key={id} value={id}>
+                {info.label}
+              </Select.Option>
+            ))}
+          </Select>
+          {availModels.length > 0 && (
+            <Select
+              label={t("ai.model")}
+              className="w-full"
+              value={sampleModel}
+              onValueChange={(v) => v && setSelectedModelOverride(String(v))}
+              items={Object.fromEntries(availModels.map((m) => [m, m]))}
+            >
+              {availModels.map((m) => (
+                <Select.Option key={m} value={m}>
+                  {m}
+                </Select.Option>
+              ))}
+            </Select>
+          )}
+        </div>
+
+        {protocol !== "worker" && (
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-medium text-kumo-subtle">{t("ai.connect.endpoint")}</span>
+            <CopyChip value={endpointUrl} label={`POST ${endpointUrl}`} className="w-full justify-between" />
+          </div>
+        )}
+
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-kumo-subtle">
+              {protocol === "worker" ? "Workers Binding" : "cURL"}
+            </span>
+            <CopyChip value={curlSnippet} label={t("common.copy")} />
+          </div>
+          <pre className="overflow-x-auto rounded-lg border border-kumo-hairline bg-kumo-canvas p-3 font-mono text-xs leading-relaxed">
+            {curlSnippet}
+          </pre>
+        </div>
+
+        {sdkSnippet && (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-kumo-subtle">{"SDK (TypeScript / JS)"}</span>
+              <CopyChip value={sdkSnippet} label={t("common.copy")} />
+            </div>
+            <pre className="overflow-x-auto rounded-lg border border-kumo-hairline bg-kumo-canvas p-3 font-mono text-xs leading-relaxed">
+              {sdkSnippet}
+            </pre>
+          </div>
+        )}
+      </div>
+    </Drawer>
+  );
+}
+
+function GatewaySummaryStrip({
+  gw,
+  credits,
+  activeTab,
+  onJumpTab,
+}: {
+  gw: AiGateway;
+  credits?: AiAccountCredits;
+  activeTab: string;
+  onJumpTab: (tab: string) => void;
+}) {
   const { t } = useTranslation();
   const report = useAccountQuery<AiAnalyticsReport>(
     ["ai-analytics", gw.id, 24],
@@ -201,19 +588,53 @@ function GatewaySummaryStrip({ gw, credits }: { gw: AiGateway; credits?: AiAccou
       ? t("ai.billingModes.unlimited")
       : credits.billing_mode === "prepaid"
         ? fmtUsd(credits.balance_micros)
-        : `${fmtUsd(credits.month_spent_micros)} / ${fmtUsd(credits.monthly_limit_micros)}`;
+        : fmtUsd(Math.max(0, credits.monthly_limit_micros - credits.month_spent_micros));
+  const creditHint = !credits
+    ? undefined
+    : credits.billing_mode === "monthly_budget"
+      ? `${fmtUsd(credits.month_spent_micros)} / ${fmtUsd(credits.monthly_limit_micros)}`
+      : t(`ai.billingModes.${credits.billing_mode}`);
 
   return (
-    <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-      <KpiCard label={t("ai.kpi.requests")} value={r?.total_requests ?? "—"} icon={<ChartBarIcon size={16} />} />
-      <KpiCard label={t("ai.kpi.cacheHit")} value={hitRate} icon={<ArrowsClockwiseIcon size={16} />} />
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      <KpiCard
+        label={t("ai.kpi.requests")}
+        value={r ? r.total_requests.toLocaleString() : "—"}
+        hint={t("ai.kpiHints.window24h")}
+        icon={<ChartBarIcon size={16} />}
+        active={activeTab === "overview"}
+        onClick={() => onJumpTab("overview")}
+      />
+      <KpiCard
+        label={t("ai.kpi.cacheHit")}
+        value={hitRate}
+        hint={r ? `${r.cached_requests.toLocaleString()} / ${r.total_requests.toLocaleString()}` : undefined}
+        icon={<ArrowsClockwiseIcon size={16} />}
+        active={activeTab === "logs"}
+        onClick={() => onJumpTab("logs")}
+      />
       <KpiCard
         label={t("ai.kpi.avgTtft")}
         value={r ? `${Math.round(r.avg_ttft_ms)} ms` : "—"}
+        hint={t("ai.kpiHints.streamingTtft")}
         icon={<ListBulletsIcon size={16} />}
+        onClick={() => onJumpTab("logs")}
       />
-      <KpiCard label={t("ai.kpi.cost24h")} value={r ? fmtUsd(r.total_cost_micros) : "—"} icon={<KeyIcon size={16} />} />
-      <KpiCard label={t("ai.kpi.wholesaleCredits")} value={creditText} icon={<ShieldCheckIcon size={16} />} />
+      <KpiCard
+        label={t("ai.kpi.cost24h")}
+        value={r ? fmtUsd(r.total_cost_micros) : "—"}
+        hint={t("ai.kpiHints.window24h")}
+        icon={<KeyIcon size={16} />}
+        onClick={() => onJumpTab("overview")}
+      />
+      <KpiCard
+        label={t("ai.kpi.wholesaleCredits")}
+        value={creditText}
+        hint={creditHint}
+        icon={<ShieldCheckIcon size={16} />}
+        active={activeTab === "keys"}
+        onClick={() => onJumpTab("keys")}
+      />
     </div>
   );
 }
@@ -232,18 +653,26 @@ function AnalyticsTab({ gw }: { gw: AiGateway }) {
         title={t("ai.analyticsTitle")}
         description={t("ai.analyticsHelp")}
         actions={
-          <Select
+          <div
+            role="group"
             aria-label={t("obs.timeframe")}
-            value={hours}
-            onValueChange={(v) => v && setHours(String(v))}
-            items={{ "6": "6h", "24": "24h", "168": "7d", "720": "30d" }}
+            className="inline-flex items-center rounded-lg border border-kumo-line bg-kumo-canvas p-0.5"
           >
             {(["6", "24", "168", "720"] as const).map((h) => (
-              <Select.Option key={h} value={h}>
+              <button
+                key={h}
+                type="button"
+                onClick={() => setHours(h)}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  hours === h
+                    ? "bg-kumo-base text-kumo-default shadow-xs"
+                    : "text-kumo-subtle hover:text-kumo-default"
+                }`}
+              >
                 {h === "168" ? "7d" : h === "720" ? "30d" : `${h}h`}
-              </Select.Option>
+              </button>
             ))}
-          </Select>
+          </div>
         }
       >
         <Async query={report}>
@@ -263,47 +692,75 @@ function AnalyticsTab({ gw }: { gw: AiGateway }) {
 
 function BreakdownCard({ title, items }: { title: string; items: AiAnalyticsReport["by_model"] }) {
   const { t } = useTranslation();
+  const maxReqs = Math.max(1, ...items.map((i) => i.requests));
   return (
-    <div className="rounded-lg border border-kumo-hairline p-4">
-      <h3 className="mb-3 text-sm font-medium">{title}</h3>
+    <div className="overflow-hidden rounded-lg border border-kumo-hairline bg-kumo-base">
+      <div className="border-b border-kumo-hairline bg-kumo-canvas px-4 py-2.5">
+        <h3 className="text-sm font-medium text-kumo-default">{title}</h3>
+      </div>
       {items.length === 0 ? (
-        <p className="text-xs text-kumo-subtle">{t("ai.noDataYet")}</p>
+        <div className="flex flex-col items-center justify-center gap-1.5 px-4 py-8 text-center">
+          <ChartBarIcon size={22} className="text-kumo-subtle/60" />
+          <p className="text-xs text-kumo-subtle">{t("ai.noDataYet")}</p>
+        </div>
       ) : (
-        <Table>
-          <Table.Header>
-            <Table.Row>
-              <Table.Head>{t("common.name")}</Table.Head>
-              <Table.Head>{t("ai.kpi.requests")}</Table.Head>
-              <Table.Head>{t("ai.tokens")}</Table.Head>
-              <Table.Head>{t("ai.cost")}</Table.Head>
-            </Table.Row>
-          </Table.Header>
-          <Table.Body>
-            {items.map((it) => (
-              <Table.Row key={it.key}>
-                <Table.Cell>
-                  <Mono className="text-xs">{it.key}</Mono>
-                </Table.Cell>
-                <Table.Cell className="font-mono text-xs">{it.requests}</Table.Cell>
-                <Table.Cell className="font-mono text-xs">{it.input_tokens + it.output_tokens}</Table.Cell>
-                <Table.Cell className="font-mono text-xs">{fmtUsd(it.cost_micros)}</Table.Cell>
+        <div className="overflow-x-auto">
+          <Table>
+            <Table.Header>
+              <Table.Row>
+                <Table.Head>{t("common.name")}</Table.Head>
+                <Table.Head>{t("ai.kpi.requests")}</Table.Head>
+                <Table.Head>{t("ai.tokens")}</Table.Head>
+                <Table.Head>{t("ai.cost")}</Table.Head>
               </Table.Row>
-            ))}
-          </Table.Body>
-        </Table>
+            </Table.Header>
+            <Table.Body>
+              {items.map((it) => (
+                <Table.Row key={it.key}>
+                  <Table.Cell>
+                    <Mono className="text-xs">{it.key}</Mono>
+                  </Table.Cell>
+                  <Table.Cell>
+                    <div className="flex items-center gap-2">
+                      <span className="w-10 font-mono text-xs tabular-nums">{it.requests}</span>
+                      <div className="h-1.5 w-16 overflow-hidden rounded-full bg-kumo-tint">
+                        <div
+                          className="h-full rounded-full bg-kumo-brand"
+                          style={{ width: `${Math.max(6, Math.round((it.requests / maxReqs) * 100))}%` }}
+                        />
+                      </div>
+                    </div>
+                  </Table.Cell>
+                  <Table.Cell className="font-mono text-xs tabular-nums">
+                    {(it.input_tokens + it.output_tokens).toLocaleString()}
+                  </Table.Cell>
+                  <Table.Cell className="font-mono text-xs tabular-nums">{fmtUsd(it.cost_micros)}</Table.Cell>
+                </Table.Row>
+              ))}
+            </Table.Body>
+          </Table>
+        </div>
       )}
     </div>
   );
 }
 
-function ProviderKeysTab({ gw }: { gw: AiGateway }) {
+function ProviderKeysTab({
+  gw,
+  baseUrl,
+  platformProviders,
+}: {
+  gw: AiGateway;
+  baseUrl: string;
+  platformProviders: PlatformProviderSummary[];
+}) {
   const { t } = useTranslation();
   const { call } = useAccountApi();
   const keys = useAccountQuery<AiProviderKey[]>(
     ["ai-keys", gw.id],
     `/ai-gateway/gateways/${encodeURIComponent(gw.id)}/provider-keys`,
   );
-  const [dialog, setDialog] = useState(false);
+  const [editingKey, setEditingKey] = useState<AiProviderKey | "new">();
   const [deleting, setDeleting] = useState<AiProviderKey>();
   const remove = useChange(
     (id: string) => call(`/ai-gateway/gateways/${encodeURIComponent(gw.id)}/provider-keys/${id}`, { method: "DELETE" }),
@@ -311,150 +768,448 @@ function ProviderKeysTab({ gw }: { gw: AiGateway }) {
   );
 
   return (
-    <Section
-      title={t("ai.keysTitle")}
-      description={t("ai.keysHelp")}
-      count={keys.data?.length}
-      actions={
-        <Button size="sm" icon={PlusIcon} onClick={() => setDialog(true)}>
-          {t("ai.addKey")}
-        </Button>
-      }
-      flush
-    >
-      <Async
-        query={keys}
-        empty={(list) => list.length === 0}
-        emptyState={
-          <EmptyState
-            icon={<KeyIcon size={32} />}
-            title={t("ai.noKeys")}
-            description={t("ai.noKeysHelp")}
-            action={
-              <Button icon={PlusIcon} onClick={() => setDialog(true)}>
-                {t("ai.addKey")}
-              </Button>
-            }
-          />
+    <div className="flex flex-col gap-5">
+      <Section
+        title={t("ai.keysTitle")}
+        description={t("ai.keysHelp")}
+        count={keys.data?.length}
+        actions={
+          <Button size="sm" icon={PlusIcon} onClick={() => setEditingKey("new")}>
+            {t("ai.addKey")}
+          </Button>
         }
+        flush
       >
-        {(list) => (
+        <Async
+          query={keys}
+          empty={(list) => list.length === 0}
+          emptyState={
+            <EmptyState
+              icon={<KeyIcon size={32} />}
+              title={t("ai.noKeys")}
+              description={t("ai.noKeysHelp")}
+              action={
+                <Button icon={PlusIcon} onClick={() => setEditingKey("new")}>
+                  {t("ai.addKey")}
+                </Button>
+              }
+            />
+          }
+        >
+          {(list) => (
+            <Table>
+              <Table.Header>
+                <Table.Row>
+                  <Table.Head>{t("ai.provider")}</Table.Head>
+                  <Table.Head>{t("ai.apiProtocol")}</Table.Head>
+                  <Table.Head>{t("ai.modelsSection")}</Table.Head>
+                  <Table.Head>{t("ai.compatModelPrefix")}</Table.Head>
+                  <Table.Head>{t("ai.baseUrl")}</Table.Head>
+                  <Table.Head>{t("common.status")}</Table.Head>
+                  <Table.Head />
+                </Table.Row>
+              </Table.Header>
+              <Table.Body>
+                {list.map((k) => {
+                  const isCustom = k.provider.startsWith("custom/");
+                  const builtin = BUILTIN_PROVIDERS.find((b) => b.id === k.provider);
+                  const firstModel = k.models?.[0] ?? builtin?.sampleModel ?? "model";
+                  return (
+                    <Table.Row key={k.id}>
+                      <Table.Cell>
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <Mono className="text-xs font-medium">{k.provider}</Mono>
+                            {isCustom && <Badge variant="info">{t("ai.customBadge")}</Badge>}
+                            {(k.key_count ?? 0) > 1 && (
+                              <Badge variant="success" className="tabular-nums">
+                                {t("ai.keyPoolCount", { count: k.key_count })}
+                              </Badge>
+                            )}
+                            {k.alias !== "default" && <Badge variant="neutral">{k.alias}</Badge>}
+                          </div>
+                          {k.display_name && <span className="text-xs text-kumo-subtle">{k.display_name}</span>}
+                        </div>
+                      </Table.Cell>
+                      <Table.Cell className="whitespace-nowrap">
+                        <Badge variant="neutral">{protocolShortLabel(k.api_protocol)}</Badge>
+                      </Table.Cell>
+                      <Table.Cell className="whitespace-nowrap">
+                        {k.models && k.models.length > 0 ? (
+                          <div className="flex items-center gap-1">
+                            <Mono className="max-w-36 truncate text-xs">{k.models[0]}</Mono>
+                            {k.models.length > 1 && (
+                              <Badge variant="neutral" className="tabular-nums">{`+${k.models.length - 1}`}</Badge>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-xs text-kumo-subtle">{"—"}</span>
+                        )}
+                      </Table.Cell>
+                      <Table.Cell>
+                        <CopyChip value={`${k.provider}/${firstModel}`} label={`${k.provider}/${firstModel}`} />
+                      </Table.Cell>
+                      <Table.Cell>
+                        <Mono className="max-w-xs truncate text-xs text-kumo-subtle">
+                          {k.base_url ?? builtin?.defaultUrl ?? "default"}
+                        </Mono>
+                      </Table.Cell>
+                      <Table.Cell>
+                        <Badge variant={k.enabled ? "success" : "neutral"} appearance="dot">
+                          {k.enabled ? t("edge.enabled") : t("edge.disabled")}
+                        </Badge>
+                      </Table.Cell>
+                      <Table.Cell className="w-px text-right whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            shape="square"
+                            aria-label={t("common.edit")}
+                            onClick={() => setEditingKey(k)}
+                          >
+                            <PencilSimpleIcon size={16} />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            shape="square"
+                            aria-label={t("common.delete")}
+                            onClick={() => setDeleting(k)}
+                          >
+                            <TrashIcon size={16} />
+                          </Button>
+                        </div>
+                      </Table.Cell>
+                    </Table.Row>
+                  );
+                })}
+              </Table.Body>
+            </Table>
+          )}
+        </Async>
+        {editingKey && (
+          <ProviderKeyDialog
+            gwId={gw.id}
+            initial={editingKey === "new" ? undefined : editingKey}
+            onClose={() => setEditingKey(undefined)}
+          />
+        )}
+        <ConfirmDelete
+          open={deleting !== undefined}
+          onOpenChange={(o) => !o && setDeleting(undefined)}
+          kind={t("ai.providerKey")}
+          name={deleting ? `${deleting.provider}:${deleting.alias}` : ""}
+          onConfirm={async () => {
+            await remove.mutateAsync(deleting!.id);
+          }}
+        />
+      </Section>
+
+      {platformProviders.length > 0 && (
+        <Section
+          title={t("ai.platformSharedTitle")}
+          description={t("ai.platformSharedHelp")}
+          count={platformProviders.length}
+          flush
+        >
           <Table>
             <Table.Header>
               <Table.Row>
                 <Table.Head>{t("ai.provider")}</Table.Head>
-                <Table.Head>{t("ai.alias")}</Table.Head>
-                <Table.Head>{t("ai.baseUrl")}</Table.Head>
-                <Table.Head>{t("common.status")}</Table.Head>
-                <Table.Head />
+                <Table.Head>{t("common.name")}</Table.Head>
+                <Table.Head>{t("ai.compatModelPrefix")}</Table.Head>
+                <Table.Head>{t("ai.connect.nativeBaseUrl")}</Table.Head>
               </Table.Row>
             </Table.Header>
             <Table.Body>
-              {list.map((k) => (
-                <Table.Row key={k.id}>
+              {platformProviders.map((pp) => (
+                <Table.Row key={pp.provider}>
                   <Table.Cell>
-                    <Mono className="text-xs font-medium">{k.provider}</Mono>
+                    <div className="flex items-center gap-1.5">
+                      <Mono className="text-xs font-medium">{pp.provider}</Mono>
+                      {pp.is_custom && <Badge variant="info">{t("ai.customBadge")}</Badge>}
+                    </div>
+                  </Table.Cell>
+                  <Table.Cell className="text-sm">{pp.display_name}</Table.Cell>
+                  <Table.Cell>
+                    <CopyChip value={`${pp.provider}/`} label={`${pp.provider}/…`} />
                   </Table.Cell>
                   <Table.Cell>
-                    <Badge variant="info">{k.alias}</Badge>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <Mono className="text-xs text-kumo-subtle">{k.base_url ?? "default"}</Mono>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <Badge variant={k.enabled ? "success" : "neutral"} appearance="dot">
-                      {k.enabled ? t("edge.enabled") : t("edge.disabled")}
-                    </Badge>
-                  </Table.Cell>
-                  <Table.Cell className="w-px text-right">
-                    <Button size="sm" variant="ghost" shape="square" aria-label={t("common.delete")} onClick={() => setDeleting(k)}>
-                      <TrashIcon size={16} />
-                    </Button>
+                    <CopyChip value={`${baseUrl}/${pp.provider}`} label={`${baseUrl}/${pp.provider}`} />
                   </Table.Cell>
                 </Table.Row>
               ))}
             </Table.Body>
           </Table>
-        )}
-      </Async>
-      {dialog && <ProviderKeyDialog gwId={gw.id} onClose={() => setDialog(false)} />}
-      <ConfirmDelete
-        open={deleting !== undefined}
-        onOpenChange={(o) => !o && setDeleting(undefined)}
-        kind={t("ai.providerKey")}
-        name={deleting ? `${deleting.provider}:${deleting.alias}` : ""}
-        onConfirm={async () => {
-          await remove.mutateAsync(deleting!.id);
-        }}
-      />
-    </Section>
+        </Section>
+      )}
+    </div>
   );
 }
 
-function ProviderKeyDialog({ gwId, onClose }: { gwId: string; onClose: () => void }) {
+function ProviderKeyDialog({
+  gwId,
+  initial,
+  onClose,
+}: {
+  gwId: string;
+  initial?: AiProviderKey;
+  onClose: () => void;
+}) {
   const { t } = useTranslation();
   const { call } = useAccountApi();
-  const [provider, setProvider] = useState<string>("openai");
-  const [alias, setAlias] = useState("default");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [secret, setSecret] = useState("");
-  const [enabled, setEnabled] = useState(true);
+  const initialIsCustom = Boolean(initial?.provider.startsWith("custom/"));
+  const [mode, setMode] = useState<"builtin" | "custom">(initialIsCustom ? "custom" : "builtin");
+  const [builtinProvider, setBuiltinProvider] = useState<string>(
+    !initialIsCustom && initial ? initial.provider : "openai",
+  );
+  const [customSlug, setCustomSlug] = useState<string>(
+    initialIsCustom && initial ? initial.provider.replace(/^custom\//, "") : "",
+  );
+  const [displayName, setDisplayName] = useState<string>(initial?.display_name ?? "");
+  const [apiProtocol, setApiProtocol] = useState<AiApiProtocol>(
+    (initial?.api_protocol as AiApiProtocol) ?? defaultProtocolForProvider(initial?.provider ?? "openai"),
+  );
+  const [models, setModels] = useState<string[]>(initial?.models ?? []);
+  const [discovering, setDiscovering] = useState(false);
+  const [alias, setAlias] = useState(initial?.alias ?? "default");
+  const [baseUrl, setBaseUrl] = useState(initial?.base_url ?? "");
+  const [keyRows, setKeyRows] = useState<KeyPoolDraftRow[]>(() => initKeyPoolDraft(initial?.api_keys));
+  const [headersText, setHeadersText] = useState(
+    initial && Object.keys(initial.extra_headers ?? {}).length > 0
+      ? JSON.stringify(initial.extra_headers, null, 2)
+      : "",
+  );
+  const [enabled, setEnabled] = useState(initial?.enabled ?? true);
+
+  const normalizedSlug = customSlug.trim().toLowerCase();
+  const resolvedProvider = mode === "custom" ? `custom/${normalizedSlug}` : builtinProvider;
+  const parsedHeaders = (() => {
+    const raw = headersText.trim();
+    if (!raw) return { ok: true as const, value: {} as Record<string, string> };
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return {
+          ok: true as const,
+          value: Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, String(v)])),
+        };
+      }
+      return { ok: false as const };
+    } catch {
+      return { ok: false as const };
+    }
+  })();
+
+  const keyPoolPayload = buildKeyPoolPayload(keyRows);
 
   const save = useChange(
     () =>
       call(`/ai-gateway/gateways/${encodeURIComponent(gwId)}/provider-keys`, {
         method: "PUT",
         json: {
-          provider: provider.trim(),
+          provider: resolvedProvider,
           alias: alias.trim() || "default",
+          display_name: displayName.trim() || null,
+          api_protocol: apiProtocol,
+          models,
           base_url: baseUrl.trim() || null,
-          secret: secret.trim(),
+          api_keys: keyPoolPayload,
+          extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
           enabled,
         },
       }),
     { done: t("ai.keySaved"), invalidate: [["ai-keys", gwId]] },
   );
 
+  const discoverModels = async () => {
+    setDiscovering(true);
+    try {
+      const res = await call<{ models: string[] }>(
+        `/ai-gateway/gateways/${encodeURIComponent(gwId)}/provider-keys/discover-models`,
+        {
+          method: "POST",
+          json: {
+            provider: resolvedProvider,
+            alias: alias.trim() || "default",
+            base_url: baseUrl.trim() || null,
+            api_protocol: apiProtocol,
+            secret: firstEnteredSecret(keyRows),
+            extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
+          },
+        },
+      );
+      const merged = [...new Set([...models, ...(res.models ?? [])])];
+      setModels(merged);
+      notifyDone(t("ai.modelsFetched", { count: res.models?.length ?? 0 }));
+    } catch (e) {
+      notifyFailed(e, t);
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const missingCustomFields = mode === "custom" && (!normalizedSlug || !baseUrl.trim());
+  const missingBuiltinSecret =
+    mode === "builtin" && !keyPoolPayload.some((k) => k.enabled);
+  const selectedBuiltin = BUILTIN_PROVIDERS.find((p) => p.id === builtinProvider);
+  const canDiscover = mode === "custom" ? Boolean(baseUrl.trim()) : true;
+
   return (
     <FormDialog
       open
       onOpenChange={(o) => !o && onClose()}
-      title={t("ai.addKey")}
-      description={t("ai.keysHelp")}
+      title={initial ? t("ai.editKey") : t("ai.addKey")}
       submitLabel={t("common.save")}
-      disabled={!provider.trim() || !secret.trim()}
+      disabled={missingCustomFields || missingBuiltinSecret || !parsedHeaders.ok}
       onSubmit={async () => {
         await save.mutateAsync();
       }}
     >
-      <div className="flex flex-col gap-3">
-        <Select
-          label={t("ai.provider")}
-          value={provider}
-          onValueChange={(v) => v && setProvider(String(v))}
-          items={Object.fromEntries(PROVIDERS.map((p) => [p, p]))}
-        >
-          {PROVIDERS.map((p) => (
-            <Select.Option key={p} value={p}>
-              {p}
-            </Select.Option>
-          ))}
-        </Select>
-        <Input label={t("ai.alias")} value={alias} onChange={(e) => setAlias(e.target.value)} />
-        <Input
-          label={t("ai.baseUrlOptional")}
-          placeholder="https://api.example.com/v1"
-          value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
+      <div className="flex flex-col gap-4">
+        {!initial && (
+          <div className="flex flex-col gap-2">
+            <div className="inline-grid w-fit grid-cols-2 gap-1 rounded-lg border border-kumo-line bg-kumo-canvas p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("builtin");
+                  setApiProtocol(defaultProtocolForProvider(builtinProvider));
+                }}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  mode === "builtin"
+                    ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
+                    : "text-kumo-subtle hover:text-kumo-default"
+                }`}
+              >
+                {t("ai.providerModeBuiltin")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode("custom")}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  mode === "custom"
+                    ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
+                    : "text-kumo-subtle hover:text-kumo-default"
+                }`}
+              >
+                {t("ai.providerModeCustom")}
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed text-kumo-subtle">
+              {mode === "custom" ? t("ai.customProviderHelp") : t("ai.keysHelp")}
+            </p>
+          </div>
+        )}
+
+        {mode === "builtin" ? (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Select
+              label={t("ai.provider")}
+              className="w-full"
+              disabled={Boolean(initial)}
+              value={builtinProvider}
+              onValueChange={(v) => {
+                if (!v) return;
+                const next = String(v);
+                setBuiltinProvider(next);
+                setApiProtocol(defaultProtocolForProvider(next));
+              }}
+              items={Object.fromEntries(BUILTIN_PROVIDERS.map((p) => [p.id, `${p.label} (${p.id})`]))}
+            >
+              {BUILTIN_PROVIDERS.map((p) => (
+                <Select.Option key={p.id} value={p.id}>
+                  {`${p.label} (${p.id})`}
+                </Select.Option>
+              ))}
+            </Select>
+            <Input
+              label={t("ai.displayName")}
+              placeholder={selectedBuiltin?.label ?? "OpenAI"}
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+            />
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Input
+              label={t("ai.providerId")}
+              description={t("ai.providerIdHelp", { id: normalizedSlug ? `custom/${normalizedSlug}` : "custom/<id>" })}
+              placeholder="acme-gateway"
+              value={customSlug}
+              disabled={Boolean(initial)}
+              onChange={(e) => setCustomSlug(e.target.value)}
+              required
+            />
+            <Input
+              label={t("ai.displayName")}
+              placeholder={t("ai.displayName")}
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+            />
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Select
+            label={t("ai.apiProtocol")}
+            className="w-full"
+            value={apiProtocol}
+            onValueChange={(v) => v && setApiProtocol(String(v) as AiApiProtocol)}
+            items={Object.fromEntries(API_PROTOCOLS.map((p) => [p.id, p.label]))}
+          >
+            {API_PROTOCOLS.map((p) => (
+              <Select.Option key={p.id} value={p.id}>
+                {p.label}
+              </Select.Option>
+            ))}
+          </Select>
+          <Input
+            label={mode === "custom" ? t("ai.apiBaseUrl") : t("ai.baseUrlOptional")}
+            placeholder={
+              mode === "custom"
+                ? "https://gateway.example/v1"
+                : selectedBuiltin?.defaultUrl ?? "https://api.example.com/v1"
+            }
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            required={mode === "custom"}
+          />
+        </div>
+
+        <AiKeyPoolEditor rows={keyRows} onChange={setKeyRows} optional={mode === "custom"} />
+
+        <AiModelListEditor
+          models={models}
+          onChange={setModels}
+          onDiscover={discoverModels}
+          discovering={discovering}
+          canDiscover={canDiscover}
         />
-        <Input
-          label={t("ai.apiKeySecret")}
-          type="password"
-          value={secret}
-          onChange={(e) => setSecret(e.target.value)}
-          required
-        />
-        <Switch label={t("edge.enabled")} checked={enabled} onCheckedChange={setEnabled} />
+
+        <details className="rounded-lg border border-kumo-hairline bg-kumo-canvas px-3.5 py-2.5 text-xs">
+          <summary className="cursor-pointer font-medium text-kumo-subtle select-none">
+            {t("ai.advancedOptions")}
+          </summary>
+          <div className="mt-3 flex flex-col gap-3">
+            <Input
+              label={t("ai.alias")}
+              value={alias}
+              disabled={Boolean(initial)}
+              onChange={(e) => setAlias(e.target.value)}
+            />
+            <InputArea
+              label={t("ai.extraHeaders")}
+              placeholder='{"x-api-key": "..."}'
+              value={headersText}
+              onValueChange={setHeadersText}
+              rows={2}
+              spellCheck={false}
+            />
+            <Switch label={t("edge.enabled")} checked={enabled} onCheckedChange={setEnabled} />
+          </div>
+        </details>
       </div>
     </FormDialog>
   );
@@ -676,27 +1431,45 @@ function GuardrailsTab({ gw }: { gw: AiGateway }) {
         </Button>
       }
     >
-      <div className="flex flex-col gap-4">
-        <div className="flex flex-wrap gap-6">
+      <div className="flex flex-col gap-5">
+        <div className="flex flex-wrap gap-6 rounded-lg border border-kumo-hairline bg-kumo-canvas p-4">
           <Switch label={t("ai.enableGuardrails")} checked={enabled} onCheckedChange={setEnabled} />
           <Switch label={t("ai.checkResponse")} checked={checkResp} onCheckedChange={setCheckResp} />
         </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <Select label={t("ai.catSecrets")} value={secretsPolicy} onValueChange={(v) => v && setSecretsPolicy(String(v))} items={policyItems}>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <Select
+            label={t("ai.catSecrets")}
+            className="w-full"
+            value={secretsPolicy}
+            onValueChange={(v) => v && setSecretsPolicy(String(v))}
+            items={policyItems}
+          >
             {(["ignore", "flag", "block", "redact"] as const).map((p) => (
               <Select.Option key={p} value={p}>
                 {policyItems[p]}
               </Select.Option>
             ))}
           </Select>
-          <Select label={t("ai.catPii")} value={piiPolicy} onValueChange={(v) => v && setPiiPolicy(String(v))} items={policyItems}>
+          <Select
+            label={t("ai.catPii")}
+            className="w-full"
+            value={piiPolicy}
+            onValueChange={(v) => v && setPiiPolicy(String(v))}
+            items={policyItems}
+          >
             {(["ignore", "flag", "block", "redact"] as const).map((p) => (
               <Select.Option key={p} value={p}>
                 {policyItems[p]}
               </Select.Option>
             ))}
           </Select>
-          <Select label={t("ai.catKeywords")} value={kwPolicy} onValueChange={(v) => v && setKwPolicy(String(v))} items={policyItems}>
+          <Select
+            label={t("ai.catKeywords")}
+            className="w-full"
+            value={kwPolicy}
+            onValueChange={(v) => v && setKwPolicy(String(v))}
+            items={policyItems}
+          >
             {(["ignore", "flag", "block", "redact"] as const).map((p) => (
               <Select.Option key={p} value={p}>
                 {policyItems[p]}
@@ -704,18 +1477,20 @@ function GuardrailsTab({ gw }: { gw: AiGateway }) {
             ))}
           </Select>
         </div>
-        <Input
-          label={t("ai.customKeywords")}
-          placeholder="secret-project, confidential-term"
-          value={keywords}
-          onChange={(e) => setKeywords(e.target.value)}
-        />
-        <Input
-          label={t("ai.moderationUrl")}
-          placeholder="https://api.openai.com/v1/moderations"
-          value={moderationUrl}
-          onChange={(e) => setModerationUrl(e.target.value)}
-        />
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Input
+            label={t("ai.customKeywords")}
+            placeholder="secret-project, confidential-term"
+            value={keywords}
+            onChange={(e) => setKeywords(e.target.value)}
+          />
+          <Input
+            label={t("ai.moderationUrl")}
+            placeholder="https://api.openai.com/v1/moderations"
+            value={moderationUrl}
+            onChange={(e) => setModerationUrl(e.target.value)}
+          />
+        </div>
       </div>
     </Section>
   );
@@ -763,13 +1538,6 @@ function AiLogsTab({ gw }: { gw: AiGateway }) {
       count={logs.data?.length}
       actions={
         <div className="flex items-center gap-2">
-          <Input
-            aria-label={t("logs.search")}
-            placeholder={t("ai.searchLogs")}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-56"
-          />
           <Button size="sm" variant="secondary" onClick={() => setDsDialog(true)}>
             {t("ai.saveDataset")}
           </Button>
@@ -778,22 +1546,38 @@ function AiLogsTab({ gw }: { gw: AiGateway }) {
           </Button>
         </div>
       }
+      toolbar={
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          <SearchField
+            value={search}
+            onChange={setSearch}
+            placeholder={t("ai.searchLogs")}
+            className="min-w-52 max-w-md flex-1"
+          />
+          {datasets.data && datasets.data.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-kumo-subtle">{t("ai.datasets")}:</span>
+              {datasets.data.map((d) => (
+                <Badge key={d.id} variant="neutral">
+                  {d.name}
+                </Badge>
+              ))}
+            </div>
+          )}
+        </div>
+      }
       flush
     >
-      {datasets.data && datasets.data.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 border-b border-kumo-hairline px-4 py-2 text-xs">
-          <span className="text-kumo-subtle">{t("ai.datasets")}:</span>
-          {datasets.data.map((d) => (
-            <Badge key={d.id} variant="neutral">
-              {d.name}
-            </Badge>
-          ))}
-        </div>
-      )}
       <Async
         query={logs}
         empty={(list) => list.length === 0}
-        emptyState={<EmptyState title={t("ai.noLogs")} description={t("ai.noLogsHelp")} />}
+        emptyState={
+          <EmptyState
+            icon={<ListBulletsIcon size={32} />}
+            title={t("ai.noLogs")}
+            description={t("ai.noLogsHelp")}
+          />
+        }
       >
         {(list) => (
           <Table>
@@ -803,19 +1587,21 @@ function AiLogsTab({ gw }: { gw: AiGateway }) {
                 <Table.Head>{t("ai.provider")}</Table.Head>
                 <Table.Head>{t("ai.model")}</Table.Head>
                 <Table.Head>{t("ai.tier")}</Table.Head>
+                <Table.Head>{t("ai.cacheStatus")}</Table.Head>
                 <Table.Head>{t("ai.tokens")}</Table.Head>
                 <Table.Head>{t("ai.cost")}</Table.Head>
+                <Table.Head>{t("ai.latency")}</Table.Head>
                 <Table.Head>{t("common.status")}</Table.Head>
               </Table.Row>
             </Table.Header>
             <Table.Body>
               {list.map((l) => (
-                <Table.Row key={l.id} className="cursor-pointer hover:bg-kumo-tint" onClick={() => setSelected(l)}>
+                <Table.Row key={l.id} className="cursor-pointer" onClick={() => setSelected(l)}>
                   <Table.Cell className="whitespace-nowrap text-xs">
                     <Time value={l.occurred_at} />
                   </Table.Cell>
                   <Table.Cell>
-                    <Mono className="text-xs">{l.provider}</Mono>
+                    <Mono className="text-xs font-medium">{l.provider}</Mono>
                   </Table.Cell>
                   <Table.Cell>
                     <Mono className="text-xs">{l.model ?? "—"}</Mono>
@@ -823,8 +1609,12 @@ function AiLogsTab({ gw }: { gw: AiGateway }) {
                   <Table.Cell>
                     <Badge variant={l.credential_tier === "wholesale" ? "info" : "neutral"}>{l.credential_tier}</Badge>
                   </Table.Cell>
-                  <Table.Cell className="font-mono text-xs">{`${l.input_tokens}/${l.output_tokens}`}</Table.Cell>
-                  <Table.Cell className="font-mono text-xs">{fmtUsd(l.cost_micros)}</Table.Cell>
+                  <Table.Cell>
+                    <Badge variant={l.cached ? "success" : "neutral"}>{l.cached ? "HIT" : "MISS"}</Badge>
+                  </Table.Cell>
+                  <Table.Cell className="font-mono text-xs tabular-nums">{`${l.input_tokens}/${l.output_tokens}`}</Table.Cell>
+                  <Table.Cell className="font-mono text-xs tabular-nums">{fmtUsd(l.cost_micros)}</Table.Cell>
+                  <Table.Cell className="whitespace-nowrap font-mono text-xs tabular-nums">{`${l.duration_ms} ms`}</Table.Cell>
                   <Table.Cell>
                     <Badge variant={l.status >= 400 ? "error" : "success"}>{l.status}</Badge>
                   </Table.Cell>
@@ -964,16 +1754,18 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
         await save.mutateAsync();
       }}
     >
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-4">
         <Input label={t("ai.gatewayId")} value={id} disabled={Boolean(initial)} onChange={(e) => setId(e.target.value)} required />
-        <Switch label={t("ai.authRequired")} checked={authReq} onCheckedChange={setAuthReq} />
-        <Switch label={t("ai.byokOnly")} checked={byokOnly} onCheckedChange={setByokOnly} />
-        <Switch label={t("ai.collectLogs")} checked={collectLogs} onCheckedChange={setCollectLogs} />
-        <Switch label={t("ai.cacheEnabled")} checked={cacheEnabled} onCheckedChange={setCacheEnabled} />
-        <div className="grid grid-cols-3 gap-2">
-          <Input label={t("ai.cacheTtl")} type="number" value={cacheTtl} onChange={(e) => setCacheTtl(e.target.value)} />
-          <Input label={t("ai.rpmLimit")} type="number" value={rpm} onChange={(e) => setRpm(e.target.value)} />
-          <Input label={t("ai.tpmLimit")} type="number" value={tpm} onChange={(e) => setTpm(e.target.value)} />
+        <div className="flex flex-col gap-3 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3.5">
+          <Switch label={t("ai.authRequired")} checked={authReq} onCheckedChange={setAuthReq} />
+          <Switch label={t("ai.byokOnly")} checked={byokOnly} onCheckedChange={setByokOnly} />
+          <Switch label={t("ai.collectLogs")} checked={collectLogs} onCheckedChange={setCollectLogs} />
+          <Switch label={t("ai.cacheEnabled")} checked={cacheEnabled} onCheckedChange={setCacheEnabled} />
+        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <Input label={t("ai.cacheTtl")} type="number" min={0} value={cacheTtl} onChange={(e) => setCacheTtl(e.target.value)} />
+          <Input label={t("ai.rpmLimit")} type="number" min={0} value={rpm} onChange={(e) => setRpm(e.target.value)} />
+          <Input label={t("ai.tpmLimit")} type="number" min={0} value={tpm} onChange={(e) => setTpm(e.target.value)} />
         </div>
       </div>
     </FormDialog>

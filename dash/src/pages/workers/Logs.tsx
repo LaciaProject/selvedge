@@ -10,7 +10,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Drawer } from "../../components/Drawer";
-import { CopyChip, EmptyState, Facts, Mono, Section, Time } from "../../components/ui";
+import { CopyChip, EmptyState, Facts, Mono, SearchField, Section, Time } from "../../components/ui";
 import { errorText } from "../../lib/errors";
 import { useFormat } from "../../lib/format";
 import { useAccount, useAccountApi } from "../../lib/hooks";
@@ -99,83 +99,103 @@ function HistoryLogs({ script }: { script: string }) {
           {t("common.refresh")}
         </Button>
       }
-    >
-      <div className="flex flex-col gap-4">
-        <div className="flex flex-wrap gap-2">
-          <Select
+      toolbar={
+        <div className="flex w-full flex-wrap items-center gap-2">
+          <SearchField
+            value={search}
+            onChange={setSearch}
+            placeholder={t("obs.searchPlaceholder")}
+            className="min-w-48 max-w-none flex-1"
+          />
+          <div
+            role="group"
             aria-label={t("obs.timeframe")}
-            value={range}
-            onValueChange={(v) => setRange(String(v))}
-            items={{ "1h": "1h", "6h": "6h", "24h": "24h", "7d": "7d" }}
+            className="inline-flex items-center rounded-lg border border-kumo-line bg-kumo-canvas p-0.5"
           >
             {(["1h", "6h", "24h", "7d"] as const).map((r) => (
-              <Select.Option key={r} value={r}>
+              <button
+                key={r}
+                type="button"
+                onClick={() => setRange(r)}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  range === r
+                    ? "bg-kumo-base text-kumo-default shadow-xs"
+                    : "text-kumo-subtle hover:text-kumo-default"
+                }`}
+              >
                 {r}
-              </Select.Option>
+              </button>
             ))}
-          </Select>
-          <Select
-            aria-label={t("obs.outcome")}
-            value={outcome}
-            onValueChange={(v) => setOutcome(String(v))}
-            items={{ all: t("obs.allOutcomes"), ok: "ok", exception: "exception" }}
-          >
-            <Select.Option value="all">{t("obs.allOutcomes")}</Select.Option>
-            {(["ok", "exception"] as const).map((o) => (
-              <Select.Option key={o} value={o}>
-                {o}
-              </Select.Option>
-            ))}
-          </Select>
-          <Input
-            aria-label={t("logs.search")}
-            placeholder={t("obs.searchPlaceholder")}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="min-w-48 flex-1"
-          />
-        </div>
-        {rows.length === 0 ? (
-          <EmptyState title={t("obs.noLogs")} description={t("obs.noLogsHelp")} />
-        ) : (
-          <Table>
-            <Table.Header>
-              <Table.Row>
-                <Table.Head>{t("obs.time")}</Table.Head>
-                <Table.Head>{t("obs.request")}</Table.Head>
-                <Table.Head>{t("common.status")}</Table.Head>
-                <Table.Head>{t("obs.outcome")}</Table.Head>
-                <Table.Head>{t("obs.duration")}</Table.Head>
-              </Table.Row>
-            </Table.Header>
-            <Table.Body>
-              {rows.map((inv) => (
-                <Table.Row key={inv.id} className="cursor-pointer hover:bg-kumo-tint" onClick={() => setSelected(inv)}>
-                  <Table.Cell className="whitespace-nowrap text-xs">
-                    <Time value={inv.occurred_at} />
-                  </Table.Cell>
-                  <Table.Cell>
-                    <Mono className="text-xs">
-                      {inv.method ?? inv.event_type} {inv.path ?? ""}
-                    </Mono>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <Badge variant={inv.status && inv.status >= 500 ? "error" : "neutral"}>
-                      {inv.status ?? "—"}
-                    </Badge>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <Badge variant={inv.has_exception || inv.outcome !== "ok" ? "error" : "success"}>
-                      {inv.outcome}
-                    </Badge>
-                  </Table.Cell>
-                  <Table.Cell className="whitespace-nowrap font-mono text-xs">{`${inv.duration_ms} ms`}</Table.Cell>
-                </Table.Row>
+          </div>
+          <div className="w-36">
+            <Select
+              aria-label={t("obs.outcome")}
+              className="w-full"
+              value={outcome}
+              onValueChange={(v) => setOutcome(String(v))}
+              items={{ all: t("obs.allOutcomes"), ok: "ok", exception: "exception" }}
+            >
+              <Select.Option value="all">{t("obs.allOutcomes")}</Select.Option>
+              {(["ok", "exception"] as const).map((o) => (
+                <Select.Option key={o} value={o}>
+                  {o}
+                </Select.Option>
               ))}
-            </Table.Body>
-          </Table>
-        )}
-      </div>
+            </Select>
+          </div>
+        </div>
+      }
+      flush
+    >
+      {rows.length === 0 ? (
+        <EmptyState title={t("obs.noLogs")} description={t("obs.noLogsHelp")} />
+      ) : (
+        <Table>
+          <Table.Header>
+            <Table.Row>
+              <Table.Head>{t("obs.time")}</Table.Head>
+              <Table.Head>{t("obs.request")}</Table.Head>
+              <Table.Head>{t("common.status")}</Table.Head>
+              <Table.Head>{t("obs.outcome")}</Table.Head>
+              <Table.Head>{t("obs.duration")}</Table.Head>
+            </Table.Row>
+          </Table.Header>
+          <Table.Body>
+            {rows.map((inv) => (
+              <Table.Row key={inv.id} className="cursor-pointer" onClick={() => setSelected(inv)}>
+                <Table.Cell className="whitespace-nowrap text-xs">
+                  <Time value={inv.occurred_at} />
+                </Table.Cell>
+                <Table.Cell>
+                  <div className="flex items-center gap-1.5">
+                    <Badge variant="neutral">{inv.method ?? inv.event_type}</Badge>
+                    <Mono className="max-w-xs truncate text-xs">{inv.path ?? ""}</Mono>
+                  </div>
+                </Table.Cell>
+                <Table.Cell>
+                  <Badge
+                    variant={
+                      inv.status && inv.status >= 500
+                        ? "error"
+                        : inv.status && inv.status >= 400
+                          ? "warning"
+                          : "neutral"
+                    }
+                  >
+                    {inv.status ?? "—"}
+                  </Badge>
+                </Table.Cell>
+                <Table.Cell>
+                  <Badge variant={inv.has_exception || inv.outcome !== "ok" ? "error" : "success"}>
+                    {inv.outcome}
+                  </Badge>
+                </Table.Cell>
+                <Table.Cell className="whitespace-nowrap font-mono text-xs tabular-nums">{`${inv.duration_ms} ms`}</Table.Cell>
+              </Table.Row>
+            ))}
+          </Table.Body>
+        </Table>
+      )}
       {selected && (
         <InvocationDrawer
           inv={selected}

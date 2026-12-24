@@ -49,6 +49,13 @@ pub fn builtin_provider_base_url(provider: &str) -> Option<&'static str> {
         "groq" => Some("https://api.groq.com/openai/v1"),
         "mistral" => Some("https://api.mistral.ai/v1"),
         "openrouter" => Some("https://openrouter.ai/api/v1"),
+        "xai" => Some("https://api.x.ai/v1"),
+        "perplexity" => Some("https://api.perplexity.ai"),
+        "cohere" => Some("https://api.cohere.ai/compatibility/v1"),
+        "together" => Some("https://api.together.xyz/v1"),
+        "fireworks" => Some("https://api.fireworks.ai/inference/v1"),
+        "cerebras" => Some("https://api.cerebras.ai/v1"),
+        "huggingface" => Some("https://router.huggingface.co/v1"),
         _ => None,
     }
 }
@@ -62,11 +69,42 @@ fn provider_auth_header(provider: &str) -> &'static str {
     }
 }
 
-fn format_provider_auth_value(provider: &str, secret: &str) -> String {
-    if provider_auth_header(provider) == "authorization" && !secret.contains(' ') {
+fn protocol_auth_header(provider: &str, api_protocol: &str) -> &'static str {
+    match api_protocol {
+        "anthropic-messages" => "x-api-key",
+        "gemini" => "x-goog-api-key",
+        _ => provider_auth_header(provider),
+    }
+}
+
+fn format_protocol_auth_value(provider: &str, api_protocol: &str, secret: &str) -> String {
+    if protocol_auth_header(provider, api_protocol) == "authorization" && !secret.contains(' ') {
         format!("Bearer {secret}")
     } else {
         secret.to_owned()
+    }
+}
+
+fn resolve_upstream_protocol<'a>(
+    snap: &'a GatewayAiSnapshot,
+    account_id: &str,
+    gw_id: &str,
+    provider: &str,
+) -> &'a str {
+    if let Some(k) = snap
+        .byok_keys
+        .iter()
+        .find(|k| k.account_id == account_id && k.gateway_id == gw_id && k.provider == provider)
+    {
+        return k.api_protocol.as_str();
+    }
+    if let Some(pp) = snap.platform_providers.iter().find(|p| p.provider == provider) {
+        return pp.api_protocol.as_str();
+    }
+    match provider {
+        "anthropic" => "anthropic-messages",
+        "google-ai-studio" => "gemini",
+        _ => "openai-chat",
     }
 }
 
@@ -169,6 +207,8 @@ pub struct AiGatewayState {
     analytics_buf: Mutex<HashMap<AnalyticsKey, AiAnalyticsDelta>>,
     gateway_instance_id: String,
     settle_seq: std::sync::atomic::AtomicU64,
+    key_rr: std::sync::atomic::AtomicUsize,
+    key_cooldowns: Mutex<HashMap<String, Instant>>,
 }
 
 impl Default for AiGatewayState {
@@ -196,7 +236,52 @@ impl AiGatewayState {
             analytics_buf: Mutex::new(HashMap::new()),
             gateway_instance_id: hex::encode(rand::random::<[u8; 4]>()),
             settle_seq: std::sync::atomic::AtomicU64::new(0),
+            key_rr: std::sync::atomic::AtomicUsize::new(0),
+            key_cooldowns: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn order_key_pool(
+        &self,
+        scope: &str,
+        provider: &str,
+        proto: &str,
+        raw_secrets: &[String],
+    ) -> Vec<(String, String, Option<String>)> {
+        let valid: Vec<&str> =
+            raw_secrets.iter().map(String::as_str).filter(|s| !s.trim().is_empty()).collect();
+        if valid.is_empty() {
+            return Vec::new();
+        }
+        let hdr_name = protocol_auth_header(provider, proto);
+        let start = self.key_rr.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % valid.len();
+        let now = Instant::now();
+        let cooldowns = self.key_cooldowns.lock().expect("poisoned");
+        let mut healthy = Vec::with_capacity(valid.len());
+        let mut cooling = Vec::new();
+        for offset in 0..valid.len() {
+            let sec = valid[(start + offset) % valid.len()];
+            let fp = &sha256_hex(sec.as_bytes())[..16];
+            let ckey = format!("{scope}:{provider}:{fp}");
+            let entry =
+                (hdr_name.to_owned(), format_protocol_auth_value(provider, proto, sec), Some(ckey.clone()));
+            if cooldowns.get(&ckey).is_some_and(|until| *until > now) {
+                cooling.push(entry);
+            } else {
+                healthy.push(entry);
+            }
+        }
+        healthy.extend(cooling);
+        healthy
+    }
+
+    fn mark_key_cooldown(&self, cooldown_key: &str, ttl: Duration) {
+        let now = Instant::now();
+        let mut map = self.key_cooldowns.lock().expect("poisoned");
+        if map.len() > 1024 {
+            map.retain(|_, until| *until > now);
+        }
+        map.insert(cooldown_key.to_owned(), now + ttl);
     }
 
     pub fn matches_host(&self, req_host: Option<&str>) -> bool {
@@ -505,7 +590,8 @@ fn verify_gateway_auth(
 struct ResolvedUpstream {
     tier: &'static str, // "request" | "byok" | "wholesale"
     base_url: String,
-    auth_header: Option<(String, String)>,
+    /// Ordered candidate `(header_name, header_value, optional_cooldown_key)` for Round-Robin & 429/401 failover.
+    auth_candidates: Vec<(String, String, Option<String>)>,
     extra_headers: BTreeMap<String, String>,
 }
 
@@ -547,18 +633,35 @@ fn resolve_credentials(
         return Ok(ResolvedUpstream {
             tier: "request",
             base_url,
-            auth_header: Some((auth_name.to_owned(), val.to_owned())),
+            auth_candidates: vec![(auth_name.to_owned(), val.to_owned(), None)],
             extra_headers: BTreeMap::new(),
         });
     }
 
-    // Tier 2: Account / Gateway BYOK stored key
-    let alias = if allow_custom_alias { opts.byok_alias.as_deref().unwrap_or("default") } else { "default" };
-    let byok: Option<&GatewayByokKey> = snap.byok_keys.iter().find(|k| {
-        k.account_id == account_id && k.gateway_id == gw.id && k.provider == provider && k.alias == alias
-    });
-    if let Some(k) = byok {
-        let base_url = match k.base_url.as_deref().filter(|s| !s.trim().is_empty()) {
+    // Tier 2: Account / Gateway BYOK stored key(s) — supports explicit `cf-aig-byok-alias`
+    // or automatic multi-key Round-Robin pool across all enabled keys for this provider.
+    let explicit_alias = if allow_custom_alias { opts.byok_alias.as_deref() } else { None };
+    let matching_rows: Vec<&GatewayByokKey> = if let Some(alias) = explicit_alias {
+        snap.byok_keys
+            .iter()
+            .filter(|k| {
+                k.account_id == account_id
+                    && k.gateway_id == gw.id
+                    && k.provider == provider
+                    && k.alias == alias
+            })
+            .collect()
+    } else {
+        let mut rows: Vec<&GatewayByokKey> = snap
+            .byok_keys
+            .iter()
+            .filter(|k| k.account_id == account_id && k.gateway_id == gw.id && k.provider == provider)
+            .collect();
+        rows.sort_by_key(|k| if k.alias == "default" { 0 } else { 1 });
+        rows
+    };
+    if let Some(primary_row) = matching_rows.first().copied() {
+        let base_url = match primary_row.base_url.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(u) => {
                 validate_public_provider_url(u).map_err(|e| aig_error(StatusCode::BAD_REQUEST, 2004, e))?
             }
@@ -572,12 +675,24 @@ fn resolve_credentials(
                 })?
                 .to_owned(),
         };
-        return Ok(ResolvedUpstream {
-            tier: "byok",
-            base_url,
-            auth_header: Some((auth_name.to_owned(), format_provider_auth_value(provider, &k.secret))),
-            extra_headers: k.extra_headers.clone(),
-        });
+        let proto = primary_row.api_protocol.as_str();
+        let mut extra_headers = primary_row.extra_headers.clone();
+        if proto == "anthropic-messages"
+            && !extra_headers.keys().any(|h| h.eq_ignore_ascii_case("anthropic-version"))
+        {
+            extra_headers.insert("anthropic-version".into(), "2023-06-01".into());
+        }
+        let mut raw_secrets = Vec::new();
+        for row in &matching_rows {
+            if !row.secrets.is_empty() {
+                raw_secrets.extend(row.secrets.iter().cloned());
+            } else if !row.secret.trim().is_empty() {
+                raw_secrets.push(row.secret.clone());
+            }
+        }
+        let scope = format!("byok:{account_id}:{}", gw.id);
+        let auth_candidates = state.order_key_pool(&scope, provider, proto, &raw_secrets);
+        return Ok(ResolvedUpstream { tier: "byok", base_url, auth_candidates, extra_headers });
     }
 
     // Tier 3: Platform Wholesale (admin shared provider)
@@ -641,16 +756,24 @@ fn resolve_credentials(
         }
     }
 
-    let auth_header = pp
-        .secret
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|s| (auth_name.to_owned(), format_provider_auth_value(provider, s)));
+    let proto = pp.api_protocol.as_str();
+    let mut extra_headers = pp.extra_headers.clone();
+    if proto == "anthropic-messages"
+        && !extra_headers.keys().any(|h| h.eq_ignore_ascii_case("anthropic-version"))
+    {
+        extra_headers.insert("anthropic-version".into(), "2023-06-01".into());
+    }
+    let raw_secrets: Vec<String> = if !pp.secrets.is_empty() {
+        pp.secrets.clone()
+    } else {
+        pp.secret.iter().filter(|s| !s.trim().is_empty()).cloned().collect()
+    };
+    let auth_candidates = state.order_key_pool("wholesale", provider, proto, &raw_secrets);
     Ok(ResolvedUpstream {
         tier: "wholesale",
         base_url: pp.base_url.trim_end_matches('/').to_owned(),
-        auth_header,
-        extra_headers: pp.extra_headers.clone(),
+        auth_candidates,
+        extra_headers,
     })
 }
 
@@ -1323,6 +1446,177 @@ fn translate_gemini_to_openai(resp: &Value, model: &str) -> Value {
     })
 }
 
+fn flatten_anthropic_content(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_owned();
+    }
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    String::new()
+}
+
+fn translate_anthropic_to_openai_req(body: &Value, model: &str) -> Value {
+    let mut messages = Vec::new();
+    if let Some(sys) = body.get("system") {
+        let sys_text = flatten_anthropic_content(sys);
+        if !sys_text.is_empty() {
+            messages.push(json!({ "role": "system", "content": sys_text }));
+        }
+    }
+    if let Some(arr) = body.get("messages").and_then(Value::as_array) {
+        for m in arr {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = m.get("content").map(flatten_anthropic_content).unwrap_or_default();
+            messages.push(json!({ "role": role, "content": content }));
+        }
+    }
+    let mut out = json!({
+        "model": model,
+        "messages": messages,
+    });
+    if let Some(mt) = body.get("max_tokens") {
+        out["max_tokens"] = mt.clone();
+    }
+    if let Some(t) = body.get("temperature") {
+        out["temperature"] = t.clone();
+    }
+    if let Some(s) = body.get("stream") {
+        out["stream"] = s.clone();
+        if s.as_bool() == Some(true) {
+            out["stream_options"] = json!({ "include_usage": true });
+        }
+    }
+    out
+}
+
+fn translate_openai_to_anthropic_resp(resp: &Value, model: &str) -> Value {
+    let text = resp
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let in_toks = resp.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(Value::as_i64).unwrap_or(0);
+    let out_toks =
+        resp.get("usage").and_then(|u| u.get("completion_tokens")).and_then(Value::as_i64).unwrap_or(0);
+    let id = resp.get("id").and_then(Value::as_str).unwrap_or("msg_selvedge");
+    json!({
+        "id": id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{ "type": "text", "text": text }],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {
+            "input_tokens": in_toks,
+            "output_tokens": out_toks
+        }
+    })
+}
+
+fn translate_responses_to_chat_req(body: &Value, model: &str) -> Value {
+    let mut messages = Vec::new();
+    if let Some(instr) = body.get("instructions").and_then(Value::as_str)
+        && !instr.is_empty()
+    {
+        messages.push(json!({ "role": "system", "content": instr }));
+    }
+    match body.get("input") {
+        Some(Value::String(s)) => {
+            messages.push(json!({ "role": "user", "content": s }));
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    messages.push(json!({ "role": "user", "content": s }));
+                } else if let Some(obj) = item.as_object() {
+                    let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+                    let content = obj.get("content").map(flatten_anthropic_content).unwrap_or_default();
+                    messages.push(json!({ "role": role, "content": content }));
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut out = json!({
+        "model": model,
+        "messages": messages,
+    });
+    if let Some(mt) = body.get("max_output_tokens") {
+        out["max_tokens"] = mt.clone();
+    }
+    if let Some(t) = body.get("temperature") {
+        out["temperature"] = t.clone();
+    }
+    if let Some(s) = body.get("stream") {
+        out["stream"] = s.clone();
+    }
+    out
+}
+
+fn translate_chat_to_responses_resp(resp: &Value, model: &str) -> Value {
+    let text = resp
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let in_toks = resp.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(Value::as_i64).unwrap_or(0);
+    let out_toks =
+        resp.get("usage").and_then(|u| u.get("completion_tokens")).and_then(Value::as_i64).unwrap_or(0);
+    let resp_id = format!("resp_{}", new_uuid_v7());
+    let msg_id = format!("msg_{}", new_uuid_v7());
+    json!({
+        "id": resp_id,
+        "object": "response",
+        "created_at": chrono::Utc::now().timestamp(),
+        "status": "completed",
+        "model": model,
+        "output": [{
+            "id": msg_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": text,
+                "annotations": []
+            }]
+        }],
+        "output_text": text,
+        "usage": {
+            "input_tokens": in_toks,
+            "output_tokens": out_toks,
+            "total_tokens": in_toks + out_toks
+        }
+    })
+}
+
+/// Parses `<provider>/<model>` or `custom/<slug>/<model>` for unified `/compat/*` endpoints.
+pub fn parse_compat_model(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("custom/") {
+        let (slug, model) = rest.split_once('/')?;
+        if slug.is_empty() || model.is_empty() {
+            return None;
+        }
+        return Some((format!("custom/{}", slug.to_ascii_lowercase()), model.to_owned()));
+    }
+    let (prov, model) = trimmed.split_once('/')?;
+    if prov.is_empty() || model.is_empty() {
+        return None;
+    }
+    Some((prov.to_ascii_lowercase(), model.to_owned()))
+}
+
 // ---- Usage Extraction (OpenAI / Anthropic / Gemini + Estimation Fallback) ----
 
 #[derive(Debug, Default, Clone)]
@@ -1643,7 +1937,7 @@ async fn handle_native(
     .await
 }
 
-// ---- Endpoint 2: OpenAI Compat Unified Endpoint ----
+// ---- Endpoint 2: Unified Compat Endpoints (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Embeddings) ----
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_compat(
@@ -1656,15 +1950,21 @@ async fn handle_compat(
     opts: &AigRequestOptions,
     body_bytes: Bytes,
 ) -> Response<Body> {
-    if !matches!(compat_ep, "chat/completions" | "responses" | "embeddings") {
-        return aig_error(
-            StatusCode::NOT_FOUND,
-            2000,
-            format!(
-                "Unsupported compat endpoint `{compat_ep}` (expected chat/completions, responses, or embeddings)"
-            ),
-        );
-    }
+    let norm_ep = match compat_ep {
+        "chat/completions" => "chat/completions",
+        "responses" => "responses",
+        "messages" | "v1/messages" => "messages",
+        "embeddings" => "embeddings",
+        _ => {
+            return aig_error(
+                StatusCode::NOT_FOUND,
+                2000,
+                format!(
+                    "Unsupported compat endpoint `{compat_ep}` (expected chat/completions, responses, messages, or embeddings)"
+                ),
+            );
+        }
+    };
     let Ok(mut body_json) = serde_json::from_slice::<Value>(&body_bytes) else {
         return aig_error(StatusCode::BAD_REQUEST, 2001, "Compat endpoint requires a JSON body");
     };
@@ -1673,7 +1973,7 @@ async fn handle_compat(
     };
     let stream_req = body_json.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
-    // Resolve either `dynamic/<route>` or `<provider>/<model>`
+    // Resolve either `dynamic/<route>`, `custom/<slug>/<model>`, or `<provider>/<model>`
     let (route_name, mut candidates): (Option<String>, Vec<DynamicTarget>) =
         if let Some(rname) = raw_model.strip_prefix("dynamic/") {
             let Some(route) = snap
@@ -1692,20 +1992,13 @@ async fn handle_compat(
                 );
             }
             (Some(rname.to_owned()), targets)
-        } else if let Some((prov, mdl)) = raw_model.split_once('/') {
-            (
-                None,
-                vec![DynamicTarget {
-                    provider: prov.to_ascii_lowercase(),
-                    model: mdl.to_owned(),
-                    extra_params: Map::new(),
-                }],
-            )
+        } else if let Some((prov, mdl)) = parse_compat_model(&raw_model) {
+            (None, vec![DynamicTarget { provider: prov, model: mdl, extra_params: Map::new() }])
         } else {
             return aig_error(
                 StatusCode::BAD_REQUEST,
                 2001,
-                "Compat `model` must be `<provider>/<model>` or `dynamic/<route>`",
+                "Compat `model` must be `<provider>/<model>`, `custom/<slug>/<model>`, or `dynamic/<route>`",
             );
         };
 
@@ -1723,6 +2016,7 @@ async fn handle_compat(
     let mut last_resp: Option<Response<Body>> = None;
     for (idx, cand) in candidates.into_iter().enumerate() {
         let mut payload = body_json.clone();
+        let upstream_proto = resolve_upstream_protocol(snap, &gw.account_id, &gw.id, &cand.provider);
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("model".into(), Value::String(cand.model.clone()));
             for (k, v) in &cand.extra_params {
@@ -1730,15 +2024,15 @@ async fn handle_compat(
             }
             // Auto-inject `stream_options.include_usage` for OpenAI-compatible streaming usage accounting
             if stream_req
-                && compat_ep == "chat/completions"
-                && !matches!(cand.provider.as_str(), "anthropic" | "google-ai-studio")
+                && norm_ep == "chat/completions"
+                && !matches!(upstream_proto, "anthropic-messages" | "gemini")
                 && !obj.contains_key("stream_options")
             {
                 obj.insert("stream_options".into(), json!({ "include_usage": true }));
             }
         }
-        let (upstream_path, query_str, final_body, translate_mode) =
-            if compat_ep == "chat/completions" && cand.provider == "anthropic" {
+        let (upstream_path, query_str, final_body, translate_mode) = match (norm_ep, upstream_proto) {
+            ("chat/completions", "anthropic-messages") => {
                 let anth = translate_openai_to_anthropic(&payload, &cand.model);
                 (
                     "v1/messages".to_owned(),
@@ -1746,7 +2040,8 @@ async fn handle_compat(
                     Bytes::from(serde_json::to_vec(&anth).unwrap_or_default()),
                     TranslateMode::AnthropicToOpenAi(cand.model.clone()),
                 )
-            } else if compat_ep == "chat/completions" && cand.provider == "google-ai-studio" {
+            }
+            ("chat/completions", "gemini") => {
                 let gem = translate_openai_to_gemini(&payload);
                 let ep = if stream_req {
                     format!("v1beta/models/{}:streamGenerateContent", cand.model)
@@ -1759,14 +2054,90 @@ async fn handle_compat(
                     Bytes::from(serde_json::to_vec(&gem).unwrap_or_default()),
                     TranslateMode::GeminiToOpenAi(cand.model.clone()),
                 )
-            } else {
+            }
+            ("messages", "anthropic-messages") => (
+                "v1/messages".to_owned(),
+                None,
+                Bytes::from(serde_json::to_vec(&payload).unwrap_or_default()),
+                TranslateMode::None,
+            ),
+            ("messages", "gemini") => {
+                let openai_req = translate_anthropic_to_openai_req(&payload, &cand.model);
+                let gem = translate_openai_to_gemini(&openai_req);
+                let ep = if stream_req {
+                    format!("v1beta/models/{}:streamGenerateContent", cand.model)
+                } else {
+                    format!("v1beta/models/{}:generateContent", cand.model)
+                };
                 (
-                    compat_ep.to_owned(),
-                    None,
-                    Bytes::from(serde_json::to_vec(&payload).unwrap_or_default()),
-                    TranslateMode::None,
+                    ep,
+                    stream_req.then(|| "alt=sse".to_owned()),
+                    Bytes::from(serde_json::to_vec(&gem).unwrap_or_default()),
+                    TranslateMode::GeminiToAnthropic(cand.model.clone()),
                 )
-            };
+            }
+            ("messages", _) => {
+                let openai_req = translate_anthropic_to_openai_req(&payload, &cand.model);
+                (
+                    "chat/completions".to_owned(),
+                    None,
+                    Bytes::from(serde_json::to_vec(&openai_req).unwrap_or_default()),
+                    TranslateMode::OpenAiToAnthropic(cand.model.clone()),
+                )
+            }
+            ("responses", "anthropic-messages") => {
+                let chat_req = translate_responses_to_chat_req(&payload, &cand.model);
+                let anth = translate_openai_to_anthropic(&chat_req, &cand.model);
+                (
+                    "v1/messages".to_owned(),
+                    None,
+                    Bytes::from(serde_json::to_vec(&anth).unwrap_or_default()),
+                    TranslateMode::AnthropicToResponses(cand.model.clone()),
+                )
+            }
+            ("responses", "gemini") => {
+                let chat_req = translate_responses_to_chat_req(&payload, &cand.model);
+                let gem = translate_openai_to_gemini(&chat_req);
+                let ep = if stream_req {
+                    format!("v1beta/models/{}:streamGenerateContent", cand.model)
+                } else {
+                    format!("v1beta/models/{}:generateContent", cand.model)
+                };
+                (
+                    ep,
+                    stream_req.then(|| "alt=sse".to_owned()),
+                    Bytes::from(serde_json::to_vec(&gem).unwrap_or_default()),
+                    TranslateMode::GeminiToResponses(cand.model.clone()),
+                )
+            }
+            ("responses", "openai-responses") => (
+                "responses".to_owned(),
+                None,
+                Bytes::from(serde_json::to_vec(&payload).unwrap_or_default()),
+                TranslateMode::None,
+            ),
+            ("responses", _) if cand.provider == "openai" || cand.provider.starts_with("custom/") => (
+                "responses".to_owned(),
+                None,
+                Bytes::from(serde_json::to_vec(&payload).unwrap_or_default()),
+                TranslateMode::None,
+            ),
+            ("responses", _) => {
+                let chat_req = translate_responses_to_chat_req(&payload, &cand.model);
+                (
+                    "chat/completions".to_owned(),
+                    None,
+                    Bytes::from(serde_json::to_vec(&chat_req).unwrap_or_default()),
+                    TranslateMode::ChatToResponses(cand.model.clone()),
+                )
+            }
+            _ => (
+                norm_ep.to_owned(),
+                None,
+                Bytes::from(serde_json::to_vec(&payload).unwrap_or_default()),
+                TranslateMode::None,
+            ),
+        };
 
         let resp = execute_single_attempt(
             state.clone(),
@@ -1911,6 +2282,11 @@ enum TranslateMode {
     None,
     AnthropicToOpenAi(String),
     GeminiToOpenAi(String),
+    OpenAiToAnthropic(String),
+    GeminiToAnthropic(String),
+    ChatToResponses(String),
+    AnthropicToResponses(String),
+    GeminiToResponses(String),
 }
 
 struct SingleCall {
@@ -2094,7 +2470,12 @@ async fn execute_single_attempt(
 
     let upstream_url = {
         let base = resolved.base_url.trim_end_matches('/');
-        let path = call.upstream_path.trim_start_matches('/');
+        let raw_path = call.upstream_path.trim_start_matches('/');
+        let path = if base.ends_with("/v1") && raw_path.starts_with("v1/") {
+            raw_path.strip_prefix("v1/").unwrap_or(raw_path)
+        } else {
+            raw_path
+        };
         let mut u = if path.is_empty() { base.to_owned() } else { format!("{base}/{path}") };
         if let Some(q) = &call.query_str {
             u.push('?');
@@ -2103,11 +2484,15 @@ async fn execute_single_attempt(
         u
     };
 
-    // 4. Send to upstream with pre-first-byte-only retries (`cf-aig-max-attempts`)
+    // 4. Send to upstream with pre-first-byte retries (`cf-aig-max-attempts`) and
+    // automatic multi-key pool failover on 429 / 401 / 403.
+    let key_count = resolved.auth_candidates.len();
+    let total_attempts = call.opts.max_attempts.max(key_count.min(5));
     let mut upstream_resp = None;
     let mut last_err_msg = String::new();
-    for attempt in 0..call.opts.max_attempts {
-        if attempt > 0 {
+    let mut rotated_immediately = false;
+    for attempt in 0..total_attempts {
+        if attempt > 0 && !rotated_immediately {
             let delay_ms = match call.opts.backoff.as_str() {
                 "constant" => call.opts.retry_delay_ms,
                 "linear" => call.opts.retry_delay_ms.saturating_mul((attempt + 1) as u64),
@@ -2115,6 +2500,9 @@ async fn execute_single_attempt(
             };
             tokio::time::sleep(Duration::from_millis(delay_ms.min(10_000))).await;
         }
+        rotated_immediately = false;
+        let active_auth =
+            if key_count > 0 { Some(&resolved.auth_candidates[attempt % key_count]) } else { None };
         let mut req_builder = state.llm_http.request(call.method.clone(), &upstream_url);
         // Forward safe non-internal, non-`cf-aig-*` headers
         for (name, val) in &call.req_headers {
@@ -2128,6 +2516,7 @@ async fn execute_single_attempt(
                 || n.starts_with("x-selvedge-")
                 || n.starts_with("cf-access-")
                 || n == provider_auth_header(&call.provider)
+                || active_auth.is_some_and(|(h, _, _)| n == h.as_str())
             {
                 continue;
             }
@@ -2139,7 +2528,7 @@ async fn execute_single_attempt(
         if call.provider == "anthropic" && !call.req_headers.contains_key("anthropic-version") {
             req_builder = req_builder.header("anthropic-version", "2023-06-01");
         }
-        if let Some((ref k, ref v)) = resolved.auth_header {
+        if let Some((k, v, _)) = active_auth {
             req_builder = req_builder.header(k.as_str(), v.as_str());
         }
         for (k, v) in &resolved.extra_headers {
@@ -2151,6 +2540,22 @@ async fn execute_single_attempt(
         match req_builder.send().await {
             Ok(r) => {
                 let st = r.status();
+                let is_key_err = st == StatusCode::TOO_MANY_REQUESTS
+                    || st == StatusCode::UNAUTHORIZED
+                    || st == StatusCode::FORBIDDEN;
+                if is_key_err && let Some((_, _, Some(ckey))) = active_auth {
+                    let ttl = if st == StatusCode::TOO_MANY_REQUESTS {
+                        Duration::from_secs(30)
+                    } else {
+                        Duration::from_secs(120)
+                    };
+                    state.mark_key_cooldown(ckey, ttl);
+                    if key_count > 1 && attempt + 1 < total_attempts {
+                        last_err_msg = format!("upstream HTTP {} (rotating key)", st.as_u16());
+                        rotated_immediately = true;
+                        continue;
+                    }
+                }
                 if (st == StatusCode::TOO_MANY_REQUESTS || st.is_server_error())
                     && attempt + 1 < call.opts.max_attempts
                 {
@@ -2236,6 +2641,11 @@ async fn execute_single_attempt(
                                 translate_anthropic_sse_chunk(&chunk, mdl)
                             }
                             TranslateMode::GeminiToOpenAi(mdl) => translate_gemini_sse_chunk(&chunk, mdl),
+                            TranslateMode::OpenAiToAnthropic(_) => translate_openai_sse_to_anthropic(&chunk),
+                            TranslateMode::GeminiToAnthropic(_) => translate_gemini_sse_to_anthropic(&chunk),
+                            TranslateMode::ChatToResponses(_)
+                            | TranslateMode::AnthropicToResponses(_)
+                            | TranslateMode::GeminiToResponses(_) => chunk,
                         };
                         if !out_chunk.is_empty() && tx.send(Ok(Frame::data(out_chunk))).await.is_err() {
                             break;
@@ -2337,6 +2747,47 @@ async fn execute_single_attempt(
             TranslateMode::GeminiToOpenAi(mdl) => serde_json::from_slice::<Value>(&raw_resp_bytes)
                 .map(|v| {
                     Bytes::from(serde_json::to_vec(&translate_gemini_to_openai(&v, mdl)).unwrap_or_default())
+                })
+                .unwrap_or(raw_resp_bytes),
+            TranslateMode::OpenAiToAnthropic(mdl) => serde_json::from_slice::<Value>(&raw_resp_bytes)
+                .map(|v| {
+                    Bytes::from(
+                        serde_json::to_vec(&translate_openai_to_anthropic_resp(&v, mdl)).unwrap_or_default(),
+                    )
+                })
+                .unwrap_or(raw_resp_bytes),
+            TranslateMode::GeminiToAnthropic(mdl) => serde_json::from_slice::<Value>(&raw_resp_bytes)
+                .map(|v| {
+                    let openai = translate_gemini_to_openai(&v, mdl);
+                    Bytes::from(
+                        serde_json::to_vec(&translate_openai_to_anthropic_resp(&openai, mdl))
+                            .unwrap_or_default(),
+                    )
+                })
+                .unwrap_or(raw_resp_bytes),
+            TranslateMode::ChatToResponses(mdl) => serde_json::from_slice::<Value>(&raw_resp_bytes)
+                .map(|v| {
+                    Bytes::from(
+                        serde_json::to_vec(&translate_chat_to_responses_resp(&v, mdl)).unwrap_or_default(),
+                    )
+                })
+                .unwrap_or(raw_resp_bytes),
+            TranslateMode::AnthropicToResponses(mdl) => serde_json::from_slice::<Value>(&raw_resp_bytes)
+                .map(|v| {
+                    let openai = translate_anthropic_to_openai(&v, mdl);
+                    Bytes::from(
+                        serde_json::to_vec(&translate_chat_to_responses_resp(&openai, mdl))
+                            .unwrap_or_default(),
+                    )
+                })
+                .unwrap_or(raw_resp_bytes),
+            TranslateMode::GeminiToResponses(mdl) => serde_json::from_slice::<Value>(&raw_resp_bytes)
+                .map(|v| {
+                    let openai = translate_gemini_to_openai(&v, mdl);
+                    Bytes::from(
+                        serde_json::to_vec(&translate_chat_to_responses_resp(&openai, mdl))
+                            .unwrap_or_default(),
+                    )
                 })
                 .unwrap_or(raw_resp_bytes),
         }
@@ -2539,6 +2990,63 @@ fn translate_gemini_sse_chunk(chunk: &Bytes, model: &str) -> Bytes {
                 "choices": [{ "index": 0, "delta": { "content": t }, "finish_reason": null }]
             });
             out.push_str(&format!("data: {ev}\n\n"));
+        }
+    }
+    Bytes::from(out)
+}
+
+fn translate_openai_sse_to_anthropic(chunk: &Bytes) -> Bytes {
+    let text = String::from_utf8_lossy(chunk);
+    let mut out = String::new();
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        let trimmed = data.trim();
+        if trimmed == "[DONE]" {
+            out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue };
+        if let Some(delta_text) = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("content"))
+            .and_then(Value::as_str)
+            && !delta_text.is_empty()
+        {
+            let ev = json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": delta_text }
+            });
+            out.push_str(&format!("event: content_block_delta\ndata: {ev}\n\n"));
+        }
+    }
+    Bytes::from(out)
+}
+
+fn translate_gemini_sse_to_anthropic(chunk: &Bytes) -> Bytes {
+    let text = String::from_utf8_lossy(chunk);
+    let mut out = String::new();
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        let Ok(val) = serde_json::from_str::<Value>(data.trim()) else { continue };
+        if let Some(t) = val
+            .get("candidates")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.get(0))
+            .and_then(|p| p.get("text"))
+            .and_then(Value::as_str)
+            && !t.is_empty()
+        {
+            let ev = json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": t }
+            });
+            out.push_str(&format!("event: content_block_delta\ndata: {ev}\n\n"));
         }
     }
     Bytes::from(out)
@@ -2760,5 +3268,62 @@ mod tests {
         assert!(validate_public_provider_url("http://127.0.0.1:8000/v1").is_err());
         assert!(validate_public_provider_url("http://10.0.0.5:8000/v1").is_err());
         assert!(validate_public_provider_url("https://api.openai.com/v1").is_ok());
+    }
+
+    #[test]
+    fn compat_model_parsing_and_protocol_translators() {
+        assert_eq!(parse_compat_model("openai/gpt-4o-mini"), Some(("openai".into(), "gpt-4o-mini".into())));
+        assert_eq!(
+            parse_compat_model("custom/my-vllm/Qwen/Qwen2.5-72B"),
+            Some(("custom/my-vllm".into(), "Qwen/Qwen2.5-72B".into()))
+        );
+        assert_eq!(parse_compat_model("invalid"), None);
+
+        let anth_req = json!({
+            "model": "openai/gpt-4o-mini",
+            "system": "Be concise",
+            "max_tokens": 128,
+            "messages": [{ "role": "user", "content": "Hello" }]
+        });
+        let oai_req = translate_anthropic_to_openai_req(&anth_req, "gpt-4o-mini");
+        assert_eq!(oai_req["messages"][0]["role"], "system");
+        assert_eq!(oai_req["messages"][1]["content"], "Hello");
+
+        let oai_resp = json!({
+            "id": "chatcmpl-1",
+            "choices": [{ "message": { "role": "assistant", "content": "Hi!" } }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        });
+        let anth_resp = translate_openai_to_anthropic_resp(&oai_resp, "gpt-4o-mini");
+        assert_eq!(anth_resp["type"], "message");
+        assert_eq!(anth_resp["content"][0]["text"], "Hi!");
+        assert_eq!(anth_resp["usage"]["output_tokens"], 5);
+
+        let resp_req = json!({
+            "model": "deepseek/deepseek-chat",
+            "instructions": "You are helpful",
+            "input": "Ping",
+            "max_output_tokens": 64
+        });
+        let chat_req = translate_responses_to_chat_req(&resp_req, "deepseek-chat");
+        assert_eq!(chat_req["messages"][0]["role"], "system");
+        assert_eq!(chat_req["messages"][1]["content"], "Ping");
+        let responses_out = translate_chat_to_responses_resp(&oai_resp, "deepseek-chat");
+        assert_eq!(responses_out["object"], "response");
+        assert_eq!(responses_out["output_text"], "Hi!");
+
+        // Multi-key Round-Robin + Cooldown failover
+        let st = AiGatewayState::new(None, Duration::from_secs(30));
+        let keys = vec!["sk-key-1".into(), "sk-key-2".into(), "sk-key-3".into()];
+        let r1 = st.order_key_pool("test", "openai", "openai-chat", &keys);
+        let r2 = st.order_key_pool("test", "openai", "openai-chat", &keys);
+        assert_eq!(r1[0].1, "Bearer sk-key-1");
+        assert_eq!(r2[0].1, "Bearer sk-key-2");
+        // Cool down sk-key-3 -> next request (which would start at sk-key-3) skips it!
+        let ckey3 = r1[2].2.clone().unwrap();
+        st.mark_key_cooldown(&ckey3, Duration::from_secs(60));
+        let r3 = st.order_key_pool("test", "openai", "openai-chat", &keys);
+        assert_ne!(r3[0].1, "Bearer sk-key-3");
+        assert_eq!(r3[2].1, "Bearer sk-key-3");
     }
 }

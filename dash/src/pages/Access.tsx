@@ -1696,10 +1696,17 @@ function RuleSetEditor({
           ))}
         </div>
       )}
-      <div className="flex flex-wrap items-end gap-2">
-        <div className="min-w-40 flex-1">
+      <div
+        className={
+          needsValue
+            ? "grid grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
+            : "grid grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_auto]"
+        }
+      >
+        <div className="min-w-0">
           <Select
             aria-label={title}
+            className="w-full"
             value={kind}
             onValueChange={(v) => {
               if (!v) return;
@@ -1717,9 +1724,10 @@ function RuleSetEditor({
         </div>
         {needsValue &&
           (kind === "service_token" && tokens.length > 0 ? (
-            <div className="min-w-44 flex-1">
+            <div className="min-w-0">
               <Select
                 aria-label={t("access.ruleTypes.service_token")}
+                className="w-full"
                 value={value || null}
                 placeholder={t("access.rulePlaceholders.service_token")}
                 onValueChange={(v) => v && setValue(String(v))}
@@ -1733,9 +1741,10 @@ function RuleSetEditor({
               </Select>
             </div>
           ) : kind === "access_group" && groups.length > 0 ? (
-            <div className="min-w-44 flex-1">
+            <div className="min-w-0">
               <Select
                 aria-label={t("access.ruleTypes.access_group")}
+                className="w-full"
                 value={value || null}
                 placeholder={t("access.rulePlaceholders.access_group")}
                 onValueChange={(v) => v && setValue(String(v))}
@@ -1749,9 +1758,10 @@ function RuleSetEditor({
               </Select>
             </div>
           ) : kind === "login_method" ? (
-            <div className="min-w-44 flex-1">
+            <div className="min-w-0">
               <Select
                 aria-label={t("access.ruleTypes.login_method")}
+                className="w-full"
                 value={value || null}
                 placeholder={t("access.rulePlaceholders.login_method")}
                 onValueChange={(v) => v && setValue(String(v))}
@@ -1766,9 +1776,10 @@ function RuleSetEditor({
               </Select>
             </div>
           ) : (
-            <div className="min-w-40 flex-1">
+            <div className="min-w-0">
               <Input
                 aria-label={t(`access.ruleTypes.${kind}`)}
+                className="w-full"
                 placeholder={t(`access.rulePlaceholders.${kind}`)}
                 value={value}
                 onChange={(e) => setValue(e.target.value)}
@@ -1780,6 +1791,7 @@ function RuleSetEditor({
           type="button"
           size="sm"
           variant="secondary"
+          className="shrink-0 whitespace-nowrap"
           disabled={buildRule(kind, value) === null}
           onClick={add}
         >

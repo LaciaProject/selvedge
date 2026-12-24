@@ -1624,9 +1624,77 @@
     "tabs": {
       "overview": "概览",
       "keys": "Provider 密钥 (BYOK)",
+      "policies": "访问策略",
       "routes": "动态路由",
       "guardrails": "安全护栏 & DLP",
       "logs": "日志与数据集"
+    },
+    "accessModeLabel": "Selvedge Access 身份集成",
+    "accessAppLabel": "绑定 Access 应用",
+    "accessAutoMatch": "按域名自动匹配",
+    "accessModes": {
+      "disabled": "关闭（仅 API Key）",
+      "optional": "混合兼容（Access 或 API Key）",
+      "required": "强制零信任 Access"
+    },
+    "policiesTab": {
+      "title": "AI Gateway Policies (Beta)",
+      "help": "按身份精细控制允许调用的模型与供应商，并设置按人 / 按 Token / 按策略的费用预算上限。",
+      "kind": "AI Gateway 策略",
+      "add": "添加策略",
+      "edit": "编辑策略",
+      "saved": "策略已保存",
+      "deleted": "策略已删除",
+      "empty": "尚未配置访问策略",
+      "emptyHelp": "未启用策略时，通过鉴权的调用方可使用所有模型；添加策略后将开启细粒度模型访问与花费控制。",
+      "enforcingBadge": "默认拒绝已开启",
+      "openBadge": "未启用策略（放行）",
+      "denyByDefaultHint": "启用任意策略后，未命中允许规则的请求将返回 HTTP 403，超出预算上限返回 HTTP 429。",
+      "createBaseline": "一键创建兜底基线策略",
+      "priority": "优先级",
+      "action": "动作",
+      "identities": "适用身份",
+      "addIdentity": "添加身份条件",
+      "everyoneDesc": "匹配全部调用方（含 Access 用户、Service Token 与 API Token）",
+      "models": "模型与供应商",
+      "spendLimit": "预算上限",
+      "spendLimitUsd": "预算上限 (USD)",
+      "unlimitedPlaceholder": "不限制",
+      "windowLabel": "统计周期",
+      "scopeLabel": "计费维度",
+      "namePlaceholder": "例如：研发组旗舰模型配额",
+      "actions": {
+        "allow": "允许",
+        "deny": "拒绝"
+      },
+      "idTypes": {
+        "everyone": "所有人",
+        "email": "用户邮箱",
+        "email_domain": "邮箱域名",
+        "group": "IdP 分组",
+        "api_token": "API Token",
+        "service_token": "Service Token",
+        "metadata": "自定义元数据"
+      },
+      "idPlaceholders": {
+        "everyone": "",
+        "email": "alice@company.com",
+        "email_domain": "company.com",
+        "group": "engineering",
+        "api_token": "Token ID 或名称",
+        "service_token": "Service Token ID 或 client_id",
+        "metadata": "team=growth"
+      },
+      "windows": {
+        "hourly": "小时",
+        "daily": "天",
+        "weekly": "周",
+        "monthly": "月"
+      },
+      "scopes": {
+        "per_identity": "按单个身份",
+        "shared": "策略共享池"
+      }
     },
     "kpi": {
       "requests": "请求数",

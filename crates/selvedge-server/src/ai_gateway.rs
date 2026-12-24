@@ -24,8 +24,9 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use selvedge_core::{new_uuid_v7, sha256_hex};
 use selvedge_store::ai_gateway::{
-    AiAnalyticsDelta, AiCreditSettlementDelta, AiDynamicRoute, AiGateway, AiGatewayLogInput, AiModelPrice,
-    GatewayAiSnapshot, GatewayByokKey, GatewayPlatformProvider,
+    AiAnalyticsDelta, AiCreditSettlementDelta, AiDynamicRoute, AiGateway, AiGatewayLogInput, AiGatewayPolicy,
+    AiModelPrice, AiPolicyIdentityRule, AiPolicySpendEntry, GatewayAiSnapshot, GatewayByokKey,
+    GatewayPlatformProvider, GatewayTokenEntry, policy_spend_bucket,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -193,6 +194,42 @@ impl RateBucket {
 
 type AnalyticsKey = (String, String, i64, String, String, String);
 
+/// Selvedge Access evaluation context passed from the HTTP gateway into AI Gateway.
+pub struct AiAccessContext {
+    pub table: crate::access::GatewayAccessTable,
+    pub host: Option<String>,
+    pub client_ip: std::net::IpAddr,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub jwt_presented: Option<String>,
+}
+
+/// Verified caller identity attached to every AI Gateway request (from Selvedge Access
+/// or a scoped Selvedge API Token) and evaluated by AI Gateway Policies (Beta).
+#[derive(Debug, Clone, Default)]
+struct CallerIdentity {
+    email: Option<String>,
+    groups: Vec<String>,
+    token_id: Option<String>,
+    token_name: Option<String>,
+    service_token_id: Option<String>,
+    service_client_id: Option<String>,
+}
+
+impl CallerIdentity {
+    fn canonical_key(&self) -> String {
+        if let Some(ref email) = self.email {
+            format!("email:{}", email.to_ascii_lowercase())
+        } else if let Some(ref svc) = self.service_token_id {
+            format!("svc:{svc}")
+        } else if let Some(ref tok) = self.token_id {
+            format!("token:{tok}")
+        } else {
+            "anonymous".into()
+        }
+    }
+}
+
 pub struct AiGatewayState {
     pub host: Option<String>,
     pub snapshot: RwLock<GatewayAiSnapshot>,
@@ -201,6 +238,8 @@ pub struct AiGatewayState {
     tpm_buckets: Mutex<HashMap<String, RateBucket>>,
     /// Per-account pending Wholesale spend (`(cost_micros, requests)`) flushed every 5s.
     pending_spend: Mutex<HashMap<String, (i64, i64)>>,
+    /// Per-policy-window-identity pending spend (`(policy_id, bucket, identity_key) -> micros`) flushed every 5s.
+    pending_policy_spend: Mutex<HashMap<(String, String, String), i64>>,
     /// Per-dynamic-route accumulated spend (micros) for `budget_limit` nodes.
     route_spend: Mutex<HashMap<String, i64>>,
     logs_buf: Mutex<Vec<AiGatewayLogInput>>,
@@ -231,6 +270,7 @@ impl AiGatewayState {
             rpm_buckets: Mutex::new(HashMap::new()),
             tpm_buckets: Mutex::new(HashMap::new()),
             pending_spend: Mutex::new(HashMap::new()),
+            pending_policy_spend: Mutex::new(HashMap::new()),
             route_spend: Mutex::new(HashMap::new()),
             logs_buf: Mutex::new(Vec::new()),
             analytics_buf: Mutex::new(HashMap::new()),
@@ -381,14 +421,59 @@ impl AiGatewayState {
                 }
             }
         }
+        // 4. Batch-flush per-policy spend deltas
+        let policy_pending = {
+            let mut map = self.pending_policy_spend.lock().expect("poisoned");
+            if map.is_empty() { HashMap::new() } else { std::mem::take(&mut *map) }
+        };
+        if !policy_pending.is_empty() {
+            let batch: Vec<AiPolicySpendEntry> = policy_pending
+                .iter()
+                .filter(|(_, cost)| **cost > 0)
+                .map(|((policy_id, bucket, identity_key), spent_micros)| AiPolicySpendEntry {
+                    policy_id: policy_id.clone(),
+                    bucket: bucket.clone(),
+                    identity_key: identity_key.clone(),
+                    spent_micros: *spent_micros,
+                })
+                .collect();
+            if !batch.is_empty() {
+                let res = api_http
+                    .post(format!("{api_url}/internal/v1/ai-gateway/settle-policy-spend"))
+                    .bearer_auth(internal_token)
+                    .json(&batch)
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status());
+                if let Err(e) = res {
+                    tracing::warn!(error = %e, count = batch.len(), "settling AI policy spend failed; retaining batch");
+                    let mut map = self.pending_policy_spend.lock().expect("poisoned");
+                    for (k, cost) in policy_pending {
+                        *map.entry(k).or_default() += cost;
+                    }
+                }
+            }
+        }
     }
 
-    fn record_usage_and_log(&self, log: AiGatewayLogInput, collect_log: bool, route_key: Option<&str>) {
+    fn record_usage_and_log(
+        &self,
+        log: AiGatewayLogInput,
+        collect_log: bool,
+        route_key: Option<&str>,
+        policy_spend_key: Option<&(String, String, String)>,
+    ) {
         if log.credential_tier == "wholesale" && log.cost_micros > 0 {
             let mut map = self.pending_spend.lock().expect("poisoned");
             let e = map.entry(log.account_id.clone()).or_default();
             e.0 = e.0.saturating_add(log.cost_micros);
             e.1 = e.1.saturating_add(1);
+        }
+        if let Some(pk) = policy_spend_key
+            && log.cost_micros > 0
+        {
+            let mut map = self.pending_policy_spend.lock().expect("poisoned");
+            *map.entry(pk.clone()).or_default() += log.cost_micros;
         }
         if let Some(rk) = route_key
             && log.cost_micros > 0
@@ -487,6 +572,7 @@ struct AigRequestOptions {
     allowed_providers: Option<Vec<String>>,
     provider_order: Option<Vec<String>>,
     trace_id: Option<String>,
+    identity: CallerIdentity,
 }
 
 fn parse_aig_options(headers: &HeaderMap) -> Result<AigRequestOptions, Response<Body>> {
@@ -553,6 +639,7 @@ fn parse_aig_options(headers: &HeaderMap) -> Result<AigRequestOptions, Response<
         allowed_providers: split_list(h("cf-aig-allowed-providers")),
         provider_order: split_list(h("cf-aig-provider-order")),
         trace_id,
+        identity: CallerIdentity::default(),
     })
 }
 
@@ -561,13 +648,18 @@ fn strip_bearer(raw: &str) -> &str {
     trimmed.strip_prefix("Bearer ").or_else(|| trimmed.strip_prefix("bearer ")).unwrap_or(trimmed).trim()
 }
 
-fn matches_account_token(snap: &GatewayAiSnapshot, account_id: &str, gateway_id: &str, raw: &str) -> bool {
+fn find_matching_token<'a>(
+    snap: &'a GatewayAiSnapshot,
+    account_id: &str,
+    gateway_id: &str,
+    raw: &str,
+) -> Option<&'a GatewayTokenEntry> {
     let tok = strip_bearer(raw);
     if tok.is_empty() {
-        return false;
+        return None;
     }
     let hash = sha256_hex(tok.as_bytes());
-    snap.token_hashes.iter().any(|entry| {
+    snap.token_hashes.iter().find(|entry| {
         entry.token_sha256 == hash
             && (entry.account_id.is_none()
                 || (entry.account_id.as_deref() == Some(account_id)
@@ -596,17 +688,184 @@ fn is_placeholder_api_key(raw: &str) -> bool {
         || tok.eq_ignore_ascii_case("managed")
 }
 
+/// Evaluates Selvedge Access credentials (Service Token or Access JWT) when the gateway has
+/// `access_mode` set to `"optional"` or `"required"`. Returns:
+/// - `Ok(Some(identity))` when Access authenticated & allowed the caller
+/// - `Ok(None)` when no Access credentials were presented (or no bound Access app exists in optional mode)
+/// - `Err(resp)` when Access explicitly denied the request or is required and missing
+fn try_verify_access_identity(
+    account_id: &str,
+    gw: &AiGateway,
+    req_path: &str,
+    access_ctx: Option<&AiAccessContext>,
+) -> Result<Option<CallerIdentity>, Response<Body>> {
+    if gw.access_mode == "disabled" {
+        return Ok(None);
+    }
+    let required = gw.access_mode == "required";
+    let Some(ctx) = access_ctx else {
+        if required {
+            return Err(aig_error(
+                StatusCode::FORBIDDEN,
+                2003,
+                "Selvedge Access authentication is required for this AI Gateway",
+            ));
+        }
+        return Ok(None);
+    };
+    let app = if let Some(app_id) = gw.access_app_id.as_deref() {
+        ctx.table.apps.iter().find(|a| a.id == app_id && a.account_id == account_id)
+    } else if let Some(host) = ctx.host.as_deref() {
+        crate::access::match_app(&ctx.table.apps, host, req_path).filter(|a| a.account_id == account_id)
+    } else {
+        None
+    };
+    let Some(app) = app else {
+        if required {
+            return Err(aig_error(
+                StatusCode::FORBIDDEN,
+                2003,
+                "Selvedge Access is required on this gateway, but no Access application is bound",
+            ));
+        }
+        return Ok(None);
+    };
+
+    let now = crate::access::unix_now();
+    let client_ip = Some(ctx.client_ip);
+
+    // 1. Access Service Token (`CF-Access-Client-Id` + `CF-Access-Client-Secret`)
+    if let (Some(cid), Some(csec)) = (ctx.client_id.as_deref(), ctx.client_secret.as_deref()) {
+        let Some(tok) =
+            crate::access::verify_service_token(&ctx.table.service_tokens, &app.account_id, cid, csec, now)
+        else {
+            return Err(aig_error(
+                StatusCode::FORBIDDEN,
+                2003,
+                "Invalid or expired Selvedge Access service token",
+            ));
+        };
+        return match crate::access::evaluate_app(
+            app,
+            &crate::access::EvalContext {
+                client_ip,
+                country: None,
+                identity: None,
+                service_token_id: Some(&tok.id),
+                groups_table: &ctx.table.groups,
+            },
+        ) {
+            crate::access::EvalOutcome::AllowServiceToken { .. }
+            | crate::access::EvalOutcome::Bypass { .. } => Ok(Some(CallerIdentity {
+                service_token_id: Some(tok.id.clone()),
+                service_client_id: Some(tok.client_id.clone()),
+                ..CallerIdentity::default()
+            })),
+            crate::access::EvalOutcome::Deny { reason, .. } => {
+                Err(aig_error(StatusCode::FORBIDDEN, 2003, format!("Access policy denied: {reason}")))
+            }
+            _ => Err(aig_error(
+                StatusCode::FORBIDDEN,
+                2003,
+                "Access service token is not permitted by bound Access policies",
+            )),
+        };
+    }
+
+    // 2. Access User JWT (`CF_Authorization` cookie or `Cf-Access-Jwt-Assertion` header)
+    if let Some(raw_jwt) = ctx.jwt_presented.as_deref() {
+        let Ok(claims) = crate::access::verify_jwt(raw_jwt, &ctx.table.jwks, &app.aud, now) else {
+            return Err(aig_error(StatusCode::UNAUTHORIZED, 2003, "Invalid or expired Selvedge Access JWT"));
+        };
+        return match crate::access::evaluate_app(
+            app,
+            &crate::access::EvalContext {
+                client_ip,
+                country: None,
+                identity: Some(crate::access::UserIdentity {
+                    email: claims.email.as_deref(),
+                    groups: &claims.groups,
+                    idp_id: claims.idp_id.as_deref(),
+                }),
+                service_token_id: None,
+                groups_table: &ctx.table.groups,
+            },
+        ) {
+            crate::access::EvalOutcome::AllowUser { .. } | crate::access::EvalOutcome::Bypass { .. } => {
+                Ok(Some(CallerIdentity {
+                    email: claims.email.clone(),
+                    groups: claims.groups.clone(),
+                    ..CallerIdentity::default()
+                }))
+            }
+            crate::access::EvalOutcome::Deny { reason, .. } => {
+                Err(aig_error(StatusCode::FORBIDDEN, 2003, format!("Access policy denied: {reason}")))
+            }
+            _ => Err(aig_error(
+                StatusCode::FORBIDDEN,
+                2003,
+                "User identity is not permitted by bound Selvedge Access policies",
+            )),
+        };
+    }
+
+    // 3. No Access credentials presented — check Bypass policies, otherwise require if strict.
+    if matches!(
+        crate::access::evaluate_app(
+            app,
+            &crate::access::EvalContext {
+                client_ip,
+                country: None,
+                identity: None,
+                service_token_id: None,
+                groups_table: &ctx.table.groups,
+            },
+        ),
+        crate::access::EvalOutcome::Bypass { .. }
+    ) {
+        return Ok(Some(CallerIdentity::default()));
+    }
+
+    if required {
+        return Err(aig_error(
+            StatusCode::UNAUTHORIZED,
+            2003,
+            "Selvedge Access credentials (CF_Authorization / Cf-Access-Jwt-Assertion / Service Token) are required",
+        ));
+    }
+    Ok(None)
+}
+
 fn verify_gateway_auth(
     snap: &GatewayAiSnapshot,
     account_id: &str,
     gw: &AiGateway,
-    opts: &AigRequestOptions,
+    opts: &mut AigRequestOptions,
     req_headers: &HeaderMap,
+    req_path: &str,
+    access_ctx: Option<&AiAccessContext>,
     internal_binding: bool,
 ) -> Result<(), Response<Body>> {
-    if internal_binding || !gw.auth_required {
+    if internal_binding {
         return Ok(());
     }
+
+    // Step 1: Try Selvedge Access identity verification if Access integration is enabled.
+    if let Some(access_id) = try_verify_access_identity(account_id, gw, req_path, access_ctx)? {
+        if let Some(ref email) = access_id.email {
+            opts.cf_user_id = Some(email.clone());
+            opts.metadata.insert("cf.user_id".into(), Value::String(email.clone()));
+            opts.metadata.insert("cf.email".into(), Value::String(email.clone()));
+        } else if let Some(ref cid) = access_id.service_client_id {
+            opts.cf_user_id = Some(format!("svc:{cid}"));
+            opts.metadata.insert("cf.user_id".into(), Value::String(format!("svc:{cid}")));
+        }
+        opts.identity = access_id;
+        return Ok(());
+    }
+
+    // Step 2: Check Selvedge API Token across standard & CF headers (even when `auth_required == false`,
+    // if a valid token is presented we still attach its identity for Policies & Analytics).
     let header_str = |name: &str| req_headers.get(name).and_then(|v| v.to_str().ok());
     let candidates = [
         opts.authorization.as_deref(),
@@ -620,9 +879,20 @@ fn verify_gateway_auth(
             continue;
         }
         saw_any = true;
-        if matches_account_token(snap, account_id, &gw.id, raw) {
+        if let Some(entry) = find_matching_token(snap, account_id, &gw.id, raw) {
+            if !entry.token_id.is_empty() {
+                opts.identity.token_id = Some(entry.token_id.clone());
+                opts.identity.token_name = Some(entry.token_name.clone());
+                opts.metadata.insert("cf.token_id".into(), Value::String(entry.token_id.clone()));
+                if opts.cf_user_id.is_none() {
+                    opts.cf_user_id = Some(format!("token:{}", entry.token_name));
+                }
+            }
             return Ok(());
         }
+    }
+    if !gw.auth_required {
+        return Ok(());
     }
     let msg = if saw_any {
         "Unauthorized AI Gateway token (expected account API token in Authorization, x-api-key, or cf-aig-authorization)"
@@ -630,6 +900,140 @@ fn verify_gateway_auth(
         "Missing AI Gateway authorization token (pass Authorization: Bearer <token>, x-api-key, or cf-aig-authorization)"
     };
     Err(aig_error(StatusCode::UNAUTHORIZED, 2003, msg))
+}
+
+// ---- AI Gateway Policies (Beta: Model Access Control & Identity Spend Caps) ----
+
+fn policy_matches_identity(
+    rule: &AiPolicyIdentityRule,
+    id: &CallerIdentity,
+    meta: &Map<String, Value>,
+) -> bool {
+    match rule.kind.as_str() {
+        "everyone" => true,
+        "email" => id.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&rule.value)),
+        "email_domain" => {
+            let want = rule.value.trim_start_matches('@');
+            id.email
+                .as_deref()
+                .and_then(|e| e.rsplit_once('@'))
+                .is_some_and(|(_, dom)| dom.eq_ignore_ascii_case(want))
+        }
+        "group" => id.groups.iter().any(|g| g.eq_ignore_ascii_case(&rule.value)),
+        "api_token" => {
+            id.token_id.as_deref() == Some(rule.value.as_str())
+                || id.token_name.as_deref() == Some(rule.value.as_str())
+        }
+        "service_token" => {
+            id.service_token_id.as_deref() == Some(rule.value.as_str())
+                || id.service_client_id.as_deref() == Some(rule.value.as_str())
+        }
+        "metadata" => {
+            if let Some((k, v)) = rule.value.split_once('=') {
+                meta.get(k.trim()).is_some_and(|mv| match mv {
+                    Value::String(s) => s == v.trim(),
+                    other => other.to_string() == v.trim(),
+                })
+            } else {
+                meta.contains_key(rule.value.trim())
+            }
+        }
+        _ => false,
+    }
+}
+
+fn policy_matches_model(pattern: &str, provider: &str, model: Option<&str>) -> bool {
+    let pat = pattern.trim();
+    if pat == "*" || pat.is_empty() {
+        return true;
+    }
+    let full = match model {
+        Some(m) if !m.is_empty() => format!("{provider}/{m}"),
+        _ => provider.to_owned(),
+    };
+    if let Some(prefix) = pat.strip_suffix('*') {
+        full.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase())
+            || provider.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase())
+    } else {
+        full.eq_ignore_ascii_case(pat)
+            || provider.eq_ignore_ascii_case(pat)
+            || model.is_some_and(|m| m.eq_ignore_ascii_case(pat))
+    }
+}
+
+/// Evaluates Cloudflare-style AI Gateway Policies (Deny-by-Default when ≥ 1 enabled policy exists).
+/// Returns `Ok(Some((policy_id, bucket, identity_key)))` if the matched allow policy has a spend cap.
+fn evaluate_policies(
+    state: &AiGatewayState,
+    snap: &GatewayAiSnapshot,
+    gw: &AiGateway,
+    provider: &str,
+    model: Option<&str>,
+    opts: &AigRequestOptions,
+) -> Result<Option<(String, String, String)>, Response<Body>> {
+    let active: Vec<&AiGatewayPolicy> = snap
+        .policies
+        .iter()
+        .filter(|p| p.enabled && p.account_id == gw.account_id && p.gateway_id == gw.id)
+        .collect();
+    if active.is_empty() {
+        return Ok(None);
+    }
+
+    for policy in active {
+        let id_ok = policy.identities.is_empty()
+            || policy.identities.iter().any(|r| policy_matches_identity(r, &opts.identity, &opts.metadata));
+        if !id_ok {
+            continue;
+        }
+        let model_ok = policy.models.is_empty()
+            || policy.models.iter().any(|pat| policy_matches_model(pat, provider, model));
+        if !model_ok {
+            continue;
+        }
+
+        // First matching policy wins.
+        if policy.action == "deny" {
+            return Err(aig_error(
+                StatusCode::FORBIDDEN,
+                2046,
+                format!("Request blocked by AI Gateway policy `{}`", policy.name),
+            ));
+        }
+
+        if let Some(limit) = policy.spend_limit_micros {
+            let bucket = policy_spend_bucket(&policy.spend_window);
+            let identity_key = if policy.spend_scope == "shared" {
+                "__shared__".to_owned()
+            } else {
+                opts.identity.canonical_key()
+            };
+            let persisted: i64 = snap
+                .policy_spend
+                .iter()
+                .find(|s| s.policy_id == policy.id && s.bucket == bucket && s.identity_key == identity_key)
+                .map_or(0, |s| s.spent_micros);
+            let key = (policy.id.clone(), bucket, identity_key);
+            let local_pending =
+                state.pending_policy_spend.lock().expect("poisoned").get(&key).copied().unwrap_or(0);
+            if persisted.saturating_add(local_pending) >= limit {
+                return Err(aig_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    2047,
+                    format!("Spend limit exceeded for AI Gateway policy `{}`", policy.name),
+                ));
+            }
+            return Ok(Some(key));
+        }
+
+        return Ok(None);
+    }
+
+    Err(aig_error(
+        StatusCode::FORBIDDEN,
+        2046,
+        "Request did not match any AI Gateway allow policy (deny-by-default)",
+    ))
 }
 
 // ---- Three-Tier Credential Resolution ----
@@ -1810,6 +2214,7 @@ pub async fn handle(
     edge_cache: &EdgeCache,
     req: Request<Incoming>,
     internal_binding: bool,
+    access_ctx: Option<AiAccessContext>,
 ) -> Response<Body> {
     let path = req.uri().path().to_owned();
     let query_str = req.uri().query().map(str::to_owned);
@@ -1859,7 +2264,16 @@ pub async fn handle(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if is_ws {
-        return handle_websocket(state, &account_id, &gateway_id, &sub_path, req, internal_binding).await;
+        return handle_websocket(
+            state,
+            &account_id,
+            &gateway_id,
+            &sub_path,
+            req,
+            internal_binding,
+            access_ctx,
+        )
+        .await;
     }
 
     let snap = state.snapshot.read().expect("poisoned").clone();
@@ -1868,11 +2282,20 @@ pub async fn handle(
         return aig_error(StatusCode::NOT_FOUND, 2002, format!("AI Gateway `{gateway_id}` not found"));
     };
 
-    let opts = match parse_aig_options(req.headers()) {
+    let mut opts = match parse_aig_options(req.headers()) {
         Ok(o) => o,
         Err(resp) => return resp,
     };
-    if let Err(resp) = verify_gateway_auth(&snap, &account_id, &gw, &opts, req.headers(), internal_binding) {
+    if let Err(resp) = verify_gateway_auth(
+        &snap,
+        &account_id,
+        &gw,
+        &mut opts,
+        req.headers(),
+        &path,
+        access_ctx.as_ref(),
+        internal_binding,
+    ) {
         return resp;
     }
 
@@ -2384,6 +2807,16 @@ async fn execute_single_attempt(
     let collect_log = call.opts.collect_log.unwrap_or(gw.collect_logs);
     let route_key = call.route_name.as_ref().map(|r| format!("{}:{}:{}", gw.account_id, gw.id, r));
 
+    // 0. AI Gateway Policies (Beta): identity-aware model access & per-window spend limits
+    let policy_spend_key =
+        match evaluate_policies(&state, snap, gw, &call.provider, call.model.as_deref(), &call.opts) {
+            Ok(k) => k,
+            Err(mut resp) => {
+                attach_aig_response_headers(resp.headers_mut(), &log_id, "MISS", call.step);
+                return resp;
+            }
+        };
+
     // 1. Prompt Guardrails & DLP (strict CF error code 2016 on block)
     let prompt_gr = evaluate_guardrails(
         &state,
@@ -2434,6 +2867,7 @@ async fn execute_single_attempt(
             },
             collect_log,
             route_key.as_deref(),
+            None,
         );
         return resp;
     }
@@ -2512,6 +2946,7 @@ async fn execute_single_attempt(
             },
             collect_log,
             route_key.as_deref(),
+            None,
         );
         return resp;
     }
@@ -2677,6 +3112,7 @@ async fn execute_single_attempt(
         let gr_action = prompt_gr.action;
         let gr_cats = prompt_gr.categories;
         let translate_mode = call.translate_mode;
+        let policy_spend_key_bg = policy_spend_key.clone();
 
         tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
@@ -2773,6 +3209,7 @@ async fn execute_single_attempt(
                 },
                 collect_log,
                 route_key_bg.as_deref(),
+                policy_spend_key_bg.as_ref(),
             );
         });
 
@@ -2931,6 +3368,7 @@ async fn execute_single_attempt(
             },
             collect_log,
             route_key.as_deref(),
+            policy_spend_key.as_ref(),
         );
         return r;
     }
@@ -2999,6 +3437,7 @@ async fn execute_single_attempt(
         },
         collect_log,
         route_key.as_deref(),
+        policy_spend_key.as_ref(),
     );
 
     let mut out = proxy::full(status, final_bytes);
@@ -3130,17 +3569,28 @@ async fn handle_websocket(
     sub_path: &str,
     req: Request<Incoming>,
     internal_binding: bool,
+    access_ctx: Option<AiAccessContext>,
 ) -> Response<Body> {
     let snap = state.snapshot.read().expect("poisoned").clone();
     let Some(gw) = snap.gateways.iter().find(|g| g.account_id == account_id && g.id == gateway_id).cloned()
     else {
         return aig_error(StatusCode::NOT_FOUND, 2002, format!("AI Gateway `{gateway_id}` not found"));
     };
-    let opts = match parse_aig_options(req.headers()) {
+    let mut opts = match parse_aig_options(req.headers()) {
         Ok(o) => o,
         Err(resp) => return resp,
     };
-    if let Err(resp) = verify_gateway_auth(&snap, account_id, &gw, &opts, req.headers(), internal_binding) {
+    let req_path = req.uri().path().to_owned();
+    if let Err(resp) = verify_gateway_auth(
+        &snap,
+        account_id,
+        &gw,
+        &mut opts,
+        req.headers(),
+        &req_path,
+        access_ctx.as_ref(),
+        internal_binding,
+    ) {
         return resp;
     }
     let Some(ws_key) =
@@ -3411,10 +3861,11 @@ mod tests {
             rate_limit_technique: "fixed".into(),
             guardrails_json: json!({}),
             otlp_destinations: vec![],
+            access_mode: "disabled".into(),
+            access_app_id: None,
             created_at: String::new(),
             updated_at: String::new(),
         };
-        use selvedge_store::ai_gateway::GatewayTokenEntry;
         let snap = GatewayAiSnapshot {
             gateways: vec![gw.clone()],
             byok_keys: vec![GatewayByokKey {
@@ -3430,11 +3881,15 @@ mod tests {
             }],
             token_hashes: vec![
                 GatewayTokenEntry {
+                    token_id: "tok-1".into(),
+                    token_name: "ci-bot".into(),
                     token_sha256: sha256_hex(tok.as_bytes()),
                     account_id: Some("acct-1".into()),
                     ai_gateway_ids: vec![],
                 },
                 GatewayTokenEntry {
+                    token_id: "tok-prod".into(),
+                    token_name: "prod-bot".into(),
                     token_sha256: sha256_hex(b"slv-prod-only-token"),
                     account_id: Some("acct-1".into()),
                     ai_gateway_ids: vec!["prod".into()],
@@ -3445,8 +3900,21 @@ mod tests {
         // 1) OpenAI SDK: standard Authorization: Bearer <selvedge-token>
         let mut h_oai = HeaderMap::new();
         h_oai.insert("authorization", format!("Bearer {tok}").parse().unwrap());
-        let o_oai = parse_aig_options(&h_oai).unwrap();
-        assert!(verify_gateway_auth(&snap, "acct-1", &gw, &o_oai, &h_oai, false).is_ok());
+        let mut o_oai = parse_aig_options(&h_oai).unwrap();
+        assert!(
+            verify_gateway_auth(
+                &snap,
+                "acct-1",
+                &gw,
+                &mut o_oai,
+                &h_oai,
+                "/v1/acct-1/default/compat/chat/completions",
+                None,
+                false
+            )
+            .is_ok()
+        );
+        assert_eq!(o_oai.identity.token_id.as_deref(), Some("tok-1"));
         let res_oai = resolve_credentials(&st, &snap, "acct-1", &gw, "openai", &h_oai, &o_oai, true).unwrap();
         assert_eq!(res_oai.tier, "byok");
         assert_eq!(res_oai.auth_candidates[0].1, "Bearer sk-real-upstream");
@@ -3454,17 +3922,53 @@ mod tests {
         // 1b) Gateway-restricted token (`ai_gateway_ids: ["prod"]`) is rejected on `default`
         let mut h_prod = HeaderMap::new();
         h_prod.insert("authorization", "Bearer slv-prod-only-token".parse().unwrap());
-        let o_prod = parse_aig_options(&h_prod).unwrap();
-        assert!(verify_gateway_auth(&snap, "acct-1", &gw, &o_prod, &h_prod, false).is_err());
+        let mut o_prod = parse_aig_options(&h_prod).unwrap();
+        assert!(
+            verify_gateway_auth(
+                &snap,
+                "acct-1",
+                &gw,
+                &mut o_prod,
+                &h_prod,
+                "/v1/acct-1/default/compat/chat/completions",
+                None,
+                false
+            )
+            .is_err()
+        );
         let mut gw_prod = gw.clone();
         gw_prod.id = "prod".into();
-        assert!(verify_gateway_auth(&snap, "acct-1", &gw_prod, &o_prod, &h_prod, false).is_ok());
+        assert!(
+            verify_gateway_auth(
+                &snap,
+                "acct-1",
+                &gw_prod,
+                &mut o_prod,
+                &h_prod,
+                "/v1/acct-1/prod/compat/chat/completions",
+                None,
+                false
+            )
+            .is_ok()
+        );
 
         // 2) Anthropic SDK: standard x-api-key: <selvedge-token>
         let mut h_anth = HeaderMap::new();
         h_anth.insert("x-api-key", tok.parse().unwrap());
-        let o_anth = parse_aig_options(&h_anth).unwrap();
-        assert!(verify_gateway_auth(&snap, "acct-1", &gw, &o_anth, &h_anth, false).is_ok());
+        let mut o_anth = parse_aig_options(&h_anth).unwrap();
+        assert!(
+            verify_gateway_auth(
+                &snap,
+                "acct-1",
+                &gw,
+                &mut o_anth,
+                &h_anth,
+                "/v1/acct-1/default/compat/messages",
+                None,
+                false
+            )
+            .is_ok()
+        );
         let res_anth =
             resolve_credentials(&st, &snap, "acct-1", &gw, "openai", &h_anth, &o_anth, true).unwrap();
         assert_eq!(res_anth.tier, "byok");
@@ -3473,11 +3977,92 @@ mod tests {
         let mut h_dual = HeaderMap::new();
         h_dual.insert("cf-aig-authorization", format!("Bearer {tok}").parse().unwrap());
         h_dual.insert("authorization", "Bearer sk-user-direct".parse().unwrap());
-        let o_dual = parse_aig_options(&h_dual).unwrap();
-        assert!(verify_gateway_auth(&snap, "acct-1", &gw, &o_dual, &h_dual, false).is_ok());
+        let mut o_dual = parse_aig_options(&h_dual).unwrap();
+        assert!(
+            verify_gateway_auth(
+                &snap,
+                "acct-1",
+                &gw,
+                &mut o_dual,
+                &h_dual,
+                "/v1/acct-1/default/compat/chat/completions",
+                None,
+                false
+            )
+            .is_ok()
+        );
         let res_dual =
             resolve_credentials(&st, &snap, "acct-1", &gw, "openai", &h_dual, &o_dual, true).unwrap();
         assert_eq!(res_dual.tier, "request");
         assert_eq!(res_dual.auth_candidates[0].1, "Bearer sk-user-direct");
+
+        // 4) AI Gateway Policies (Beta): Deny-by-default (403), model globs, identity match, spend cap (429)
+        let mut snap_pol = snap.clone();
+        snap_pol.policies = vec![
+            AiGatewayPolicy {
+                id: "pol-deny-opus".into(),
+                account_id: "acct-1".into(),
+                gateway_id: "default".into(),
+                name: "Block expensive opus for bots".into(),
+                priority: 10,
+                action: "deny".into(),
+                enabled: true,
+                identities: vec![AiPolicyIdentityRule { kind: "api_token".into(), value: "tok-1".into() }],
+                models: vec!["anthropic/claude-opus-*".into()],
+                spend_limit_micros: None,
+                spend_window: "daily".into(),
+                spend_scope: "per_identity".into(),
+                current_spent_micros: 0,
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+            AiGatewayPolicy {
+                id: "pol-allow-eng".into(),
+                account_id: "acct-1".into(),
+                gateway_id: "default".into(),
+                name: "Allow engineering with $1/day".into(),
+                priority: 20,
+                action: "allow".into(),
+                enabled: true,
+                identities: vec![AiPolicyIdentityRule { kind: "group".into(), value: "engineering".into() }],
+                models: vec!["*".into()],
+                spend_limit_micros: Some(1_000_000),
+                spend_window: "daily".into(),
+                spend_scope: "per_identity".into(),
+                current_spent_micros: 0,
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+        ];
+        // tok-1 calling anthropic/claude-opus-4 -> blocked 403 by priority 10 deny rule
+        let err_deny =
+            evaluate_policies(&st, &snap_pol, &gw, "anthropic", Some("claude-opus-4"), &o_oai).unwrap_err();
+        assert_eq!(err_deny.status(), StatusCode::FORBIDDEN);
+        // tok-1 calling openai/gpt-4o-mini -> deny-by-default 403 (not in engineering group)
+        let err_default =
+            evaluate_policies(&st, &snap_pol, &gw, "openai", Some("gpt-4o-mini"), &o_oai).unwrap_err();
+        assert_eq!(err_default.status(), StatusCode::FORBIDDEN);
+        // Access user in engineering group -> allowed + returns spend key
+        let mut o_eng = o_oai.clone();
+        o_eng.identity = CallerIdentity {
+            email: Some("alice@co.com".into()),
+            groups: vec!["engineering".into()],
+            ..CallerIdentity::default()
+        };
+        let spend_key = evaluate_policies(&st, &snap_pol, &gw, "anthropic", Some("claude-opus-4"), &o_eng)
+            .unwrap()
+            .unwrap();
+        assert_eq!(spend_key.0, "pol-allow-eng");
+        assert_eq!(spend_key.2, "email:alice@co.com");
+        // Exceed spend cap -> 429 Too Many Requests
+        snap_pol.policy_spend.push(AiPolicySpendEntry {
+            policy_id: "pol-allow-eng".into(),
+            bucket: spend_key.1.clone(),
+            identity_key: "email:alice@co.com".into(),
+            spent_micros: 1_000_000,
+        });
+        let err_cap =
+            evaluate_policies(&st, &snap_pol, &gw, "openai", Some("gpt-4o-mini"), &o_eng).unwrap_err();
+        assert_eq!(err_cap.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }

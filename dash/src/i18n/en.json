@@ -1624,9 +1624,77 @@
     "tabs": {
       "overview": "Overview",
       "keys": "Provider keys (BYOK)",
+      "policies": "Policies",
       "routes": "Dynamic routes",
       "guardrails": "Guardrails & DLP",
       "logs": "Logs & Datasets"
+    },
+    "accessModeLabel": "Selvedge Access mode",
+    "accessAppLabel": "Bound Access application",
+    "accessAutoMatch": "Auto-match by domain",
+    "accessModes": {
+      "disabled": "Disabled (API key only)",
+      "optional": "Hybrid (Access or API key)",
+      "required": "Strict Access required"
+    },
+    "policiesTab": {
+      "title": "AI Gateway Policies (Beta)",
+      "help": "Control which identities can access specific models and cap spending per user, token, or policy.",
+      "kind": "AI Gateway policy",
+      "add": "Add policy",
+      "edit": "Edit policy",
+      "saved": "Policy saved",
+      "deleted": "Policy deleted",
+      "empty": "No policies configured",
+      "emptyHelp": "Without policies, authenticated callers can access all configured models. Add a policy to enforce model access and spend limits.",
+      "enforcingBadge": "Deny-by-default active",
+      "openBadge": "Open (no policies)",
+      "denyByDefaultHint": "When at least one policy is enabled, unmatched requests are blocked with HTTP 403 and spend cap overages return HTTP 429.",
+      "createBaseline": "Create baseline allow policy",
+      "priority": "Priority",
+      "action": "Action",
+      "identities": "Identities",
+      "addIdentity": "Add identity",
+      "everyoneDesc": "Matches every caller (Access users, service tokens, and API tokens)",
+      "models": "Models & providers",
+      "spendLimit": "Spend limit",
+      "spendLimitUsd": "Spend cap (USD)",
+      "unlimitedPlaceholder": "Unlimited",
+      "windowLabel": "Budget window",
+      "scopeLabel": "Budget scope",
+      "namePlaceholder": "e.g. Engineering frontier models",
+      "actions": {
+        "allow": "Allow",
+        "deny": "Deny"
+      },
+      "idTypes": {
+        "everyone": "Everyone",
+        "email": "Email",
+        "email_domain": "Email domain",
+        "group": "IdP group",
+        "api_token": "API Token",
+        "service_token": "Service Token",
+        "metadata": "Metadata"
+      },
+      "idPlaceholders": {
+        "everyone": "",
+        "email": "alice@company.com",
+        "email_domain": "company.com",
+        "group": "engineering",
+        "api_token": "Token ID or name",
+        "service_token": "Service token ID or client_id",
+        "metadata": "team=growth"
+      },
+      "windows": {
+        "hourly": "Hour",
+        "daily": "Day",
+        "weekly": "Week",
+        "monthly": "Month"
+      },
+      "scopes": {
+        "per_identity": "Per identity",
+        "shared": "Shared pool"
+      }
     },
     "kpi": {
       "requests": "Requests",

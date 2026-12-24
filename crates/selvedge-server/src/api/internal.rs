@@ -25,6 +25,7 @@ pub fn routes() -> Router<State> {
         .route("/internal/v1/ai-gateway/ingest-logs", post(ingest_ai_logs))
         .route("/internal/v1/ai-gateway/ingest-analytics", post(ingest_ai_analytics))
         .route("/internal/v1/ai-gateway/settle-credits", post(settle_ai_credits))
+        .route("/internal/v1/ai-gateway/settle-policy-spend", post(settle_ai_policy_spend))
         .route(
             "/internal/v1/ai-gateway/accounts/{account}/gateways/{gateway}/logs/{log_id}",
             get(internal_get_ai_log).patch(internal_patch_ai_log),
@@ -251,6 +252,20 @@ async fn settle_ai_credits(
     }
     if !batch.is_empty() {
         state.db.settle_ai_usage_batch(&batch).await?;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn settle_ai_policy_spend(
+    AxState(state): AxState<State>,
+    _: Internal,
+    Json(batch): Json<Vec<selvedge_store::ai_gateway::AiPolicySpendEntry>>,
+) -> ApiResult<Response> {
+    if batch.len() > 10_000 {
+        return Err(ApiError::bad_request("AI policy spend batch exceeds maximum size"));
+    }
+    if !batch.is_empty() {
+        state.db.flush_ai_policy_spend(&batch).await?;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }

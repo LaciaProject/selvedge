@@ -701,6 +701,31 @@ export type AiGateway = {
   rate_limit_technique: string;
   guardrails_json: Record<string, unknown>;
   otlp_destinations: string[];
+  access_mode?: "disabled" | "optional" | "required";
+  access_app_id?: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AiPolicyIdentityRule = {
+  type: "everyone" | "email" | "email_domain" | "group" | "api_token" | "service_token" | "metadata";
+  value: string;
+};
+
+export type AiGatewayPolicy = {
+  id: string;
+  account_id: string;
+  gateway_id: string;
+  name: string;
+  priority: number;
+  action: "allow" | "deny";
+  enabled: boolean;
+  identities: AiPolicyIdentityRule[];
+  models: string[];
+  spend_limit_micros: number | null;
+  spend_window: "hourly" | "daily" | "weekly" | "monthly";
+  spend_scope: "per_identity" | "shared";
+  current_spent_micros: number;
   created_at: string;
   updated_at: string;
 };

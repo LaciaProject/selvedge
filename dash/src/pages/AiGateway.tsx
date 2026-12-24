@@ -36,6 +36,7 @@ import {
   defaultProtocolForProvider,
   protocolShortLabel,
 } from "../components/AiModelListEditor";
+import { AiPoliciesTab } from "../components/AiPoliciesTab";
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
 import { Drawer } from "../components/Drawer";
 import { UrlTabs } from "../components/TabbedPage";
@@ -43,6 +44,7 @@ import { Async, CopyChip, EmptyState, Facts, KpiCard, Mono, Page, SearchField, S
 import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import { notifyDone, notifyFailed } from "../lib/toast";
 import type {
+  AccessApp,
   AiAccountCredits,
   AiAnalyticsReport,
   AiCreditLedgerEntry,
@@ -250,6 +252,7 @@ export function AiGatewayPage() {
                       />
                     ),
                   },
+                  { value: "policies", label: t("ai.tabs.policies"), render: () => <AiPoliciesTab gw={activeGw} /> },
                   { value: "routes", label: t("ai.tabs.routes"), render: () => <DynamicRoutesTab gw={activeGw} /> },
                   { value: "guardrails", label: t("ai.tabs.guardrails"), render: () => <GuardrailsTab gw={activeGw} /> },
                   { value: "logs", label: t("ai.tabs.logs"), render: () => <AiLogsTab gw={activeGw} /> },
@@ -316,6 +319,11 @@ function GatewayQuickBar({
           <Badge variant={gw.auth_required ? "info" : "neutral"}>
             {gw.auth_required ? t("ai.flags.auth") : t("ai.flags.public")}
           </Badge>
+          {gw.access_mode && gw.access_mode !== "disabled" && (
+            <Badge variant={gw.access_mode === "required" ? "info" : "success"}>
+              {t(`ai.accessModes.${gw.access_mode}`)}
+            </Badge>
+          )}
           <Badge variant={gw.byok_only ? "warning" : "neutral"}>
             {gw.byok_only ? t("ai.flags.byokOnly") : t("ai.flags.wholesale")}
           </Badge>
@@ -1803,6 +1811,7 @@ function AiLogsTab({ gw }: { gw: AiGateway }) {
 function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () => void }) {
   const { t } = useTranslation();
   const { call } = useAccountApi();
+  const accessApps = useAccountQuery<AccessApp[]>(["access-apps"], "/access/apps");
   const [id, setId] = useState(initial?.id ?? "default");
   const [authReq, setAuthReq] = useState(initial?.auth_required ?? true);
   const [byokOnly, setByokOnly] = useState(initial?.byok_only ?? false);
@@ -1811,6 +1820,10 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
   const [cacheTtl, setCacheTtl] = useState(String(initial?.cache_ttl_secs ?? 300));
   const [rpm, setRpm] = useState(String(initial?.rate_limit_rpm ?? 0));
   const [tpm, setTpm] = useState(String(initial?.rate_limit_tpm ?? 0));
+  const [accessMode, setAccessMode] = useState<"disabled" | "optional" | "required">(
+    initial?.access_mode ?? "disabled",
+  );
+  const [accessAppId, setAccessAppId] = useState(initial?.access_app_id ?? "");
 
   const save = useChange(
     () => {
@@ -1823,6 +1836,8 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
         cache_ttl_secs: Number(cacheTtl) || 300,
         rate_limit_rpm: Number(rpm) || 0,
         rate_limit_tpm: Number(tpm) || 0,
+        access_mode: accessMode,
+        access_app_id: accessMode === "disabled" ? null : accessAppId.trim() || null,
         guardrails_json: initial?.guardrails_json ?? {},
       };
       return initial
@@ -1831,6 +1846,17 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
     },
     { done: t("ai.gatewaySaved"), invalidate: [["ai-gateways"]] },
   );
+
+  const accessModeItems = {
+    disabled: t("ai.accessModes.disabled"),
+    optional: t("ai.accessModes.optional"),
+    required: t("ai.accessModes.required"),
+  };
+  const apps = accessApps.data ?? [];
+  const appItems: Record<string, string> = {
+    "": t("ai.accessAutoMatch"),
+    ...Object.fromEntries(apps.map((a) => [a.id, `${a.name} (${a.domain})`])),
+  };
 
   return (
     <FormDialog
@@ -1850,6 +1876,35 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
           <Switch label={t("ai.byokOnly")} checked={byokOnly} onCheckedChange={setByokOnly} />
           <Switch label={t("ai.collectLogs")} checked={collectLogs} onCheckedChange={setCollectLogs} />
           <Switch label={t("ai.cacheEnabled")} checked={cacheEnabled} onCheckedChange={setCacheEnabled} />
+        </div>
+        <div className="grid grid-cols-1 items-start gap-3 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3.5 sm:grid-cols-2">
+          <Select
+            label={t("ai.accessModeLabel")}
+            className="w-full"
+            value={accessMode}
+            onValueChange={(v) => v && setAccessMode(String(v) as "disabled" | "optional" | "required")}
+            items={accessModeItems}
+          >
+            <Select.Option value="disabled">{t("ai.accessModes.disabled")}</Select.Option>
+            <Select.Option value="optional">{t("ai.accessModes.optional")}</Select.Option>
+            <Select.Option value="required">{t("ai.accessModes.required")}</Select.Option>
+          </Select>
+          {accessMode !== "disabled" && (
+            <Select
+              label={t("ai.accessAppLabel")}
+              className="w-full"
+              value={accessAppId}
+              onValueChange={(v) => setAccessAppId(String(v ?? ""))}
+              items={appItems}
+            >
+              <Select.Option value="">{t("ai.accessAutoMatch")}</Select.Option>
+              {apps.map((a) => (
+                <Select.Option key={a.id} value={a.id}>
+                  {`${a.name} (${a.domain})`}
+                </Select.Option>
+              ))}
+            </Select>
+          )}
         </div>
         <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-3">
           <Input label={t("ai.cacheTtl")} type="number" min={0} value={cacheTtl} onChange={(e) => setCacheTtl(e.target.value)} />

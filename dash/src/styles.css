@@ -95,6 +95,15 @@ form [data-kumo-component="Field"] {
   min-width: 0;
 }
 
+/* Keep Kumo Field blocks (label + control + optional description) top-aligned
+   inside multi-column form grids so adjacent inputs stay horizontally aligned
+   even when one field has helper text and its neighbor does not. */
+form .grid > [data-kumo-component="Field"],
+.grid > [data-kumo-component="Field"],
+form .grid > div:has(> [data-kumo-component="Field"]) {
+  align-self: start;
+}
+
 input:not([type="checkbox"]):not([type="radio"]) {
   min-width: 0;
   max-width: 100%;

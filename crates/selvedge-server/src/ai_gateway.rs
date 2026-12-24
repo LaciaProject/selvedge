@@ -556,32 +556,64 @@ fn parse_aig_options(headers: &HeaderMap) -> Result<AigRequestOptions, Response<
     })
 }
 
+fn strip_bearer(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("Bearer ").or_else(|| trimmed.strip_prefix("bearer ")).unwrap_or(trimmed).trim()
+}
+
+fn matches_account_token(snap: &GatewayAiSnapshot, account_id: &str, raw: &str) -> bool {
+    let tok = strip_bearer(raw);
+    if tok.is_empty() {
+        return false;
+    }
+    let hash = sha256_hex(tok.as_bytes());
+    snap.token_hashes
+        .iter()
+        .any(|(h, acct)| *h == hash && (acct.is_none() || acct.as_deref() == Some(account_id)))
+}
+
+fn is_placeholder_api_key(raw: &str) -> bool {
+    let tok = strip_bearer(raw);
+    tok.eq_ignore_ascii_case("byok")
+        || tok.eq_ignore_ascii_case("cf-aig")
+        || tok.eq_ignore_ascii_case("selvedge")
+        || tok.eq_ignore_ascii_case("managed")
+}
+
 fn verify_gateway_auth(
     snap: &GatewayAiSnapshot,
     account_id: &str,
     gw: &AiGateway,
     opts: &AigRequestOptions,
+    req_headers: &HeaderMap,
     internal_binding: bool,
 ) -> Result<(), Response<Body>> {
     if internal_binding || !gw.auth_required {
         return Ok(());
     }
-    let Some(raw) = opts.authorization.as_deref() else {
-        return Err(aig_error(StatusCode::UNAUTHORIZED, 2003, "Missing cf-aig-authorization header"));
+    let header_str = |name: &str| req_headers.get(name).and_then(|v| v.to_str().ok());
+    let candidates = [
+        opts.authorization.as_deref(),
+        header_str("authorization"),
+        header_str("x-api-key"),
+        header_str("x-goog-api-key"),
+    ];
+    let mut saw_any = false;
+    for raw in candidates.into_iter().flatten() {
+        if strip_bearer(raw).is_empty() {
+            continue;
+        }
+        saw_any = true;
+        if matches_account_token(snap, account_id, raw) {
+            return Ok(());
+        }
+    }
+    let msg = if saw_any {
+        "Unauthorized AI Gateway token (expected account API token in Authorization, x-api-key, or cf-aig-authorization)"
+    } else {
+        "Missing AI Gateway authorization token (pass Authorization: Bearer <token>, x-api-key, or cf-aig-authorization)"
     };
-    let tok = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")).unwrap_or(raw).trim();
-    if tok.is_empty() {
-        return Err(aig_error(StatusCode::UNAUTHORIZED, 2003, "Invalid cf-aig-authorization token"));
-    }
-    let hash = sha256_hex(tok.as_bytes());
-    let ok = snap
-        .token_hashes
-        .iter()
-        .any(|(h, acct)| *h == hash && (acct.is_none() || acct.as_deref() == Some(account_id)));
-    if !ok {
-        return Err(aig_error(StatusCode::UNAUTHORIZED, 2003, "Unauthorized cf-aig-authorization token"));
-    }
-    Ok(())
+    Err(aig_error(StatusCode::UNAUTHORIZED, 2003, msg))
 }
 
 // ---- Three-Tier Credential Resolution ----
@@ -608,11 +640,19 @@ fn resolve_credentials(
 ) -> Result<ResolvedUpstream, Response<Body>> {
     let auth_name = provider_auth_header(provider);
 
-    // Tier 1: Request-supplied upstream credential header
+    // Tier 1: Request-supplied upstream credential header.
+    // Skip if the header carries a Selvedge account API token (standard SDK single-apiKey mode)
+    // or a dummy BYOK placeholder alongside `cf-aig-authorization`, so we never leak platform
+    // tokens upstream and instead resolve through BYOK / Platform Wholesale key pools.
     if let Some(val) =
-        req_headers.get(auth_name).and_then(|v| v.to_str().ok()).filter(|s| !s.trim().is_empty())
+        req_headers.get(auth_name).and_then(|v| v.to_str().ok()).filter(|s| !s.trim().is_empty()).filter(
+            |s| {
+                !matches_account_token(snap, account_id, s)
+                    && !(opts.authorization.is_some() && is_placeholder_api_key(s))
+            },
+        )
     {
-        // Resolve base URL: built-in or tenant BYOK custom base_url
+        // Resolve base URL: built-in, tenant BYOK custom base_url, or allowed Platform Wholesale base_url
         let base_url = if let Some(u) = builtin_provider_base_url(provider) {
             u.to_owned()
         } else if let Some(byok) = snap.byok_keys.iter().find(|k| {
@@ -623,6 +663,16 @@ fn resolve_credentials(
         }) {
             let url = byok.base_url.as_deref().unwrap_or("");
             validate_public_provider_url(url).map_err(|e| aig_error(StatusCode::BAD_REQUEST, 2004, e))?
+        } else if let Some(pp) = snap.platform_providers.iter().find(|p| {
+            p.provider == provider
+                && (p.default_allowed || p.allowed_accounts.iter().any(|a| a == account_id))
+        }) {
+            if !pp.allow_private_network {
+                validate_public_provider_url(&pp.base_url)
+                    .map_err(|e| aig_error(StatusCode::BAD_REQUEST, 2004, e))?
+            } else {
+                pp.base_url.trim_end_matches('/').to_owned()
+            }
         } else {
             return Err(aig_error(
                 StatusCode::BAD_REQUEST,
@@ -1806,7 +1856,7 @@ pub async fn handle(
         Ok(o) => o,
         Err(resp) => return resp,
     };
-    if let Err(resp) = verify_gateway_auth(&snap, &account_id, &gw, &opts, internal_binding) {
+    if let Err(resp) = verify_gateway_auth(&snap, &account_id, &gw, &opts, req.headers(), internal_binding) {
         return resp;
     }
 
@@ -2515,6 +2565,9 @@ async fn execute_single_attempt(
                 || n.starts_with("cf-aig-")
                 || n.starts_with("x-selvedge-")
                 || n.starts_with("cf-access-")
+                || n == "authorization"
+                || n == "x-api-key"
+                || n == "x-goog-api-key"
                 || n == provider_auth_header(&call.provider)
                 || active_auth.is_some_and(|(h, _, _)| n == h.as_str())
             {
@@ -3071,7 +3124,7 @@ async fn handle_websocket(
         Ok(o) => o,
         Err(resp) => return resp,
     };
-    if let Err(resp) = verify_gateway_auth(&snap, account_id, &gw, &opts, internal_binding) {
+    if let Err(resp) = verify_gateway_auth(&snap, account_id, &gw, &opts, req.headers(), internal_binding) {
         return resp;
     }
     let Some(ws_key) =
@@ -3325,5 +3378,69 @@ mod tests {
         let r3 = st.order_key_pool("test", "openai", "openai-chat", &keys);
         assert_ne!(r3[0].1, "Bearer sk-key-3");
         assert_eq!(r3[2].1, "Bearer sk-key-3");
+
+        // Standard SDK single-apiKey auth (Authorization: Bearer / x-api-key) + zero-leak BYOK resolution
+        let tok = "slv-test-account-token";
+        let gw = AiGateway {
+            id: "default".into(),
+            account_id: "acct-1".into(),
+            auth_required: true,
+            byok_only: false,
+            collect_logs: true,
+            log_retention_days: 7,
+            cache_enabled: false,
+            cache_ttl_secs: 60,
+            rate_limit_rpm: 0,
+            rate_limit_tpm: 0,
+            rate_limit_technique: "fixed".into(),
+            guardrails_json: json!({}),
+            otlp_destinations: vec![],
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let snap = GatewayAiSnapshot {
+            gateways: vec![gw.clone()],
+            byok_keys: vec![GatewayByokKey {
+                account_id: "acct-1".into(),
+                gateway_id: "default".into(),
+                provider: "openai".into(),
+                alias: "default".into(),
+                api_protocol: "openai-chat".into(),
+                base_url: None,
+                secret: "sk-real-upstream".into(),
+                secrets: vec!["sk-real-upstream".into()],
+                extra_headers: BTreeMap::new(),
+            }],
+            token_hashes: vec![(sha256_hex(tok.as_bytes()), Some("acct-1".into()))],
+            ..GatewayAiSnapshot::default()
+        };
+        // 1) OpenAI SDK: standard Authorization: Bearer <selvedge-token>
+        let mut h_oai = HeaderMap::new();
+        h_oai.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+        let o_oai = parse_aig_options(&h_oai).unwrap();
+        assert!(verify_gateway_auth(&snap, "acct-1", &gw, &o_oai, &h_oai, false).is_ok());
+        let res_oai = resolve_credentials(&st, &snap, "acct-1", &gw, "openai", &h_oai, &o_oai, true).unwrap();
+        assert_eq!(res_oai.tier, "byok");
+        assert_eq!(res_oai.auth_candidates[0].1, "Bearer sk-real-upstream");
+
+        // 2) Anthropic SDK: standard x-api-key: <selvedge-token>
+        let mut h_anth = HeaderMap::new();
+        h_anth.insert("x-api-key", tok.parse().unwrap());
+        let o_anth = parse_aig_options(&h_anth).unwrap();
+        assert!(verify_gateway_auth(&snap, "acct-1", &gw, &o_anth, &h_anth, false).is_ok());
+        let res_anth =
+            resolve_credentials(&st, &snap, "acct-1", &gw, "openai", &h_anth, &o_anth, true).unwrap();
+        assert_eq!(res_anth.tier, "byok");
+
+        // 3) Dual-header passthrough: cf-aig-authorization + real upstream Authorization
+        let mut h_dual = HeaderMap::new();
+        h_dual.insert("cf-aig-authorization", format!("Bearer {tok}").parse().unwrap());
+        h_dual.insert("authorization", "Bearer sk-user-direct".parse().unwrap());
+        let o_dual = parse_aig_options(&h_dual).unwrap();
+        assert!(verify_gateway_auth(&snap, "acct-1", &gw, &o_dual, &h_dual, false).is_ok());
+        let res_dual =
+            resolve_credentials(&st, &snap, "acct-1", &gw, "openai", &h_dual, &o_dual, true).unwrap();
+        assert_eq!(res_dual.tier, "request");
+        assert_eq!(res_dual.auth_candidates[0].1, "Bearer sk-user-direct");
     }
 }

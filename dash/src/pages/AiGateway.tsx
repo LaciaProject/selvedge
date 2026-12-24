@@ -139,7 +139,7 @@ export function AiGatewayPage() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<AiGateway>();
   const [deleting, setDeleting] = useState<AiGateway>();
-  const [apiDrawerOpen, setApiDrawerOpen] = useState(false);
+  const [apiDrawerProtocol, setApiDrawerProtocol] = useState<ConnectProtocol | null>(null);
   const { account, call } = useAccountApi();
 
   const list = gateways.data ?? [];
@@ -185,18 +185,19 @@ export function AiGatewayPage() {
           )}
           {activeGw && (
             <>
-              <Button size="sm" variant="secondary" icon={CodeIcon} onClick={() => setApiDrawerOpen(true)}>
+              <Button variant="secondary" icon={CodeIcon} onClick={() => setApiDrawerProtocol("chat")}>
                 {t("ai.apiButton")}
               </Button>
-              <Button size="sm" variant="secondary" icon={PencilSimpleIcon} onClick={() => setEditing(activeGw)}>
+              <Button variant="secondary" icon={PencilSimpleIcon} onClick={() => setEditing(activeGw)}>
                 {t("common.edit")}
               </Button>
-              <Button size="sm" variant="ghost" shape="square" aria-label={t("common.delete")} onClick={() => setDeleting(activeGw)}>
+              <Button variant="ghost" shape="square" aria-label={t("common.delete")} onClick={() => setDeleting(activeGw)}>
                 <TrashIcon size={16} />
               </Button>
+              <span aria-hidden="true" className="hidden h-5 w-px bg-kumo-hairline sm:block" />
             </>
           )}
-          <Button size="sm" icon={PlusIcon} onClick={() => setCreating(true)}>
+          <Button variant="primary" icon={PlusIcon} onClick={() => setCreating(true)}>
             {t("ai.createGateway")}
           </Button>
         </div>
@@ -225,7 +226,7 @@ export function AiGatewayPage() {
                 gw={activeGw}
                 baseUrl={resolvedUrl.baseUrl}
                 hostConfigured={resolvedUrl.configured}
-                onOpenApi={() => setApiDrawerOpen(true)}
+                onOpenApi={(proto) => setApiDrawerProtocol(proto)}
               />
               <GatewaySummaryStrip
                 gw={activeGw}
@@ -258,13 +259,14 @@ export function AiGatewayPage() {
         }
       </Async>
 
-      {apiDrawerOpen && activeGw && resolvedUrl && (
+      {apiDrawerProtocol && activeGw && resolvedUrl && (
         <ApiConnectDrawer
           gw={activeGw}
           baseUrl={resolvedUrl.baseUrl}
           hostConfigured={resolvedUrl.configured}
           platformProviders={platformProviders}
-          onClose={() => setApiDrawerOpen(false)}
+          initialProtocol={apiDrawerProtocol}
+          onClose={() => setApiDrawerProtocol(null)}
         />
       )}
       {creating && <GatewayDialog onClose={() => setCreating(false)} />}
@@ -291,13 +293,18 @@ function GatewayQuickBar({
   gw: AiGateway;
   baseUrl: string;
   hostConfigured: boolean;
-  onOpenApi: () => void;
+  onOpenApi: (protocol: ConnectProtocol) => void;
 }) {
   const { t } = useTranslation();
   const guardrailsOn = Boolean((gw.guardrails_json as { enabled?: boolean } | null)?.enabled);
   const compatBase = `${baseUrl}/compat`;
+  const quickProtocols: { id: ConnectProtocol; label: string; path: string }[] = [
+    { id: "chat", label: "OpenAI Chat Completions", path: "/compat/chat/completions" },
+    { id: "responses", label: "OpenAI Responses", path: "/compat/responses" },
+    { id: "anthropic", label: "Anthropic Messages", path: "/compat/messages" },
+  ];
   return (
-    <div className="flex flex-col gap-2.5 rounded-lg border border-kumo-line bg-kumo-base px-4 py-3">
+    <div className="flex flex-col gap-3 rounded-lg border border-kumo-line bg-kumo-base px-4 py-3.5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="text-xs font-medium text-kumo-subtle">{t("ai.compatBaseUrl")}</span>
@@ -314,25 +321,21 @@ function GatewayQuickBar({
           {gw.cache_enabled && <Badge variant="success">{`${t("ai.flags.cache")} ${gw.cache_ttl_secs}s`}</Badge>}
           {gw.collect_logs && <Badge variant="neutral">{t("ai.flags.logs")}</Badge>}
           {guardrailsOn && <Badge variant="info">{t("ai.flags.guardrails")}</Badge>}
-          <Button size="sm" variant="secondary" icon={CodeIcon} onClick={onOpenApi}>
-            {t("ai.connectButton")}
-          </Button>
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-kumo-hairline pt-2 text-xs text-kumo-subtle">
-        <span className="font-medium text-kumo-default">{t("ai.protocolsLabel")}</span>
-        <span className="inline-flex items-center gap-1">
-          <span>{"OpenAI Chat Completions"}</span>
-          <Mono className="text-[11px] text-kumo-subtle">{"/compat/chat/completions"}</Mono>
-        </span>
-        <span className="inline-flex items-center gap-1">
-          <span>{"OpenAI Responses"}</span>
-          <Mono className="text-[11px] text-kumo-subtle">{"/compat/responses"}</Mono>
-        </span>
-        <span className="inline-flex items-center gap-1">
-          <span>{"Anthropic Messages"}</span>
-          <Mono className="text-[11px] text-kumo-subtle">{"/compat/messages"}</Mono>
-        </span>
+      <div className="flex flex-wrap items-center gap-2 border-t border-kumo-hairline pt-2.5 text-xs">
+        <span className="font-medium text-kumo-subtle">{t("ai.protocolsLabel")}</span>
+        {quickProtocols.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            onClick={() => onOpenApi(p.id)}
+            className="inline-flex items-center gap-1.5 rounded-md border border-kumo-hairline bg-kumo-canvas px-2.5 py-1 text-xs leading-none transition-colors hover:border-kumo-line hover:bg-kumo-tint"
+          >
+            <span className="font-medium text-kumo-default">{p.label}</span>
+            <code className="font-mono text-[11px] leading-none text-kumo-subtle">{p.path}</code>
+          </button>
+        ))}
       </div>
     </div>
   );
@@ -345,21 +348,25 @@ function ApiConnectDrawer({
   baseUrl,
   hostConfigured,
   platformProviders,
+  initialProtocol = "chat",
   onClose,
 }: {
   gw: AiGateway;
   baseUrl: string;
   hostConfigured: boolean;
   platformProviders: PlatformProviderSummary[];
+  initialProtocol?: ConnectProtocol;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const { account } = useAccountApi();
   const keys = useAccountQuery<AiProviderKey[]>(
     ["ai-keys", gw.id],
     `/ai-gateway/gateways/${encodeURIComponent(gw.id)}/provider-keys`,
   );
 
-  const [protocol, setProtocol] = useState<ConnectProtocol>("chat");
+  const [protocol, setProtocol] = useState<ConnectProtocol>(initialProtocol);
   const [selectedProv, setSelectedProv] = useState<string>("openai");
   const [selectedModelOverride, setSelectedModelOverride] = useState<string>("");
 
@@ -398,7 +405,8 @@ function ApiConnectDrawer({
       : activeEntry[1].sampleModel;
   const fullModel = `${provId}/${sampleModel}`;
   const compatBase = `${baseUrl}/compat`;
-  const authHeaderLine = gw.auth_required ? `  -H "cf-aig-authorization: Bearer $SELVEDGE_API_TOKEN" \\\n` : "";
+  const bearerHeaderLine = gw.auth_required ? `  -H "Authorization: Bearer $SELVEDGE_API_TOKEN" \\\n` : "";
+  const anthHeaderLine = gw.auth_required ? `  -H "x-api-key: $SELVEDGE_API_TOKEN" \\\n` : "";
 
   const endpointUrl =
     protocol === "chat"
@@ -411,22 +419,22 @@ function ApiConnectDrawer({
 
   const curlSnippet =
     protocol === "chat"
-      ? `curl "${compatBase}/chat/completions" \\\n  -H "Content-Type: application/json" \\\n${authHeaderLine}  -d '{\n    "model": "${fullModel}",\n    "messages": [{"role": "user", "content": "Hello from Selvedge AI Gateway"}]\n  }'`
+      ? `curl "${compatBase}/chat/completions" \\\n  -H "Content-Type: application/json" \\\n${bearerHeaderLine}  -d '{\n    "model": "${fullModel}",\n    "messages": [{"role": "user", "content": "Hello from Selvedge AI Gateway"}]\n  }'`
       : protocol === "responses"
-        ? `curl "${compatBase}/responses" \\\n  -H "Content-Type: application/json" \\\n${authHeaderLine}  -d '{\n    "model": "${fullModel}",\n    "input": "Hello from Selvedge AI Gateway"\n  }'`
+        ? `curl "${compatBase}/responses" \\\n  -H "Content-Type: application/json" \\\n${bearerHeaderLine}  -d '{\n    "model": "${fullModel}",\n    "input": "Hello from Selvedge AI Gateway"\n  }'`
         : protocol === "anthropic"
-          ? `curl "${compatBase}/messages" \\\n  -H "Content-Type: application/json" \\\n  -H "anthropic-version: 2023-06-01" \\\n${authHeaderLine}  -d '{\n    "model": "${fullModel}",\n    "max_tokens": 1024,\n    "messages": [{"role": "user", "content": "Hello from Selvedge AI Gateway"}]\n  }'`
+          ? `curl "${compatBase}/messages" \\\n  -H "Content-Type: application/json" \\\n  -H "anthropic-version: 2023-06-01" \\\n${anthHeaderLine}  -d '{\n    "model": "${fullModel}",\n    "max_tokens": 1024,\n    "messages": [{"role": "user", "content": "Hello from Selvedge AI Gateway"}]\n  }'`
           : protocol === "universal"
-            ? `curl "${baseUrl}" \\\n  -H "Content-Type: application/json" \\\n${authHeaderLine}  -d '[\n    {\n      "provider": "${provId}",\n      "endpoint": "chat/completions",\n      "query": {"model": "${sampleModel}", "messages": [{"role": "user", "content": "Hello"}]}\n    },\n    {\n      "provider": "deepseek",\n      "endpoint": "chat/completions",\n      "query": {"model": "deepseek-chat", "messages": [{"role": "user", "content": "Hello"}]}\n    }\n  ]'`
+            ? `curl "${baseUrl}" \\\n  -H "Content-Type: application/json" \\\n${bearerHeaderLine}  -d '[\n    {\n      "provider": "${provId}",\n      "endpoint": "chat/completions",\n      "query": {"model": "${sampleModel}", "messages": [{"role": "user", "content": "Hello"}]}\n    },\n    {\n      "provider": "deepseek",\n      "endpoint": "chat/completions",\n      "query": {"model": "deepseek-chat", "messages": [{"role": "user", "content": "Hello"}]}\n    }\n  ]'`
             : `// wrangler.jsonc\n{\n  "ai": { "binding": "AI" }\n}\n\n// index.js\nexport default {\n  async fetch(_req, env) {\n    const res = await env.AI.run(\n      "${fullModel}",\n      { messages: [{ role: "user", content: "Hello" }] },\n      { gateway: { id: "${gw.id}" } }\n    );\n    return Response.json({ logId: await env.AI.aiGatewayLogId, res });\n  }\n};`;
 
   const sdkSnippet =
     protocol === "chat"
-      ? `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "${compatBase}",\n  apiKey: process.env.PROVIDER_API_KEY || "byok",\n${gw.auth_required ? `  defaultHeaders: { "cf-aig-authorization": \`Bearer \${process.env.SELVEDGE_API_TOKEN}\` },\n` : ""}});\n\nconst out = await client.chat.completions.create({\n  model: "${fullModel}",\n  messages: [{ role: "user", content: "Hello" }],\n});`
+      ? `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "${compatBase}",\n  apiKey: process.env.SELVEDGE_API_TOKEN,\n});\n\nconst out = await client.chat.completions.create({\n  model: "${fullModel}",\n  messages: [{ role: "user", content: "Hello" }],\n});`
       : protocol === "responses"
-        ? `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "${compatBase}",\n  apiKey: process.env.PROVIDER_API_KEY || "byok",\n${gw.auth_required ? `  defaultHeaders: { "cf-aig-authorization": \`Bearer \${process.env.SELVEDGE_API_TOKEN}\` },\n` : ""}});\n\nconst out = await client.responses.create({\n  model: "${fullModel}",\n  input: "Hello",\n});`
+        ? `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "${compatBase}",\n  apiKey: process.env.SELVEDGE_API_TOKEN,\n});\n\nconst out = await client.responses.create({\n  model: "${fullModel}",\n  input: "Hello",\n});`
         : protocol === "anthropic"
-          ? `import Anthropic from "@anthropic-ai/sdk";\n\nconst client = new Anthropic({\n  baseURL: "${compatBase}",\n  apiKey: process.env.PROVIDER_API_KEY || "byok",\n${gw.auth_required ? `  defaultHeaders: { "cf-aig-authorization": \`Bearer \${process.env.SELVEDGE_API_TOKEN}\` },\n` : ""}});\n\nconst out = await client.messages.create({\n  model: "${fullModel}",\n  max_tokens: 1024,\n  messages: [{ role: "user", content: "Hello" }],\n});`
+          ? `import Anthropic from "@anthropic-ai/sdk";\n\nconst client = new Anthropic({\n  baseURL: "${compatBase}",\n  apiKey: process.env.SELVEDGE_API_TOKEN,\n});\n\nconst out = await client.messages.create({\n  model: "${fullModel}",\n  max_tokens: 1024,\n  messages: [{ role: "user", content: "Hello" }],\n});`
           : null;
 
   const protocols: { id: ConnectProtocol; label: string }[] = [
@@ -458,6 +466,24 @@ function ApiConnectDrawer({
             {t("ai.connect.hostHint")}
           </div>
         )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-kumo-hairline bg-kumo-canvas px-3.5 py-2.5">
+          <div className="min-w-0 flex-1 text-xs leading-relaxed text-kumo-subtle">
+            <span className="font-medium text-kumo-default">{t("ai.connect.apiKeyTitle")}</span>{" "}
+            {t("ai.connect.apiKeyHint")}
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={KeyIcon}
+            onClick={() => {
+              onClose();
+              navigate({ to: "/accounts/$account/settings", params: { account }, search: { tab: "tokens" } });
+            }}
+          >
+            {t("ai.connect.manageTokens")}
+          </Button>
+        </div>
 
         <div className="grid grid-cols-1 gap-3 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3.5">
           <div className="flex flex-col gap-1">
@@ -494,7 +520,7 @@ function ApiConnectDrawer({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
           <Select
             label={t("ai.connect.targetProvider")}
             className="w-full"
@@ -1069,42 +1095,37 @@ function ProviderKeyDialog({
     >
       <div className="flex flex-col gap-4">
         {!initial && (
-          <div className="flex flex-col gap-2">
-            <div className="inline-grid w-fit grid-cols-2 gap-1 rounded-lg border border-kumo-line bg-kumo-canvas p-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode("builtin");
-                  setApiProtocol(defaultProtocolForProvider(builtinProvider));
-                }}
-                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                  mode === "builtin"
-                    ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
-                    : "text-kumo-subtle hover:text-kumo-default"
-                }`}
-              >
-                {t("ai.providerModeBuiltin")}
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode("custom")}
-                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                  mode === "custom"
-                    ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
-                    : "text-kumo-subtle hover:text-kumo-default"
-                }`}
-              >
-                {t("ai.providerModeCustom")}
-              </button>
-            </div>
-            <p className="text-xs leading-relaxed text-kumo-subtle">
-              {mode === "custom" ? t("ai.customProviderHelp") : t("ai.keysHelp")}
-            </p>
+          <div className="inline-grid w-fit grid-cols-2 gap-1 rounded-lg border border-kumo-line bg-kumo-canvas p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setMode("builtin");
+                setApiProtocol(defaultProtocolForProvider(builtinProvider));
+              }}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                mode === "builtin"
+                  ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
+                  : "text-kumo-subtle hover:text-kumo-default"
+              }`}
+            >
+              {t("ai.providerModeBuiltin")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("custom")}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                mode === "custom"
+                  ? "bg-kumo-base text-kumo-default shadow-xs ring-1 ring-kumo-line"
+                  : "text-kumo-subtle hover:text-kumo-default"
+              }`}
+            >
+              {t("ai.providerModeCustom")}
+            </button>
           </div>
         )}
 
         {mode === "builtin" ? (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
             <Select
               label={t("ai.provider")}
               className="w-full"
@@ -1132,26 +1153,33 @@ function ProviderKeyDialog({
             />
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Input
-              label={t("ai.providerId")}
-              description={t("ai.providerIdHelp", { id: normalizedSlug ? `custom/${normalizedSlug}` : "custom/<id>" })}
-              placeholder="acme-gateway"
-              value={customSlug}
-              disabled={Boolean(initial)}
-              onChange={(e) => setCustomSlug(e.target.value)}
-              required
-            />
-            <Input
-              label={t("ai.displayName")}
-              placeholder={t("ai.displayName")}
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-            />
+          <div className="flex flex-col gap-1.5">
+            <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
+              <Input
+                label={t("ai.providerId")}
+                placeholder="acme-gateway"
+                value={customSlug}
+                disabled={Boolean(initial)}
+                onChange={(e) => setCustomSlug(e.target.value)}
+                required
+              />
+              <Input
+                label={t("ai.displayName")}
+                placeholder={t("ai.displayName")}
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+              />
+            </div>
+            <div className="flex items-center gap-1.5 text-xs text-kumo-subtle">
+              <span>{t("ai.compatModelPrefix")}</span>
+              <code className="rounded bg-kumo-canvas px-1.5 py-0.5 font-mono text-[11px] text-kumo-default">
+                {normalizedSlug ? `custom/${normalizedSlug}/<model>` : "custom/<id>/<model>"}
+              </code>
+            </div>
           </div>
         )}
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
           <Select
             label={t("ai.apiProtocol")}
             className="w-full"
@@ -1762,7 +1790,7 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
           <Switch label={t("ai.collectLogs")} checked={collectLogs} onCheckedChange={setCollectLogs} />
           <Switch label={t("ai.cacheEnabled")} checked={cacheEnabled} onCheckedChange={setCacheEnabled} />
         </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-3">
           <Input label={t("ai.cacheTtl")} type="number" min={0} value={cacheTtl} onChange={(e) => setCacheTtl(e.target.value)} />
           <Input label={t("ai.rpmLimit")} type="number" min={0} value={rpm} onChange={(e) => setRpm(e.target.value)} />
           <Input label={t("ai.tpmLimit")} type="number" min={0} value={tpm} onChange={(e) => setTpm(e.target.value)} />

@@ -674,6 +674,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
+        if self.headers.get("x-api-key") is not None or not self.headers.get("Authorization", "").startswith("Bearer sk-"):
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"leaked non-upstream auth header"}}')
+            return
         if self.headers.get("Authorization") == "Bearer sk-bad-key":
             self.send_response(401)
             self.send_header("Content-Type", "application/json")
@@ -855,17 +861,17 @@ settle
 
 ANTH_OUT=$(curl -s -X POST \
   -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
-  -H "cf-aig-authorization: Bearer $TOKEN" -H "cf-aig-skip-cache: true" \
+  -H "x-api-key: $TOKEN" -H "cf-aig-skip-cache: true" \
   -d '{"model":"custom/my-llm/gpt-4o-mini","max_tokens":128,"messages":[{"role":"user","content":"anth-hello"}]}' \
   "$AI_URL/compat/messages")
-check "Anthropic Messages compat routes custom/<slug>/<model> and translates response" "yes" "$(printf '%s' "$ANTH_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); txt=(d.get("content") or [{}])[0].get("text",""); print("yes" if d.get("type")=="message" and "mock-reply:anth-hello" in txt else d)')"
+check "Anthropic Messages compat accepts standard x-api-key token and routes custom/<slug>/<model>" "yes" "$(printf '%s' "$ANTH_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); txt=(d.get("content") or [{}])[0].get("text",""); print("yes" if d.get("type")=="message" and "mock-reply:anth-hello" in txt else d)')"
 
 RESP_OUT=$(curl -s -X POST \
   -H "Host: ai.selvedge.test" -H "Content-Type: application/json" \
-  -H "cf-aig-authorization: Bearer $TOKEN" -H "cf-aig-skip-cache: true" \
+  -H "Authorization: Bearer $TOKEN" -H "cf-aig-skip-cache: true" \
   -d '{"model":"custom/my-llm/gpt-4o-mini","input":"resp-hello"}' \
   "$AI_URL/compat/responses")
-check "OpenAI Responses compat routes custom/<slug>/<model>" "yes" "$(printf '%s' "$RESP_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if d.get("object")=="response" and "mock-resp:resp-hello" in d.get("output_text","") else d)')"
+check "OpenAI Responses compat accepts standard Authorization Bearer token and routes custom/<slug>/<model>" "yes" "$(printf '%s' "$RESP_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if d.get("object")=="response" and "mock-resp:resp-hello" in d.get("output_text","") else d)')"
 
 wrangler delete > /dev/null 2>&1
 settle

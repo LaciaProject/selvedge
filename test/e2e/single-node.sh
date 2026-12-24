@@ -897,7 +897,7 @@ check "OpenAI Responses compat accepts ai_gateway Authorization Bearer token and
 
 # Verify AI Gateway x Selvedge Access (hybrid mode) + AI Gateway Policies (Beta: 403 deny + Access Service Token allow).
 AIG_ACCESS_APP=$(auth -X POST "$API/accounts/$ACCOUNT/access/apps" \
-  -d '{"name":"aig-access-e2e","domain":"ai.selvedge.test"}' | json '["result"]["id"]')
+  -d "{\"name\":\"aig-access-e2e\",\"domain\":\"ai.selvedge.test/v1/$ACCOUNT/default\"}" | json '["result"]["id"]')
 AIG_SVC_JSON=$(auth -X POST "$API/accounts/$ACCOUNT/access/service_tokens" \
   -d '{"name":"aig-svc-e2e"}')
 AIG_SVC_ID=$(printf '%s' "$AIG_SVC_JSON" | json '["result"]["id"]')
@@ -928,6 +928,8 @@ check "AI Gateway hybrid Access authenticates via Service Token without API key 
   "$AI_URL/compat/chat/completions")"
 auth -X DELETE "$API/accounts/$ACCOUNT/ai-gateway/gateways/default/policies/$POL1" > /dev/null
 auth -X DELETE "$API/accounts/$ACCOUNT/ai-gateway/gateways/default/policies/$POL2" > /dev/null
+auth -X DELETE "$API/accounts/$ACCOUNT/access/apps/$AIG_ACCESS_APP" > /dev/null
+auth -X DELETE "$API/accounts/$ACCOUNT/access/service_tokens/$AIG_SVC_ID" > /dev/null
 
 wrangler delete > /dev/null 2>&1
 settle

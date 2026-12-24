@@ -674,6 +674,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
+        if self.headers.get("Authorization") == "Bearer sk-bad-key":
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"simulated invalid key"}}')
+            return
         if self.path.startswith("/v1/fail/"):
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
@@ -841,8 +847,8 @@ check "Worker env.AI binding calls AI Gateway and returns logId" "yes" "$(printf
 # Verify AI Gateway credits API returns real ai_gateway_host, plus Anthropic Messages,
 # OpenAI Responses, and Custom Provider (`custom/<slug>`) unified compat support.
 check "AI Gateway credits API exposes ai_gateway_host" "ai.selvedge.test" "$(auth "$API/accounts/$ACCOUNT/ai-gateway/credits" | json '["result"]["ai_gateway_host"]')"
-check "admin creates custom/<slug> wholesale provider" "custom/my-llm" "$(admin -X POST "$API/admin/ai-gateway/providers" \
-  -d "{\"provider\":\"custom/my-llm\",\"display_name\":\"My Custom LLM\",\"api_protocol\":\"openai-chat\",\"models\":[\"gpt-4o-mini\",\"qwen2.5-72b\"],\"base_url\":\"http://127.0.0.1:$MOCK_LLM_PORT/v1\",\"allow_private_network\":true,\"secret\":\"\",\"default_allowed\":true,\"enabled\":true}" | json '["result"]["provider"]')"
+check "admin creates custom/<slug> wholesale provider with multi-key pool" "custom/my-llm:2" "$(admin -X POST "$API/admin/ai-gateway/providers" \
+  -d "{\"provider\":\"custom/my-llm\",\"display_name\":\"My Custom LLM\",\"api_protocol\":\"openai-chat\",\"models\":[\"gpt-4o-mini\",\"qwen2.5-72b\"],\"base_url\":\"http://127.0.0.1:$MOCK_LLM_PORT/v1\",\"allow_private_network\":true,\"api_keys\":[{\"label\":\"bad\",\"secret\":\"sk-bad-key\",\"enabled\":true},{\"label\":\"good\",\"secret\":\"sk-good-key\",\"enabled\":true}],\"default_allowed\":true,\"enabled\":true}" | python3 -c 'import sys,json; r=json.load(sys.stdin)["result"]; print(f"{r[\"provider\"]}:{r[\"key_count\"]}")')"
 check "admin discover-models fetches upstream model list" "gpt-4o-mini" "$(admin -X POST "$API/admin/ai-gateway/providers/discover-models" \
   -d "{\"provider\":\"custom/my-llm\",\"base_url\":\"http://127.0.0.1:$MOCK_LLM_PORT/v1\",\"api_protocol\":\"openai-chat\",\"allow_private_network\":true}" | json '["result"]["models"][0]')"
 settle

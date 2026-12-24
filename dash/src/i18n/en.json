@@ -1762,6 +1762,11 @@
     "addModel": "Add model",
     "modelIdPlaceholder": "Model ID (e.g. gpt-4o-mini or claude-sonnet-4-5)",
     "modelsFetched": "Discovered {{count}} available models",
-    "advancedOptions": "Advanced options (alias, custom headers, status)"
+    "advancedOptions": "Advanced options (alias, custom headers, status)",
+    "addApiKey": "Add API key",
+    "keyPoolActiveHint": "{{count}} keys · Round-Robin & auto-failover",
+    "keyPoolCount": "{{count}} keys",
+    "keyLabelPlaceholder": "Label",
+    "keyKeepMasked": "{{masked}} (leave blank to keep)"
   }
 }

@@ -10,6 +10,13 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
+  AiKeyPoolEditor,
+  buildKeyPoolPayload,
+  firstEnteredSecret,
+  initKeyPoolDraft,
+  type KeyPoolDraftRow,
+} from "../../components/AiKeyPoolEditor";
+import {
   API_PROTOCOLS,
   AiModelListEditor,
   type AiApiProtocol,
@@ -101,6 +108,11 @@ export function AiWholesaleTab() {
                         <div className="flex items-center gap-1.5">
                           <Mono className="text-xs font-medium">{p.provider}</Mono>
                           {p.provider.startsWith("custom/") && <Badge variant="info">{t("ai.customBadge")}</Badge>}
+                          {(p.key_count ?? 0) > 1 && (
+                            <Badge variant="success" className="tabular-nums">
+                              {t("ai.keyPoolCount", { count: p.key_count })}
+                            </Badge>
+                          )}
                         </div>
                         <span className="text-xs text-kumo-subtle">{p.display_name}</span>
                       </div>
@@ -305,7 +317,7 @@ function PlatformProviderDialog({
   const [models, setModels] = useState<string[]>(initial?.models ?? []);
   const [discovering, setDiscovering] = useState(false);
   const [baseUrl, setBaseUrl] = useState(initial?.base_url ?? "https://api.openai.com/v1");
-  const [secret, setSecret] = useState("");
+  const [keyRows, setKeyRows] = useState<KeyPoolDraftRow[]>(() => initKeyPoolDraft(initial?.api_keys));
   const [headersText, setHeadersText] = useState(
     initial && Object.keys(initial.extra_headers ?? {}).length > 0
       ? JSON.stringify(initial.extra_headers, null, 2)
@@ -333,6 +345,8 @@ function PlatformProviderDialog({
     }
   })();
 
+  const keyPoolPayload = buildKeyPoolPayload(keyRows);
+
   const save = useChange(
     () =>
       api("/client/v4/admin/ai-gateway/providers", {
@@ -343,7 +357,7 @@ function PlatformProviderDialog({
           api_protocol: apiProtocol,
           models,
           base_url: baseUrl.trim(),
-          secret: secret.trim() ? secret.trim() : null,
+          api_keys: keyPoolPayload,
           extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
           allow_private_network: allowPrivate,
           default_allowed: defaultAllowed,
@@ -362,7 +376,7 @@ function PlatformProviderDialog({
           provider: resolvedProvider,
           base_url: baseUrl.trim(),
           api_protocol: apiProtocol,
-          secret: secret.trim() ? secret.trim() : null,
+          secret: firstEnteredSecret(keyRows),
           extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
           allow_private_network: allowPrivate,
         },
@@ -500,13 +514,7 @@ function PlatformProviderDialog({
           />
         </div>
 
-        <Input
-          label={t("ai.apiKeyOptional")}
-          type="password"
-          placeholder={initial ? t("obs.keepSecret") : t("ai.apiKeyPlaceholder")}
-          value={secret}
-          onChange={(e) => setSecret(e.target.value)}
-        />
+        <AiKeyPoolEditor rows={keyRows} onChange={setKeyRows} optional />
 
         <AiModelListEditor
           models={models}

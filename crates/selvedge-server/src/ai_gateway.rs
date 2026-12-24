@@ -207,6 +207,8 @@ pub struct AiGatewayState {
     analytics_buf: Mutex<HashMap<AnalyticsKey, AiAnalyticsDelta>>,
     gateway_instance_id: String,
     settle_seq: std::sync::atomic::AtomicU64,
+    key_rr: std::sync::atomic::AtomicUsize,
+    key_cooldowns: Mutex<HashMap<String, Instant>>,
 }
 
 impl Default for AiGatewayState {
@@ -234,7 +236,52 @@ impl AiGatewayState {
             analytics_buf: Mutex::new(HashMap::new()),
             gateway_instance_id: hex::encode(rand::random::<[u8; 4]>()),
             settle_seq: std::sync::atomic::AtomicU64::new(0),
+            key_rr: std::sync::atomic::AtomicUsize::new(0),
+            key_cooldowns: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn order_key_pool(
+        &self,
+        scope: &str,
+        provider: &str,
+        proto: &str,
+        raw_secrets: &[String],
+    ) -> Vec<(String, String, Option<String>)> {
+        let valid: Vec<&str> =
+            raw_secrets.iter().map(String::as_str).filter(|s| !s.trim().is_empty()).collect();
+        if valid.is_empty() {
+            return Vec::new();
+        }
+        let hdr_name = protocol_auth_header(provider, proto);
+        let start = self.key_rr.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % valid.len();
+        let now = Instant::now();
+        let cooldowns = self.key_cooldowns.lock().expect("poisoned");
+        let mut healthy = Vec::with_capacity(valid.len());
+        let mut cooling = Vec::new();
+        for offset in 0..valid.len() {
+            let sec = valid[(start + offset) % valid.len()];
+            let fp = &sha256_hex(sec.as_bytes())[..16];
+            let ckey = format!("{scope}:{provider}:{fp}");
+            let entry =
+                (hdr_name.to_owned(), format_protocol_auth_value(provider, proto, sec), Some(ckey.clone()));
+            if cooldowns.get(&ckey).is_some_and(|until| *until > now) {
+                cooling.push(entry);
+            } else {
+                healthy.push(entry);
+            }
+        }
+        healthy.extend(cooling);
+        healthy
+    }
+
+    fn mark_key_cooldown(&self, cooldown_key: &str, ttl: Duration) {
+        let now = Instant::now();
+        let mut map = self.key_cooldowns.lock().expect("poisoned");
+        if map.len() > 1024 {
+            map.retain(|_, until| *until > now);
+        }
+        map.insert(cooldown_key.to_owned(), now + ttl);
     }
 
     pub fn matches_host(&self, req_host: Option<&str>) -> bool {
@@ -543,7 +590,8 @@ fn verify_gateway_auth(
 struct ResolvedUpstream {
     tier: &'static str, // "request" | "byok" | "wholesale"
     base_url: String,
-    auth_header: Option<(String, String)>,
+    /// Ordered candidate `(header_name, header_value, optional_cooldown_key)` for Round-Robin & 429/401 failover.
+    auth_candidates: Vec<(String, String, Option<String>)>,
     extra_headers: BTreeMap<String, String>,
 }
 
@@ -585,18 +633,35 @@ fn resolve_credentials(
         return Ok(ResolvedUpstream {
             tier: "request",
             base_url,
-            auth_header: Some((auth_name.to_owned(), val.to_owned())),
+            auth_candidates: vec![(auth_name.to_owned(), val.to_owned(), None)],
             extra_headers: BTreeMap::new(),
         });
     }
 
-    // Tier 2: Account / Gateway BYOK stored key
-    let alias = if allow_custom_alias { opts.byok_alias.as_deref().unwrap_or("default") } else { "default" };
-    let byok: Option<&GatewayByokKey> = snap.byok_keys.iter().find(|k| {
-        k.account_id == account_id && k.gateway_id == gw.id && k.provider == provider && k.alias == alias
-    });
-    if let Some(k) = byok {
-        let base_url = match k.base_url.as_deref().filter(|s| !s.trim().is_empty()) {
+    // Tier 2: Account / Gateway BYOK stored key(s) — supports explicit `cf-aig-byok-alias`
+    // or automatic multi-key Round-Robin pool across all enabled keys for this provider.
+    let explicit_alias = if allow_custom_alias { opts.byok_alias.as_deref() } else { None };
+    let matching_rows: Vec<&GatewayByokKey> = if let Some(alias) = explicit_alias {
+        snap.byok_keys
+            .iter()
+            .filter(|k| {
+                k.account_id == account_id
+                    && k.gateway_id == gw.id
+                    && k.provider == provider
+                    && k.alias == alias
+            })
+            .collect()
+    } else {
+        let mut rows: Vec<&GatewayByokKey> = snap
+            .byok_keys
+            .iter()
+            .filter(|k| k.account_id == account_id && k.gateway_id == gw.id && k.provider == provider)
+            .collect();
+        rows.sort_by_key(|k| if k.alias == "default" { 0 } else { 1 });
+        rows
+    };
+    if let Some(primary_row) = matching_rows.first().copied() {
+        let base_url = match primary_row.base_url.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(u) => {
                 validate_public_provider_url(u).map_err(|e| aig_error(StatusCode::BAD_REQUEST, 2004, e))?
             }
@@ -610,21 +675,24 @@ fn resolve_credentials(
                 })?
                 .to_owned(),
         };
-        let proto = k.api_protocol.as_str();
-        let hdr_name = protocol_auth_header(provider, proto);
-        let mut extra_headers = k.extra_headers.clone();
+        let proto = primary_row.api_protocol.as_str();
+        let mut extra_headers = primary_row.extra_headers.clone();
         if proto == "anthropic-messages"
             && !extra_headers.keys().any(|h| h.eq_ignore_ascii_case("anthropic-version"))
         {
             extra_headers.insert("anthropic-version".into(), "2023-06-01".into());
         }
-        return Ok(ResolvedUpstream {
-            tier: "byok",
-            base_url,
-            auth_header: (!k.secret.trim().is_empty())
-                .then(|| (hdr_name.to_owned(), format_protocol_auth_value(provider, proto, &k.secret))),
-            extra_headers,
-        });
+        let mut raw_secrets = Vec::new();
+        for row in &matching_rows {
+            if !row.secrets.is_empty() {
+                raw_secrets.extend(row.secrets.iter().cloned());
+            } else if !row.secret.trim().is_empty() {
+                raw_secrets.push(row.secret.clone());
+            }
+        }
+        let scope = format!("byok:{account_id}:{}", gw.id);
+        let auth_candidates = state.order_key_pool(&scope, provider, proto, &raw_secrets);
+        return Ok(ResolvedUpstream { tier: "byok", base_url, auth_candidates, extra_headers });
     }
 
     // Tier 3: Platform Wholesale (admin shared provider)
@@ -689,22 +757,22 @@ fn resolve_credentials(
     }
 
     let proto = pp.api_protocol.as_str();
-    let hdr_name = protocol_auth_header(provider, proto);
     let mut extra_headers = pp.extra_headers.clone();
     if proto == "anthropic-messages"
         && !extra_headers.keys().any(|h| h.eq_ignore_ascii_case("anthropic-version"))
     {
         extra_headers.insert("anthropic-version".into(), "2023-06-01".into());
     }
-    let auth_header = pp
-        .secret
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|s| (hdr_name.to_owned(), format_protocol_auth_value(provider, proto, s)));
+    let raw_secrets: Vec<String> = if !pp.secrets.is_empty() {
+        pp.secrets.clone()
+    } else {
+        pp.secret.iter().filter(|s| !s.trim().is_empty()).cloned().collect()
+    };
+    let auth_candidates = state.order_key_pool("wholesale", provider, proto, &raw_secrets);
     Ok(ResolvedUpstream {
         tier: "wholesale",
         base_url: pp.base_url.trim_end_matches('/').to_owned(),
-        auth_header,
+        auth_candidates,
         extra_headers,
     })
 }
@@ -2416,11 +2484,15 @@ async fn execute_single_attempt(
         u
     };
 
-    // 4. Send to upstream with pre-first-byte-only retries (`cf-aig-max-attempts`)
+    // 4. Send to upstream with pre-first-byte retries (`cf-aig-max-attempts`) and
+    // automatic multi-key pool failover on 429 / 401 / 403.
+    let key_count = resolved.auth_candidates.len();
+    let total_attempts = call.opts.max_attempts.max(key_count.min(5) as u32);
     let mut upstream_resp = None;
     let mut last_err_msg = String::new();
-    for attempt in 0..call.opts.max_attempts {
-        if attempt > 0 {
+    let mut rotated_immediately = false;
+    for attempt in 0..total_attempts {
+        if attempt > 0 && !rotated_immediately {
             let delay_ms = match call.opts.backoff.as_str() {
                 "constant" => call.opts.retry_delay_ms,
                 "linear" => call.opts.retry_delay_ms.saturating_mul((attempt + 1) as u64),
@@ -2428,6 +2500,12 @@ async fn execute_single_attempt(
             };
             tokio::time::sleep(Duration::from_millis(delay_ms.min(10_000))).await;
         }
+        rotated_immediately = false;
+        let active_auth = if key_count > 0 {
+            Some(&resolved.auth_candidates[(attempt as usize) % key_count])
+        } else {
+            None
+        };
         let mut req_builder = state.llm_http.request(call.method.clone(), &upstream_url);
         // Forward safe non-internal, non-`cf-aig-*` headers
         for (name, val) in &call.req_headers {
@@ -2441,6 +2519,7 @@ async fn execute_single_attempt(
                 || n.starts_with("x-selvedge-")
                 || n.starts_with("cf-access-")
                 || n == provider_auth_header(&call.provider)
+                || active_auth.is_some_and(|(h, _, _)| n == h.as_str())
             {
                 continue;
             }
@@ -2452,7 +2531,7 @@ async fn execute_single_attempt(
         if call.provider == "anthropic" && !call.req_headers.contains_key("anthropic-version") {
             req_builder = req_builder.header("anthropic-version", "2023-06-01");
         }
-        if let Some((ref k, ref v)) = resolved.auth_header {
+        if let Some((k, v, _)) = active_auth {
             req_builder = req_builder.header(k.as_str(), v.as_str());
         }
         for (k, v) in &resolved.extra_headers {
@@ -2464,6 +2543,22 @@ async fn execute_single_attempt(
         match req_builder.send().await {
             Ok(r) => {
                 let st = r.status();
+                let is_key_err = st == StatusCode::TOO_MANY_REQUESTS
+                    || st == StatusCode::UNAUTHORIZED
+                    || st == StatusCode::FORBIDDEN;
+                if is_key_err && let Some((_, _, Some(ckey))) = active_auth {
+                    let ttl = if st == StatusCode::TOO_MANY_REQUESTS {
+                        Duration::from_secs(30)
+                    } else {
+                        Duration::from_secs(120)
+                    };
+                    state.mark_key_cooldown(ckey, ttl);
+                    if key_count > 1 && attempt + 1 < total_attempts {
+                        last_err_msg = format!("upstream HTTP {} (rotating key)", st.as_u16());
+                        rotated_immediately = true;
+                        continue;
+                    }
+                }
                 if (st == StatusCode::TOO_MANY_REQUESTS || st.is_server_error())
                     && attempt + 1 < call.opts.max_attempts
                 {
@@ -3219,5 +3314,19 @@ mod tests {
         let responses_out = translate_chat_to_responses_resp(&oai_resp, "deepseek-chat");
         assert_eq!(responses_out["object"], "response");
         assert_eq!(responses_out["output_text"], "Hi!");
+
+        // Multi-key Round-Robin + Cooldown failover
+        let st = AiGatewayState::new(None, Duration::from_secs(30));
+        let keys = vec!["sk-key-1".into(), "sk-key-2".into(), "sk-key-3".into()];
+        let r1 = st.order_key_pool("test", "openai", "openai-chat", &keys);
+        let r2 = st.order_key_pool("test", "openai", "openai-chat", &keys);
+        assert_eq!(r1[0].1, "Bearer sk-key-1");
+        assert_eq!(r2[0].1, "Bearer sk-key-2");
+        // Cool down sk-key-3 -> next request (which would start at sk-key-3) skips it!
+        let ckey3 = r1[2].2.clone().unwrap();
+        st.mark_key_cooldown(&ckey3, Duration::from_secs(60));
+        let r3 = st.order_key_pool("test", "openai", "openai-chat", &keys);
+        assert_ne!(r3[0].1, "Bearer sk-key-3");
+        assert_eq!(r3[2].1, "Bearer sk-key-3");
     }
 }

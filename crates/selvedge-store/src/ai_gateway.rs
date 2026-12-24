@@ -72,6 +72,145 @@ pub struct AiGatewayInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredApiKey {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub secret: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiKeySlotInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeySlotSummary {
+    pub id: String,
+    pub label: String,
+    pub masked: String,
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn mask_secret(s: &str) -> String {
+    let chars: Vec<char> = s.trim().chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    if chars.len() <= 8 {
+        return "••••••••".into();
+    }
+    let prefix: String = chars[..4].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}…{suffix}")
+}
+
+fn pool_aad(base_aad: &str) -> String {
+    format!("{base_aad}:pool")
+}
+
+fn open_stored_pool(
+    secrets: &SecretBox,
+    pool_enc: Option<&[u8]>,
+    legacy_enc: Option<&[u8]>,
+    base_aad: &str,
+) -> Vec<StoredApiKey> {
+    if let Some(ct) = pool_enc
+        && let Ok(plain) = secrets.open(ct, &pool_aad(base_aad))
+        && let Ok(list) = serde_json::from_slice::<Vec<StoredApiKey>>(&plain)
+    {
+        return list;
+    }
+    if let Some(ct) = legacy_enc
+        && let Ok(plain) = secrets.open(ct, base_aad)
+    {
+        let s = String::from_utf8_lossy(&plain).into_owned();
+        if !s.trim().is_empty() {
+            return vec![StoredApiKey {
+                id: "primary".into(),
+                label: "Primary".into(),
+                secret: s,
+                enabled: true,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+fn summarize_pool(pool: &[StoredApiKey]) -> Vec<ApiKeySlotSummary> {
+    pool.iter()
+        .map(|k| ApiKeySlotSummary {
+            id: k.id.clone(),
+            label: k.label.clone(),
+            masked: mask_secret(&k.secret),
+            enabled: k.enabled,
+        })
+        .collect()
+}
+
+fn resolve_pool_update(
+    existing: Vec<StoredApiKey>,
+    api_keys: Option<&[ApiKeySlotInput]>,
+    single_secret: Option<&str>,
+) -> Vec<StoredApiKey> {
+    if let Some(inputs) = api_keys {
+        let mut out = Vec::with_capacity(inputs.len());
+        for (idx, item) in inputs.iter().enumerate() {
+            let new_sec = item.secret.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let prev = item.id.as_deref().and_then(|id| existing.iter().find(|e| e.id == id));
+            let resolved_sec = match (new_sec, prev) {
+                (Some(s), _) => s.to_owned(),
+                (None, Some(e)) => e.secret.clone(),
+                (None, None) => continue,
+            };
+            let id = item
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| HexId::random().to_string());
+            let label = item.label.trim();
+            let label = if label.is_empty() { format!("Key #{}", idx + 1) } else { label.to_owned() };
+            out.push(StoredApiKey { id, label, secret: resolved_sec, enabled: item.enabled });
+        }
+        return out;
+    }
+    match single_secret {
+        Some(s) if s.trim().is_empty() => Vec::new(),
+        Some(s) => {
+            let mut pool = existing;
+            if let Some(first) = pool.first_mut() {
+                first.secret = s.trim().to_owned();
+                first.enabled = true;
+            } else {
+                pool.push(StoredApiKey {
+                    id: "primary".into(),
+                    label: "Primary".into(),
+                    secret: s.trim().to_owned(),
+                    enabled: true,
+                });
+            }
+            pool
+        }
+        None => existing,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiProviderKey {
     pub id: String,
     pub account_id: String,
@@ -81,6 +220,8 @@ pub struct AiProviderKey {
     pub display_name: Option<String>,
     pub api_protocol: String,
     pub models: Vec<String>,
+    pub api_keys: Vec<ApiKeySlotSummary>,
+    pub key_count: usize,
     pub base_url: Option<String>,
     pub extra_headers: BTreeMap<String, String>,
     pub enabled: bool,
@@ -98,6 +239,8 @@ pub struct AiProviderKeyInput {
     pub base_url: Option<String>,
     /// `None` on update keeps existing secret when a key already exists.
     pub secret: Option<String>,
+    /// Optional multi-key pool update (overrides single `secret` when `Some`).
+    pub api_keys: Option<Vec<ApiKeySlotInput>>,
     pub extra_headers: BTreeMap<String, String>,
     pub enabled: bool,
 }
@@ -109,6 +252,8 @@ pub struct AiPlatformProvider {
     pub display_name: String,
     pub api_protocol: String,
     pub models: Vec<String>,
+    pub api_keys: Vec<ApiKeySlotSummary>,
+    pub key_count: usize,
     pub base_url: String,
     pub allow_private_network: bool,
     pub has_secret: bool,
@@ -130,6 +275,8 @@ pub struct AiPlatformProviderInput {
     pub allow_private_network: bool,
     /// `None` keeps existing secret on update; `Some("")` clears secret (for keyless internal vLLM).
     pub secret: Option<String>,
+    /// Optional multi-key pool update (overrides single `secret` when `Some`).
+    pub api_keys: Option<Vec<ApiKeySlotInput>>,
     pub extra_headers: BTreeMap<String, String>,
     pub default_allowed: bool,
     pub allowed_accounts: Vec<String>,
@@ -369,6 +516,8 @@ pub struct GatewayByokKey {
     pub api_protocol: String,
     pub base_url: Option<String>,
     pub secret: String,
+    #[serde(default)]
+    pub secrets: Vec<String>,
     pub extra_headers: BTreeMap<String, String>,
 }
 
@@ -380,6 +529,8 @@ pub struct GatewayPlatformProvider {
     pub base_url: String,
     pub allow_private_network: bool,
     pub secret: Option<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
     pub extra_headers: BTreeMap<String, String>,
     pub default_allowed: bool,
     pub allowed_accounts: Vec<String>,
@@ -431,17 +582,27 @@ fn row_to_gateway(r: &tokio_postgres::Row) -> AiGateway {
     }
 }
 
-fn row_to_provider_key(r: &tokio_postgres::Row) -> AiProviderKey {
+fn row_to_provider_key(r: &tokio_postgres::Row, secrets: &SecretBox) -> AiProviderKey {
     let created: SystemTime = r.get(8);
     let updated: SystemTime = r.get(9);
+    let account_id: String = r.get(1);
+    let gateway_id: String = r.get(2);
+    let provider: String = r.get(3);
+    let alias: String = r.get(4);
     let extra_headers: BTreeMap<String, String> = serde_json::from_value(r.get(6)).unwrap_or_default();
     let models: Vec<String> = serde_json::from_value(r.get(12)).unwrap_or_default();
+    let secret_enc: Vec<u8> = r.get(13);
+    let pool_enc: Option<Vec<u8>> = r.get(14);
+    let aad = byok_aad(&account_id, &gateway_id, &provider, &alias);
+    let pool = open_stored_pool(secrets, pool_enc.as_deref(), Some(&secret_enc), &aad);
+    let api_keys = summarize_pool(&pool);
+    let key_count = api_keys.iter().filter(|k| k.enabled).count();
     AiProviderKey {
         id: r.get(0),
-        account_id: r.get(1),
-        gateway_id: r.get(2),
-        provider: r.get(3),
-        alias: r.get(4),
+        account_id,
+        gateway_id,
+        provider,
+        alias,
         base_url: r.get(5),
         extra_headers,
         enabled: r.get(7),
@@ -450,23 +611,31 @@ fn row_to_provider_key(r: &tokio_postgres::Row) -> AiProviderKey {
         display_name: r.get(10),
         api_protocol: r.get(11),
         models,
+        api_keys,
+        key_count,
     }
 }
 
-fn row_to_platform_provider(r: &tokio_postgres::Row) -> AiPlatformProvider {
+fn row_to_platform_provider(r: &tokio_postgres::Row, secrets: &SecretBox) -> AiPlatformProvider {
+    let provider: String = r.get(1);
     let secret_enc: Option<Vec<u8>> = r.get(5);
+    let pool_enc: Option<Vec<u8>> = r.get(14);
     let extra_headers: BTreeMap<String, String> = serde_json::from_value(r.get(6)).unwrap_or_default();
     let allowed_accounts: Vec<String> = serde_json::from_value(r.get(8)).unwrap_or_default();
     let created: SystemTime = r.get(10);
     let updated: SystemTime = r.get(11);
     let models: Vec<String> = serde_json::from_value(r.get(13)).unwrap_or_default();
+    let aad = platform_aad(&provider);
+    let pool = open_stored_pool(secrets, pool_enc.as_deref(), secret_enc.as_deref(), &aad);
+    let api_keys = summarize_pool(&pool);
+    let key_count = api_keys.iter().filter(|k| k.enabled).count();
     AiPlatformProvider {
         id: r.get(0),
-        provider: r.get(1),
+        provider,
         display_name: r.get(2),
         base_url: r.get(3),
         allow_private_network: r.get(4),
-        has_secret: secret_enc.is_some(),
+        has_secret: secret_enc.is_some() || key_count > 0,
         extra_headers,
         default_allowed: r.get(7),
         allowed_accounts,
@@ -475,6 +644,8 @@ fn row_to_platform_provider(r: &tokio_postgres::Row) -> AiPlatformProvider {
         updated_at: rfc3339(updated),
         api_protocol: r.get(12),
         models,
+        api_keys,
+        key_count,
     }
 }
 
@@ -701,6 +872,7 @@ impl Db {
 
     pub async fn list_ai_provider_keys(
         &self,
+        secrets: &SecretBox,
         account_id: &str,
         gateway_id: &str,
     ) -> Result<Vec<AiProviderKey>> {
@@ -708,14 +880,15 @@ impl Db {
         let rows = c
             .query(
                 "SELECT id, account_id, gateway_id, provider, alias, base_url, extra_headers, enabled,
-                        created_at, updated_at, display_name, api_protocol, models_json
+                        created_at, updated_at, display_name, api_protocol, models_json,
+                        secret_enc, key_pool_enc
                  FROM ai_provider_keys
                  WHERE account_id = $1 AND gateway_id = $2
                  ORDER BY provider ASC, alias ASC",
                 &[&account_id, &gateway_id],
             )
             .await?;
-        Ok(rows.iter().map(row_to_provider_key).collect())
+        Ok(rows.iter().map(|r| row_to_provider_key(r, secrets)).collect())
     }
 
     pub async fn get_ai_provider_key_secret(
@@ -729,17 +902,17 @@ impl Db {
         let c = self.client().await?;
         let row = c
             .query_opt(
-                "SELECT secret_enc FROM ai_provider_keys
+                "SELECT secret_enc, key_pool_enc FROM ai_provider_keys
                  WHERE account_id = $1 AND gateway_id = $2 AND provider = $3 AND alias = $4",
                 &[&account_id, &gateway_id, &provider, &alias],
             )
             .await?;
         let Some(r) = row else { return Ok(None) };
         let enc: Vec<u8> = r.get(0);
+        let pool_enc: Option<Vec<u8>> = r.get(1);
         let aad = byok_aad(account_id, gateway_id, provider, alias);
-        let plain = secrets.open(&enc, &aad)?;
-        let s = String::from_utf8_lossy(&plain).into_owned();
-        Ok((!s.is_empty()).then_some(s))
+        let pool = open_stored_pool(secrets, pool_enc.as_deref(), Some(&enc), &aad);
+        Ok(pool.into_iter().find(|k| k.enabled && !k.secret.trim().is_empty()).map(|k| k.secret))
     }
 
     pub async fn upsert_ai_provider_key(
@@ -750,20 +923,38 @@ impl Db {
         input: &AiProviderKeyInput,
     ) -> Result<AiProviderKey> {
         let c = self.client().await?;
-        let existing_enc: Option<Vec<u8>> = c
+        let existing_row = c
             .query_opt(
-                "SELECT secret_enc FROM ai_provider_keys
+                "SELECT secret_enc, key_pool_enc FROM ai_provider_keys
                  WHERE account_id = $1 AND gateway_id = $2 AND provider = $3 AND alias = $4",
                 &[&account_id, &gateway_id, &input.provider, &input.alias],
             )
-            .await?
-            .map(|r| r.get(0));
+            .await?;
         let aad = byok_aad(account_id, gateway_id, &input.provider, &input.alias);
-        let secret_enc = match (&input.secret, existing_enc) {
-            (Some(s), _) if !s.is_empty() => secrets.seal(s.as_bytes(), &aad)?,
-            (_, Some(prev)) => prev,
-            _ if input.provider.starts_with("custom/") => secrets.seal(b"", &aad)?,
-            _ => anyhow::bail!("API key secret is required"),
+        let existing_pool = match existing_row {
+            Some(ref r) => {
+                let s_enc: Vec<u8> = r.get(0);
+                let p_enc: Option<Vec<u8>> = r.get(1);
+                open_stored_pool(secrets, p_enc.as_deref(), Some(&s_enc), &aad)
+            }
+            None => Vec::new(),
+        };
+        let next_pool =
+            resolve_pool_update(existing_pool, input.api_keys.as_deref(), input.secret.as_deref());
+        let primary_secret = next_pool
+            .iter()
+            .find(|k| k.enabled && !k.secret.trim().is_empty())
+            .or_else(|| next_pool.first())
+            .map(|k| k.secret.as_str())
+            .unwrap_or("");
+        if primary_secret.is_empty() && !input.provider.starts_with("custom/") {
+            anyhow::bail!("At least one API key secret is required");
+        }
+        let secret_enc = secrets.seal(primary_secret.as_bytes(), &aad)?;
+        let pool_enc: Option<Vec<u8>> = if next_pool.is_empty() {
+            None
+        } else {
+            Some(secrets.seal(&serde_json::to_vec(&next_pool)?, &pool_aad(&aad))?)
         };
         let id = HexId::random().to_string();
         let headers = serde_json::to_value(&input.extra_headers)?;
@@ -772,8 +963,8 @@ impl Db {
             .query_one(
                 "INSERT INTO ai_provider_keys
                     (id, account_id, gateway_id, provider, alias, base_url, secret_enc, extra_headers,
-                     enabled, display_name, api_protocol, models_json)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                     enabled, display_name, api_protocol, models_json, key_pool_enc)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
                  ON CONFLICT (account_id, gateway_id, provider, alias) DO UPDATE SET
                     base_url = EXCLUDED.base_url,
                     secret_enc = EXCLUDED.secret_enc,
@@ -782,9 +973,11 @@ impl Db {
                     display_name = EXCLUDED.display_name,
                     api_protocol = EXCLUDED.api_protocol,
                     models_json = EXCLUDED.models_json,
+                    key_pool_enc = EXCLUDED.key_pool_enc,
                     updated_at = now()
                  RETURNING id, account_id, gateway_id, provider, alias, base_url, extra_headers, enabled,
-                           created_at, updated_at, display_name, api_protocol, models_json",
+                           created_at, updated_at, display_name, api_protocol, models_json,
+                           secret_enc, key_pool_enc",
                 &[
                     &id,
                     &account_id,
@@ -798,10 +991,11 @@ impl Db {
                     &input.display_name,
                     &input.api_protocol,
                     &models_json,
+                    &pool_enc,
                 ],
             )
             .await?;
-        Ok(row_to_provider_key(&row))
+        Ok(row_to_provider_key(&row, secrets))
     }
 
     pub async fn delete_ai_provider_key(&self, account_id: &str, gateway_id: &str, id: &str) -> Result<bool> {
@@ -818,18 +1012,18 @@ impl Db {
 
     // ---- Platform Wholesale Providers (Admin) ----
 
-    pub async fn list_ai_platform_providers(&self) -> Result<Vec<AiPlatformProvider>> {
+    pub async fn list_ai_platform_providers(&self, secrets: &SecretBox) -> Result<Vec<AiPlatformProvider>> {
         let c = self.client().await?;
         let rows = c
             .query(
                 "SELECT id, provider, display_name, base_url, allow_private_network, secret_enc,
                         extra_headers, default_allowed, allowed_accounts, enabled, created_at, updated_at,
-                        api_protocol, models_json
+                        api_protocol, models_json, key_pool_enc
                  FROM ai_platform_providers ORDER BY provider ASC",
                 &[],
             )
             .await?;
-        Ok(rows.iter().map(row_to_platform_provider).collect())
+        Ok(rows.iter().map(|r| row_to_platform_provider(r, secrets)).collect())
     }
 
     pub async fn get_ai_platform_provider_secret(
@@ -839,14 +1033,17 @@ impl Db {
     ) -> Result<Option<String>> {
         let c = self.client().await?;
         let row = c
-            .query_opt("SELECT secret_enc FROM ai_platform_providers WHERE provider = $1", &[&provider])
+            .query_opt(
+                "SELECT secret_enc, key_pool_enc FROM ai_platform_providers WHERE provider = $1",
+                &[&provider],
+            )
             .await?;
         let Some(r) = row else { return Ok(None) };
         let enc: Option<Vec<u8>> = r.get(0);
-        let Some(ct) = enc else { return Ok(None) };
-        let plain = secrets.open(&ct, &platform_aad(provider))?;
-        let s = String::from_utf8_lossy(&plain).into_owned();
-        Ok((!s.is_empty()).then_some(s))
+        let pool_enc: Option<Vec<u8>> = r.get(1);
+        let aad = platform_aad(provider);
+        let pool = open_stored_pool(secrets, pool_enc.as_deref(), enc.as_deref(), &aad);
+        Ok(pool.into_iter().find(|k| k.enabled && !k.secret.trim().is_empty()).map(|k| k.secret))
     }
 
     pub async fn upsert_ai_platform_provider(
@@ -855,16 +1052,37 @@ impl Db {
         input: &AiPlatformProviderInput,
     ) -> Result<AiPlatformProvider> {
         let c = self.client().await?;
-        let existing_enc: Option<Option<Vec<u8>>> = c
-            .query_opt("SELECT secret_enc FROM ai_platform_providers WHERE provider = $1", &[&input.provider])
-            .await?
-            .map(|r| r.get(0));
+        let existing_row = c
+            .query_opt(
+                "SELECT secret_enc, key_pool_enc FROM ai_platform_providers WHERE provider = $1",
+                &[&input.provider],
+            )
+            .await?;
         let aad = platform_aad(&input.provider);
-        let secret_enc: Option<Vec<u8>> = match (&input.secret, existing_enc) {
-            (Some(s), _) if s.is_empty() => None,
-            (Some(s), _) => Some(secrets.seal(s.as_bytes(), &aad)?),
-            (None, Some(prev)) => prev,
-            (None, None) => None,
+        let existing_pool = match existing_row {
+            Some(ref r) => {
+                let s_enc: Option<Vec<u8>> = r.get(0);
+                let p_enc: Option<Vec<u8>> = r.get(1);
+                open_stored_pool(secrets, p_enc.as_deref(), s_enc.as_deref(), &aad)
+            }
+            None => Vec::new(),
+        };
+        let next_pool =
+            resolve_pool_update(existing_pool, input.api_keys.as_deref(), input.secret.as_deref());
+        let primary_secret = next_pool
+            .iter()
+            .find(|k| k.enabled && !k.secret.trim().is_empty())
+            .or_else(|| next_pool.first())
+            .map(|k| k.secret.as_str())
+            .filter(|s| !s.is_empty());
+        let secret_enc: Option<Vec<u8>> = match primary_secret {
+            Some(s) => Some(secrets.seal(s.as_bytes(), &aad)?),
+            None => None,
+        };
+        let pool_enc: Option<Vec<u8>> = if next_pool.is_empty() {
+            None
+        } else {
+            Some(secrets.seal(&serde_json::to_vec(&next_pool)?, &pool_aad(&aad))?)
         };
         let id = HexId::random().to_string();
         let headers = serde_json::to_value(&input.extra_headers)?;
@@ -874,8 +1092,9 @@ impl Db {
             .query_one(
                 "INSERT INTO ai_platform_providers (
                     id, provider, display_name, base_url, allow_private_network, secret_enc,
-                    extra_headers, default_allowed, allowed_accounts, enabled, api_protocol, models_json
-                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                    extra_headers, default_allowed, allowed_accounts, enabled, api_protocol,
+                    models_json, key_pool_enc
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
                  ON CONFLICT (provider) DO UPDATE SET
                     display_name = EXCLUDED.display_name,
                     base_url = EXCLUDED.base_url,
@@ -887,10 +1106,11 @@ impl Db {
                     enabled = EXCLUDED.enabled,
                     api_protocol = EXCLUDED.api_protocol,
                     models_json = EXCLUDED.models_json,
+                    key_pool_enc = EXCLUDED.key_pool_enc,
                     updated_at = now()
                  RETURNING id, provider, display_name, base_url, allow_private_network, secret_enc,
                            extra_headers, default_allowed, allowed_accounts, enabled, created_at, updated_at,
-                           api_protocol, models_json",
+                           api_protocol, models_json, key_pool_enc",
                 &[
                     &id,
                     &input.provider,
@@ -904,10 +1124,11 @@ impl Db {
                     &input.enabled,
                     &input.api_protocol,
                     &models_json,
+                    &pool_enc,
                 ],
             )
             .await?;
-        Ok(row_to_platform_provider(&row))
+        Ok(row_to_platform_provider(&row, secrets))
     }
 
     pub async fn delete_ai_platform_provider(&self, provider: &str) -> Result<bool> {
@@ -1792,7 +2013,8 @@ impl Db {
 
         let key_rows = c
             .query(
-                "SELECT account_id, gateway_id, provider, alias, base_url, secret_enc, extra_headers, api_protocol
+                "SELECT account_id, gateway_id, provider, alias, base_url, secret_enc, extra_headers,
+                        api_protocol, key_pool_enc
                  FROM ai_provider_keys WHERE enabled = TRUE",
                 &[],
             )
@@ -1808,24 +2030,32 @@ impl Db {
             let extra_headers: BTreeMap<String, String> =
                 serde_json::from_value(r.get(6)).unwrap_or_default();
             let api_protocol: String = r.get(7);
-            if let Ok(plain) = secrets.open(&enc, &byok_aad(&account_id, &gateway_id, &provider, &alias)) {
-                byok_keys.push(GatewayByokKey {
-                    account_id,
-                    gateway_id,
-                    provider,
-                    alias,
-                    api_protocol,
-                    base_url,
-                    secret: String::from_utf8_lossy(&plain).into_owned(),
-                    extra_headers,
-                });
-            }
+            let pool_enc: Option<Vec<u8>> = r.get(8);
+            let aad = byok_aad(&account_id, &gateway_id, &provider, &alias);
+            let pool = open_stored_pool(secrets, pool_enc.as_deref(), Some(&enc), &aad);
+            let enabled_secrets: Vec<String> = pool
+                .into_iter()
+                .filter(|k| k.enabled && !k.secret.trim().is_empty())
+                .map(|k| k.secret)
+                .collect();
+            let primary = enabled_secrets.first().cloned().unwrap_or_default();
+            byok_keys.push(GatewayByokKey {
+                account_id,
+                gateway_id,
+                provider,
+                alias,
+                api_protocol,
+                base_url,
+                secret: primary,
+                secrets: enabled_secrets,
+                extra_headers,
+            });
         }
 
         let pp_rows = c
             .query(
                 "SELECT provider, display_name, base_url, allow_private_network, secret_enc,
-                        extra_headers, default_allowed, allowed_accounts, api_protocol
+                        extra_headers, default_allowed, allowed_accounts, api_protocol, key_pool_enc
                  FROM ai_platform_providers WHERE enabled = TRUE",
                 &[],
             )
@@ -1834,12 +2064,15 @@ impl Db {
         for r in pp_rows {
             let provider: String = r.get(0);
             let enc: Option<Vec<u8>> = r.get(4);
-            let secret = enc.and_then(|ct| {
-                secrets
-                    .open(&ct, &platform_aad(&provider))
-                    .ok()
-                    .map(|p| String::from_utf8_lossy(&p).into_owned())
-            });
+            let pool_enc: Option<Vec<u8>> = r.get(9);
+            let aad = platform_aad(&provider);
+            let pool = open_stored_pool(secrets, pool_enc.as_deref(), enc.as_deref(), &aad);
+            let enabled_secrets: Vec<String> = pool
+                .into_iter()
+                .filter(|k| k.enabled && !k.secret.trim().is_empty())
+                .map(|k| k.secret)
+                .collect();
+            let secret = enabled_secrets.first().cloned();
             platform_providers.push(GatewayPlatformProvider {
                 provider,
                 display_name: r.get(1),
@@ -1847,6 +2080,7 @@ impl Db {
                 base_url: r.get(2),
                 allow_private_network: r.get(3),
                 secret,
+                secrets: enabled_secrets,
                 extra_headers: serde_json::from_value(r.get(5)).unwrap_or_default(),
                 default_allowed: r.get(6),
                 allowed_accounts: serde_json::from_value(r.get(7)).unwrap_or_default(),

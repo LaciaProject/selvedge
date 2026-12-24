@@ -9,6 +9,7 @@ use axum::routing::{delete, get, post, put};
 use selvedge_store::Principal;
 use selvedge_store::ai_gateway::{
     AiGatewayInput, AiLogFilter, AiModelPriceInput, AiPlatformProviderInput, AiProviderKeyInput,
+    ApiKeySlotInput,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -274,6 +275,8 @@ struct ProviderKeyBody {
     #[serde(default)]
     secret: Option<String>,
     #[serde(default)]
+    api_keys: Option<Vec<ApiKeySlotInput>>,
+    #[serde(default)]
     extra_headers: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -325,7 +328,7 @@ async fn list_provider_keys(
     Path((account, gw_id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let account_id = account_access(&state, &caller, &account).await?;
-    let list = state.db.list_ai_provider_keys(account_id.as_str(), &gw_id).await?;
+    let list = state.db.list_ai_provider_keys(&state.secrets, account_id.as_str(), &gw_id).await?;
     Ok(ok(json!(list)))
 }
 
@@ -376,6 +379,7 @@ async fn upsert_provider_key(
                 models,
                 base_url,
                 secret: body.secret,
+                api_keys: body.api_keys,
                 extra_headers: body.extra_headers,
                 enabled: body.enabled,
             },
@@ -742,7 +746,7 @@ async fn get_account_credits(
     let ledger = state.db.list_ai_credit_ledger(account_id.as_str(), 50).await?;
     let providers: Vec<_> = state
         .db
-        .list_ai_platform_providers()
+        .list_ai_platform_providers(&state.secrets)
         .await?
         .into_iter()
         .filter(|p| {
@@ -782,6 +786,8 @@ struct PlatformProviderBody {
     #[serde(default)]
     secret: Option<String>,
     #[serde(default)]
+    api_keys: Option<Vec<ApiKeySlotInput>>,
+    #[serde(default)]
     extra_headers: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     default_allowed: bool,
@@ -793,7 +799,7 @@ struct PlatformProviderBody {
 
 async fn admin_list_providers(AxState(state): AxState<State>, caller: Caller) -> ApiResult<Response> {
     require_admin(&caller)?;
-    let list = state.db.list_ai_platform_providers().await?;
+    let list = state.db.list_ai_platform_providers(&state.secrets).await?;
     Ok(ok(json!(list)))
 }
 
@@ -833,6 +839,7 @@ async fn admin_upsert_provider(
                 base_url,
                 allow_private_network: body.allow_private_network,
                 secret: body.secret,
+                api_keys: body.api_keys,
                 extra_headers: body.extra_headers,
                 default_allowed: body.default_allowed,
                 allowed_accounts: body.allowed_accounts,

@@ -23,6 +23,13 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
+  AiKeyPoolEditor,
+  buildKeyPoolPayload,
+  firstEnteredSecret,
+  initKeyPoolDraft,
+  type KeyPoolDraftRow,
+} from "../components/AiKeyPoolEditor";
+import {
   API_PROTOCOLS,
   AiModelListEditor,
   type AiApiProtocol,
@@ -814,6 +821,11 @@ function ProviderKeysTab({
                           <div className="flex items-center gap-1.5">
                             <Mono className="text-xs font-medium">{k.provider}</Mono>
                             {isCustom && <Badge variant="info">{t("ai.customBadge")}</Badge>}
+                            {(k.key_count ?? 0) > 1 && (
+                              <Badge variant="success" className="tabular-nums">
+                                {t("ai.keyPoolCount", { count: k.key_count })}
+                              </Badge>
+                            )}
                             {k.alias !== "default" && <Badge variant="neutral">{k.alias}</Badge>}
                           </div>
                           {k.display_name && <span className="text-xs text-kumo-subtle">{k.display_name}</span>}
@@ -963,7 +975,7 @@ function ProviderKeyDialog({
   const [discovering, setDiscovering] = useState(false);
   const [alias, setAlias] = useState(initial?.alias ?? "default");
   const [baseUrl, setBaseUrl] = useState(initial?.base_url ?? "");
-  const [secret, setSecret] = useState("");
+  const [keyRows, setKeyRows] = useState<KeyPoolDraftRow[]>(() => initKeyPoolDraft(initial?.api_keys));
   const [headersText, setHeadersText] = useState(
     initial && Object.keys(initial.extra_headers ?? {}).length > 0
       ? JSON.stringify(initial.extra_headers, null, 2)
@@ -990,6 +1002,8 @@ function ProviderKeyDialog({
     }
   })();
 
+  const keyPoolPayload = buildKeyPoolPayload(keyRows);
+
   const save = useChange(
     () =>
       call(`/ai-gateway/gateways/${encodeURIComponent(gwId)}/provider-keys`, {
@@ -1001,7 +1015,7 @@ function ProviderKeyDialog({
           api_protocol: apiProtocol,
           models,
           base_url: baseUrl.trim() || null,
-          secret: secret.trim() ? secret.trim() : null,
+          api_keys: keyPoolPayload,
           extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
           enabled,
         },
@@ -1021,7 +1035,7 @@ function ProviderKeyDialog({
             alias: alias.trim() || "default",
             base_url: baseUrl.trim() || null,
             api_protocol: apiProtocol,
-            secret: secret.trim() ? secret.trim() : null,
+            secret: firstEnteredSecret(keyRows),
             extra_headers: parsedHeaders.ok ? parsedHeaders.value : {},
           },
         },
@@ -1037,7 +1051,8 @@ function ProviderKeyDialog({
   };
 
   const missingCustomFields = mode === "custom" && (!normalizedSlug || !baseUrl.trim());
-  const missingBuiltinSecret = mode === "builtin" && !initial && !secret.trim();
+  const missingBuiltinSecret =
+    mode === "builtin" && !keyPoolPayload.some((k) => k.enabled);
   const selectedBuiltin = BUILTIN_PROVIDERS.find((p) => p.id === builtinProvider);
   const canDiscover = mode === "custom" ? Boolean(baseUrl.trim()) : true;
 
@@ -1163,14 +1178,7 @@ function ProviderKeyDialog({
           />
         </div>
 
-        <Input
-          label={mode === "custom" ? t("ai.apiKeyOptional") : t("ai.apiKeySecret")}
-          type="password"
-          placeholder={initial ? t("obs.keepSecret") : t("ai.apiKeyPlaceholder")}
-          value={secret}
-          onChange={(e) => setSecret(e.target.value)}
-          required={mode === "builtin" && !initial}
-        />
+        <AiKeyPoolEditor rows={keyRows} onChange={setKeyRows} optional={mode === "custom"} />
 
         <AiModelListEditor
           models={models}

@@ -686,6 +686,13 @@ export type AiGateway = {
   updated_at: string;
 };
 
+export type ApiKeySlotSummary = {
+  id: string;
+  label: string;
+  masked: string;
+  enabled: boolean;
+};
+
 export type AiProviderKey = {
   id: string;
   account_id: string;
@@ -695,6 +702,8 @@ export type AiProviderKey = {
   display_name?: string | null;
   api_protocol: string;
   models: string[];
+  api_keys?: ApiKeySlotSummary[];
+  key_count?: number;
   base_url: string | null;
   extra_headers: Record<string, string>;
   enabled: boolean;
@@ -708,6 +717,8 @@ export type AiPlatformProvider = {
   display_name: string;
   api_protocol: string;
   models: string[];
+  api_keys?: ApiKeySlotSummary[];
+  key_count?: number;
   base_url: string;
   allow_private_network: boolean;
   has_secret: boolean;

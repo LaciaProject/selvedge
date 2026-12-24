@@ -1762,6 +1762,11 @@
     "addModel": "添加模型",
     "modelIdPlaceholder": "输入模型 ID（如 gpt-4o-mini、claude-sonnet-4-5）",
     "modelsFetched": "已获取 {{count}} 个可用模型",
-    "advancedOptions": "高级选项（别名、自定义请求头、启用状态）"
+    "advancedOptions": "高级选项（别名、自定义请求头、启用状态）",
+    "addApiKey": "添加 API 密钥",
+    "keyPoolActiveHint": "{{count}} 把密钥 · 自动轮询与故障转移",
+    "keyPoolCount": "{{count}} 把密钥",
+    "keyLabelPlaceholder": "备注名",
+    "keyKeepMasked": "{{masked}}（留空保留）"
   }
 }

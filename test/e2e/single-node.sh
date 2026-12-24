@@ -14,7 +14,7 @@ PORT_BASE=${PORT_BASE:-28700}
 API_PORT=$((PORT_BASE + 87)) GATEWAY_PORT=$((PORT_BASE + 80))
 
 export SELVEDGE_BLOB_URL="file://$WORK/blobs"
-export SELVEDGE_MASTER_KEY=$(openssl rand -hex 32)
+export SELVEDGE_MASTER_KEY="${SELVEDGE_MASTER_KEY:-$(openssl rand -hex 32)}"
 export SELVEDGE_INTERNAL_TOKEN=$(openssl rand -hex 16)
 export SELVEDGE_ADMIN_TOKEN=admin-$(openssl rand -hex 8)
 export SELVEDGE_WORKERS_DEV_ZONE=workers.test

@@ -1384,7 +1384,7 @@
   "obs": {
     "title": "Observability",
     "description": "Query persisted Workers Logs, inspect distributed W3C Traces, track grouped Issues, export via OTLP/Logpush, and configure Webhook alerts.",
-    "retentionBadge": "7d Logs & Traces",
+    "retentionBadge": "7-day retention",
     "tabs": {
       "query": "Query Builder",
       "traces": "Traces",
@@ -1554,7 +1554,18 @@
     "observed": "Observed / Threshold",
     "failed": "Failed",
     "deliveryError": "Delivery error",
-    "deliveryPayload": "Raw delivery record"
+    "deliveryPayload": "Raw delivery record",
+    "allStatuses": "All statuses",
+    "kpi": {
+      "invocations24h": "Invocations (24h)",
+      "errorsHint": "{{count}} with errors",
+      "openIssues": "Open issues",
+      "issuesHint": "Auto-clustered exceptions",
+      "exports": "Telemetry exports",
+      "exportsHint": "{{otlp}} OTLP · {{logpush}} Logpush",
+      "alerts": "Alert rules",
+      "alertsHint": "{{active}} active"
+    }
   },
   "bulk": {
     "selected": "{{count}} selected",
@@ -1576,10 +1587,10 @@
     "authRequired": "Require authentication token",
     "collectLogs": "Collect request logs",
     "cacheEnabled": "Enable response cache",
-    "cacheTtl": "Default cache TTL (seconds)",
+    "cacheTtl": "Cache TTL (sec)",
     "byokOnly": "BYOK only (disable Platform Wholesale)",
-    "rpmLimit": "Rate limit (RPM, 0 = unlimited)",
-    "tpmLimit": "Token rate limit (TPM, 0 = unlimited)",
+    "rpmLimit": "RPM limit (0 = off)",
+    "tpmLimit": "TPM limit (0 = off)",
     "tabs": {
       "overview": "Overview",
       "keys": "Provider keys (BYOK)",
@@ -1695,6 +1706,22 @@
       "topupDeltaUsd": "Top-up / adjustment delta (USD)",
       "note": "Ledger note",
       "creditsSaved": "Account credits updated"
+    },
+    "endpointPath": "Endpoint",
+    "cacheStatus": "Cache",
+    "latency": "Latency",
+    "flags": {
+      "auth": "Auth required",
+      "public": "Open access",
+      "byokOnly": "BYOK only",
+      "wholesale": "BYOK + Wholesale",
+      "cache": "Cache",
+      "logs": "Logging",
+      "guardrails": "Guardrails"
+    },
+    "kpiHints": {
+      "window24h": "Last 24 hours",
+      "streamingTtft": "Mean time to first token"
     }
   }
 }

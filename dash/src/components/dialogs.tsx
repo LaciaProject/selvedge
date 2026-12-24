@@ -65,14 +65,14 @@ export function FormDialog(props: {
   return (
     <Dialog.Root open={props.open} onOpenChange={openChange}>
       <Dialog size={props.size ?? "lg"} className="p-0">
-        <form onSubmit={submit}>
+        <form onSubmit={submit} className="flex max-h-[calc(100svh-4rem)] flex-col">
           <DialogHeader title={props.title} busy={busy} />
-          <div className="flex flex-col gap-4 p-6">
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-6">
             {error && <Banner variant="error" icon={<WarningCircleIcon weight="fill" />} description={error} />}
-            {props.description && <p className="text-kumo-subtle">{props.description}</p>}
+            {props.description && <p className="text-sm text-kumo-subtle">{props.description}</p>}
             {props.children}
           </div>
-          <div className="flex justify-end gap-3 border-t border-kumo-line px-6 py-4">
+          <div className="flex shrink-0 justify-end gap-3 border-t border-kumo-line px-6 py-4">
             <Dialog.Close
               render={(p) => (
                 <Button {...p} variant="secondary" disabled={busy}>

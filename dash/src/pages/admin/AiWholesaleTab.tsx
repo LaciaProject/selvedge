@@ -257,12 +257,16 @@ function PlatformProviderDialog({ onClose }: { onClose: () => void }) {
       }}
     >
       <div className="flex flex-col gap-3">
-        <Input label={t("ai.provider")} value={provider} onChange={(e) => setProvider(e.target.value)} required />
-        <Input label={t("common.name")} value={displayName} onChange={(e) => setDisplayName(e.target.value)} required />
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Input label={t("ai.provider")} value={provider} onChange={(e) => setProvider(e.target.value)} required />
+          <Input label={t("common.name")} value={displayName} onChange={(e) => setDisplayName(e.target.value)} required />
+        </div>
         <Input label={t("ai.baseUrl")} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} required />
         <Input label={t("ai.apiKeySecret")} type="password" value={secret} onChange={(e) => setSecret(e.target.value)} />
-        <Switch label={t("ai.admin.allowPrivateNet")} checked={allowPrivate} onCheckedChange={setAllowPrivate} />
-        <Switch label={t("ai.admin.defaultAllowed")} checked={defaultAllowed} onCheckedChange={setDefaultAllowed} />
+        <div className="flex flex-col gap-2.5 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3">
+          <Switch label={t("ai.admin.allowPrivateNet")} checked={allowPrivate} onCheckedChange={setAllowPrivate} />
+          <Switch label={t("ai.admin.defaultAllowed")} checked={defaultAllowed} onCheckedChange={setDefaultAllowed} />
+        </div>
       </div>
     </FormDialog>
   );
@@ -304,10 +308,14 @@ function PriceDialog({ onClose }: { onClose: () => void }) {
       }}
     >
       <div className="flex flex-col gap-3">
-        <Input label={t("ai.provider")} value={provider} onChange={(e) => setProvider(e.target.value)} required />
-        <Input label={t("ai.model")} value={model} onChange={(e) => setModel(e.target.value)} required />
-        <Input label={t("ai.admin.input1m")} type="number" step="0.01" value={inUsd} onChange={(e) => setInUsd(e.target.value)} />
-        <Input label={t("ai.admin.output1m")} type="number" step="0.01" value={outUsd} onChange={(e) => setOutUsd(e.target.value)} />
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Input label={t("ai.provider")} value={provider} onChange={(e) => setProvider(e.target.value)} required />
+          <Input label={t("ai.model")} value={model} onChange={(e) => setModel(e.target.value)} required />
+        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Input label={t("ai.admin.input1m")} type="number" step="0.01" value={inUsd} onChange={(e) => setInUsd(e.target.value)} />
+          <Input label={t("ai.admin.output1m")} type="number" step="0.01" value={outUsd} onChange={(e) => setOutUsd(e.target.value)} />
+        </div>
       </div>
     </FormDialog>
   );
@@ -364,6 +372,7 @@ function CreditsDialog({
       <div className="flex flex-col gap-3">
         <Select
           label={t("ai.admin.billingMode")}
+          className="w-full"
           value={mode}
           onValueChange={(v) => v && setMode(String(v) as "unlimited" | "prepaid" | "monthly_budget")}
           items={modeItems}
@@ -374,8 +383,10 @@ function CreditsDialog({
             </Select.Option>
           ))}
         </Select>
-        <Input label={t("ai.admin.monthlyLimitUsd")} type="number" step="0.01" value={limitUsd} onChange={(e) => setLimitUsd(e.target.value)} />
-        <Input label={t("ai.admin.topupDeltaUsd")} type="number" step="0.01" value={topupUsd} onChange={(e) => setTopupUsd(e.target.value)} />
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Input label={t("ai.admin.monthlyLimitUsd")} type="number" step="0.01" value={limitUsd} onChange={(e) => setLimitUsd(e.target.value)} />
+          <Input label={t("ai.admin.topupDeltaUsd")} type="number" step="0.01" value={topupUsd} onChange={(e) => setTopupUsd(e.target.value)} />
+        </div>
         <Input label={t("ai.admin.note")} value={note} onChange={(e) => setNote(e.target.value)} />
       </div>
     </FormDialog>

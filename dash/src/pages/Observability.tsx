@@ -16,6 +16,7 @@ import {
   TrashIcon,
   WebhooksLogoIcon,
 } from "@phosphor-icons/react";
+import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -34,6 +35,7 @@ import type {
   LogpushJob,
   ObservabilityDestination,
   Script,
+  TelemetryQueryResult,
   WorkerIssue,
 } from "../lib/types";
 import { DestinationsTab, IssuesTab, QueryBuilderTab, TracesTab } from "./WorkersObservabilityTabs";
@@ -50,10 +52,27 @@ const METRICS = [
 
 export function Observability() {
   const { t } = useTranslation();
+  const { account, call } = useAccountApi();
   const navigate = useNavigate();
   const search = useSearch({ strict: false }) as { tab?: string; trace?: string };
   const currentTab = search.tab ?? "query";
 
+  const summary24h = useQuery<TelemetryQueryResult>({
+    queryKey: [account, "obs-summary-24h"],
+    queryFn: () => {
+      const now = Date.now();
+      return call<TelemetryQueryResult>("/workers/observability/telemetry/query", {
+        method: "POST",
+        json: {
+          from_ms: now - 24 * 3600_000,
+          to_ms: now + 60_000,
+          view: "calculations",
+          group_by: "outcome",
+          limit: 10,
+        },
+      });
+    },
+  });
   const issues = useAccountQuery<WorkerIssue[]>(["obs-issues", "open"], "/workers/observability/issues?status=open&limit=100");
   const dests = useAccountQuery<ObservabilityDestination[]>(["obs-destinations"], "/workers/observability/destinations");
   const jobs = useAccountQuery<LogpushJob[]>(["logpush-jobs"], "/logpush/jobs");
@@ -62,33 +81,47 @@ export function Observability() {
   const jumpTab = (tab: string, trace?: string) =>
     navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, tab, trace }), replace: true });
 
+  const invocations24h = summary24h.data
+    ? summary24h.data.calculations.reduce((sum, c) => sum + c.count, 0)
+    : undefined;
+  const errors24h = summary24h.data
+    ? summary24h.data.calculations.reduce((sum, c) => sum + c.errors, 0)
+    : 0;
+  const otlpCount = dests.data?.length ?? 0;
+  const logpushCount = jobs.data?.length ?? 0;
+  const activeRules = (rules.data ?? []).filter((r) => r.enabled).length;
+
   return (
     <Page title={t("obs.title")} description={t("obs.description")}>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
-          label={t("obs.tabs.query")}
-          value={t("obs.retentionBadge")}
+          label={t("obs.kpi.invocations24h")}
+          value={invocations24h !== undefined ? invocations24h.toLocaleString() : "—"}
+          hint={errors24h > 0 ? t("obs.kpi.errorsHint", { count: errors24h }) : t("obs.retentionBadge")}
           icon={<MagnifyingGlassIcon size={16} />}
-          active={currentTab === "query"}
+          active={currentTab === "query" || currentTab === "traces"}
           onClick={() => jumpTab("query")}
         />
         <KpiCard
-          label={t("obs.tabs.issues")}
+          label={t("obs.kpi.openIssues")}
           value={issues.data?.length ?? "—"}
+          hint={t("obs.kpi.issuesHint")}
           icon={<BugIcon size={16} />}
           active={currentTab === "issues"}
           onClick={() => jumpTab("issues")}
         />
         <KpiCard
-          label={t("obs.tabs.destinations")}
-          value={(dests.data?.length ?? 0) + (jobs.data?.length ?? 0)}
+          label={t("obs.kpi.exports")}
+          value={otlpCount + logpushCount}
+          hint={t("obs.kpi.exportsHint", { otlp: otlpCount, logpush: logpushCount })}
           icon={<GitBranchIcon size={16} />}
           active={currentTab === "destinations" || currentTab === "logpush"}
           onClick={() => jumpTab("destinations")}
         />
         <KpiCard
-          label={t("obs.tabs.alerts")}
+          label={t("obs.kpi.alerts")}
           value={rules.data?.length ?? "—"}
+          hint={t("obs.kpi.alertsHint", { active: activeRules })}
           icon={<BellRingingIcon size={16} />}
           active={currentTab === "alerts" || currentTab === "webhooks"}
           onClick={() => jumpTab("alerts")}

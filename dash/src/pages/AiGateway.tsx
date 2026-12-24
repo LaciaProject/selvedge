@@ -24,7 +24,7 @@ import { useTranslation } from "react-i18next";
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
 import { Drawer } from "../components/Drawer";
 import { UrlTabs } from "../components/TabbedPage";
-import { Async, CopyChip, EmptyState, Facts, KpiCard, Mono, Page, Section, Time } from "../components/ui";
+import { Async, CopyChip, EmptyState, Facts, KpiCard, Mono, Page, SearchField, Section, Time } from "../components/ui";
 import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import type {
   AiAccountCredits,
@@ -85,13 +85,15 @@ export function AiGatewayPage() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<AiGateway>();
   const [deleting, setDeleting] = useState<AiGateway>();
-  const { call } = useAccountApi();
+  const { account, call } = useAccountApi();
 
   const list = gateways.data ?? [];
   const activeGw = list.find((g) => g.id === search.gw) ?? list[0];
 
   const selectGw = (id: string) =>
     navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, gw: id }), replace: true });
+  const jumpTab = (tab: string) =>
+    navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, tab }), replace: true });
 
   const remove = useChange((id: string) => call(`/ai-gateway/gateways/${encodeURIComponent(id)}`, { method: "DELETE" }), {
     done: t("ai.gatewayDeleted"),
@@ -156,7 +158,13 @@ export function AiGatewayPage() {
         {() =>
           activeGw ? (
             <div className="flex flex-col gap-5">
-              <GatewaySummaryStrip gw={activeGw} credits={credits} />
+              <GatewayQuickBar account={account} gw={activeGw} />
+              <GatewaySummaryStrip
+                gw={activeGw}
+                credits={credits}
+                activeTab={search.tab ?? "overview"}
+                onJumpTab={jumpTab}
+              />
               <UrlTabs
                 current={search.tab}
                 tabs={[
@@ -187,7 +195,42 @@ export function AiGatewayPage() {
   );
 }
 
-function GatewaySummaryStrip({ gw, credits }: { gw: AiGateway; credits?: AiAccountCredits }) {
+function GatewayQuickBar({ account, gw }: { account: string; gw: AiGateway }) {
+  const { t } = useTranslation();
+  const guardrailsOn = Boolean((gw.guardrails_json as { enabled?: boolean } | null)?.enabled);
+  const compatPath = `/v1/${account}/${gw.id}/compat/chat/completions`;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-kumo-line bg-kumo-base px-4 py-2.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <span className="text-xs font-medium text-kumo-subtle">{t("ai.endpointPath")}</span>
+        <CopyChip value={compatPath} label={compatPath} />
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge variant={gw.auth_required ? "info" : "neutral"}>
+          {gw.auth_required ? t("ai.flags.auth") : t("ai.flags.public")}
+        </Badge>
+        <Badge variant={gw.byok_only ? "warning" : "neutral"}>
+          {gw.byok_only ? t("ai.flags.byokOnly") : t("ai.flags.wholesale")}
+        </Badge>
+        {gw.cache_enabled && <Badge variant="success">{`${t("ai.flags.cache")} ${gw.cache_ttl_secs}s`}</Badge>}
+        {gw.collect_logs && <Badge variant="neutral">{t("ai.flags.logs")}</Badge>}
+        {guardrailsOn && <Badge variant="info">{t("ai.flags.guardrails")}</Badge>}
+      </div>
+    </div>
+  );
+}
+
+function GatewaySummaryStrip({
+  gw,
+  credits,
+  activeTab,
+  onJumpTab,
+}: {
+  gw: AiGateway;
+  credits?: AiAccountCredits;
+  activeTab: string;
+  onJumpTab: (tab: string) => void;
+}) {
   const { t } = useTranslation();
   const report = useAccountQuery<AiAnalyticsReport>(
     ["ai-analytics", gw.id, 24],
@@ -201,19 +244,53 @@ function GatewaySummaryStrip({ gw, credits }: { gw: AiGateway; credits?: AiAccou
       ? t("ai.billingModes.unlimited")
       : credits.billing_mode === "prepaid"
         ? fmtUsd(credits.balance_micros)
-        : `${fmtUsd(credits.month_spent_micros)} / ${fmtUsd(credits.monthly_limit_micros)}`;
+        : fmtUsd(Math.max(0, credits.monthly_limit_micros - credits.month_spent_micros));
+  const creditHint = !credits
+    ? undefined
+    : credits.billing_mode === "monthly_budget"
+      ? `${fmtUsd(credits.month_spent_micros)} / ${fmtUsd(credits.monthly_limit_micros)}`
+      : t(`ai.billingModes.${credits.billing_mode}`);
 
   return (
-    <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-      <KpiCard label={t("ai.kpi.requests")} value={r?.total_requests ?? "—"} icon={<ChartBarIcon size={16} />} />
-      <KpiCard label={t("ai.kpi.cacheHit")} value={hitRate} icon={<ArrowsClockwiseIcon size={16} />} />
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      <KpiCard
+        label={t("ai.kpi.requests")}
+        value={r ? r.total_requests.toLocaleString() : "—"}
+        hint={t("ai.kpiHints.window24h")}
+        icon={<ChartBarIcon size={16} />}
+        active={activeTab === "overview"}
+        onClick={() => onJumpTab("overview")}
+      />
+      <KpiCard
+        label={t("ai.kpi.cacheHit")}
+        value={hitRate}
+        hint={r ? `${r.cached_requests.toLocaleString()} / ${r.total_requests.toLocaleString()}` : undefined}
+        icon={<ArrowsClockwiseIcon size={16} />}
+        active={activeTab === "logs"}
+        onClick={() => onJumpTab("logs")}
+      />
       <KpiCard
         label={t("ai.kpi.avgTtft")}
         value={r ? `${Math.round(r.avg_ttft_ms)} ms` : "—"}
+        hint={t("ai.kpiHints.streamingTtft")}
         icon={<ListBulletsIcon size={16} />}
+        onClick={() => onJumpTab("logs")}
       />
-      <KpiCard label={t("ai.kpi.cost24h")} value={r ? fmtUsd(r.total_cost_micros) : "—"} icon={<KeyIcon size={16} />} />
-      <KpiCard label={t("ai.kpi.wholesaleCredits")} value={creditText} icon={<ShieldCheckIcon size={16} />} />
+      <KpiCard
+        label={t("ai.kpi.cost24h")}
+        value={r ? fmtUsd(r.total_cost_micros) : "—"}
+        hint={t("ai.kpiHints.window24h")}
+        icon={<KeyIcon size={16} />}
+        onClick={() => onJumpTab("overview")}
+      />
+      <KpiCard
+        label={t("ai.kpi.wholesaleCredits")}
+        value={creditText}
+        hint={creditHint}
+        icon={<ShieldCheckIcon size={16} />}
+        active={activeTab === "keys"}
+        onClick={() => onJumpTab("keys")}
+      />
     </div>
   );
 }
@@ -232,18 +309,26 @@ function AnalyticsTab({ gw }: { gw: AiGateway }) {
         title={t("ai.analyticsTitle")}
         description={t("ai.analyticsHelp")}
         actions={
-          <Select
+          <div
+            role="group"
             aria-label={t("obs.timeframe")}
-            value={hours}
-            onValueChange={(v) => v && setHours(String(v))}
-            items={{ "6": "6h", "24": "24h", "168": "7d", "720": "30d" }}
+            className="inline-flex items-center rounded-lg border border-kumo-line bg-kumo-canvas p-0.5"
           >
             {(["6", "24", "168", "720"] as const).map((h) => (
-              <Select.Option key={h} value={h}>
+              <button
+                key={h}
+                type="button"
+                onClick={() => setHours(h)}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  hours === h
+                    ? "bg-kumo-base text-kumo-default shadow-xs"
+                    : "text-kumo-subtle hover:text-kumo-default"
+                }`}
+              >
                 {h === "168" ? "7d" : h === "720" ? "30d" : `${h}h`}
-              </Select.Option>
+              </button>
             ))}
-          </Select>
+          </div>
         }
       >
         <Async query={report}>
@@ -263,34 +348,54 @@ function AnalyticsTab({ gw }: { gw: AiGateway }) {
 
 function BreakdownCard({ title, items }: { title: string; items: AiAnalyticsReport["by_model"] }) {
   const { t } = useTranslation();
+  const maxReqs = Math.max(1, ...items.map((i) => i.requests));
   return (
-    <div className="rounded-lg border border-kumo-hairline p-4">
-      <h3 className="mb-3 text-sm font-medium">{title}</h3>
+    <div className="overflow-hidden rounded-lg border border-kumo-hairline bg-kumo-base">
+      <div className="border-b border-kumo-hairline bg-kumo-canvas px-4 py-2.5">
+        <h3 className="text-sm font-medium text-kumo-default">{title}</h3>
+      </div>
       {items.length === 0 ? (
-        <p className="text-xs text-kumo-subtle">{t("ai.noDataYet")}</p>
+        <div className="flex flex-col items-center justify-center gap-1.5 px-4 py-8 text-center">
+          <ChartBarIcon size={22} className="text-kumo-subtle/60" />
+          <p className="text-xs text-kumo-subtle">{t("ai.noDataYet")}</p>
+        </div>
       ) : (
-        <Table>
-          <Table.Header>
-            <Table.Row>
-              <Table.Head>{t("common.name")}</Table.Head>
-              <Table.Head>{t("ai.kpi.requests")}</Table.Head>
-              <Table.Head>{t("ai.tokens")}</Table.Head>
-              <Table.Head>{t("ai.cost")}</Table.Head>
-            </Table.Row>
-          </Table.Header>
-          <Table.Body>
-            {items.map((it) => (
-              <Table.Row key={it.key}>
-                <Table.Cell>
-                  <Mono className="text-xs">{it.key}</Mono>
-                </Table.Cell>
-                <Table.Cell className="font-mono text-xs">{it.requests}</Table.Cell>
-                <Table.Cell className="font-mono text-xs">{it.input_tokens + it.output_tokens}</Table.Cell>
-                <Table.Cell className="font-mono text-xs">{fmtUsd(it.cost_micros)}</Table.Cell>
+        <div className="overflow-x-auto">
+          <Table>
+            <Table.Header>
+              <Table.Row>
+                <Table.Head>{t("common.name")}</Table.Head>
+                <Table.Head>{t("ai.kpi.requests")}</Table.Head>
+                <Table.Head>{t("ai.tokens")}</Table.Head>
+                <Table.Head>{t("ai.cost")}</Table.Head>
               </Table.Row>
-            ))}
-          </Table.Body>
-        </Table>
+            </Table.Header>
+            <Table.Body>
+              {items.map((it) => (
+                <Table.Row key={it.key}>
+                  <Table.Cell>
+                    <Mono className="text-xs">{it.key}</Mono>
+                  </Table.Cell>
+                  <Table.Cell>
+                    <div className="flex items-center gap-2">
+                      <span className="w-10 font-mono text-xs tabular-nums">{it.requests}</span>
+                      <div className="h-1.5 w-16 overflow-hidden rounded-full bg-kumo-tint">
+                        <div
+                          className="h-full rounded-full bg-kumo-brand"
+                          style={{ width: `${Math.max(6, Math.round((it.requests / maxReqs) * 100))}%` }}
+                        />
+                      </div>
+                    </div>
+                  </Table.Cell>
+                  <Table.Cell className="font-mono text-xs tabular-nums">
+                    {(it.input_tokens + it.output_tokens).toLocaleString()}
+                  </Table.Cell>
+                  <Table.Cell className="font-mono text-xs tabular-nums">{fmtUsd(it.cost_micros)}</Table.Cell>
+                </Table.Row>
+              ))}
+            </Table.Body>
+          </Table>
+        </div>
       )}
     </div>
   );
@@ -676,27 +781,45 @@ function GuardrailsTab({ gw }: { gw: AiGateway }) {
         </Button>
       }
     >
-      <div className="flex flex-col gap-4">
-        <div className="flex flex-wrap gap-6">
+      <div className="flex flex-col gap-5">
+        <div className="flex flex-wrap gap-6 rounded-lg border border-kumo-hairline bg-kumo-canvas p-4">
           <Switch label={t("ai.enableGuardrails")} checked={enabled} onCheckedChange={setEnabled} />
           <Switch label={t("ai.checkResponse")} checked={checkResp} onCheckedChange={setCheckResp} />
         </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <Select label={t("ai.catSecrets")} value={secretsPolicy} onValueChange={(v) => v && setSecretsPolicy(String(v))} items={policyItems}>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <Select
+            label={t("ai.catSecrets")}
+            className="w-full"
+            value={secretsPolicy}
+            onValueChange={(v) => v && setSecretsPolicy(String(v))}
+            items={policyItems}
+          >
             {(["ignore", "flag", "block", "redact"] as const).map((p) => (
               <Select.Option key={p} value={p}>
                 {policyItems[p]}
               </Select.Option>
             ))}
           </Select>
-          <Select label={t("ai.catPii")} value={piiPolicy} onValueChange={(v) => v && setPiiPolicy(String(v))} items={policyItems}>
+          <Select
+            label={t("ai.catPii")}
+            className="w-full"
+            value={piiPolicy}
+            onValueChange={(v) => v && setPiiPolicy(String(v))}
+            items={policyItems}
+          >
             {(["ignore", "flag", "block", "redact"] as const).map((p) => (
               <Select.Option key={p} value={p}>
                 {policyItems[p]}
               </Select.Option>
             ))}
           </Select>
-          <Select label={t("ai.catKeywords")} value={kwPolicy} onValueChange={(v) => v && setKwPolicy(String(v))} items={policyItems}>
+          <Select
+            label={t("ai.catKeywords")}
+            className="w-full"
+            value={kwPolicy}
+            onValueChange={(v) => v && setKwPolicy(String(v))}
+            items={policyItems}
+          >
             {(["ignore", "flag", "block", "redact"] as const).map((p) => (
               <Select.Option key={p} value={p}>
                 {policyItems[p]}
@@ -704,18 +827,20 @@ function GuardrailsTab({ gw }: { gw: AiGateway }) {
             ))}
           </Select>
         </div>
-        <Input
-          label={t("ai.customKeywords")}
-          placeholder="secret-project, confidential-term"
-          value={keywords}
-          onChange={(e) => setKeywords(e.target.value)}
-        />
-        <Input
-          label={t("ai.moderationUrl")}
-          placeholder="https://api.openai.com/v1/moderations"
-          value={moderationUrl}
-          onChange={(e) => setModerationUrl(e.target.value)}
-        />
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Input
+            label={t("ai.customKeywords")}
+            placeholder="secret-project, confidential-term"
+            value={keywords}
+            onChange={(e) => setKeywords(e.target.value)}
+          />
+          <Input
+            label={t("ai.moderationUrl")}
+            placeholder="https://api.openai.com/v1/moderations"
+            value={moderationUrl}
+            onChange={(e) => setModerationUrl(e.target.value)}
+          />
+        </div>
       </div>
     </Section>
   );
@@ -763,13 +888,6 @@ function AiLogsTab({ gw }: { gw: AiGateway }) {
       count={logs.data?.length}
       actions={
         <div className="flex items-center gap-2">
-          <Input
-            aria-label={t("logs.search")}
-            placeholder={t("ai.searchLogs")}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-56"
-          />
           <Button size="sm" variant="secondary" onClick={() => setDsDialog(true)}>
             {t("ai.saveDataset")}
           </Button>
@@ -778,22 +896,38 @@ function AiLogsTab({ gw }: { gw: AiGateway }) {
           </Button>
         </div>
       }
+      toolbar={
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          <SearchField
+            value={search}
+            onChange={setSearch}
+            placeholder={t("ai.searchLogs")}
+            className="min-w-52 max-w-md flex-1"
+          />
+          {datasets.data && datasets.data.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-kumo-subtle">{t("ai.datasets")}:</span>
+              {datasets.data.map((d) => (
+                <Badge key={d.id} variant="neutral">
+                  {d.name}
+                </Badge>
+              ))}
+            </div>
+          )}
+        </div>
+      }
       flush
     >
-      {datasets.data && datasets.data.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 border-b border-kumo-hairline px-4 py-2 text-xs">
-          <span className="text-kumo-subtle">{t("ai.datasets")}:</span>
-          {datasets.data.map((d) => (
-            <Badge key={d.id} variant="neutral">
-              {d.name}
-            </Badge>
-          ))}
-        </div>
-      )}
       <Async
         query={logs}
         empty={(list) => list.length === 0}
-        emptyState={<EmptyState title={t("ai.noLogs")} description={t("ai.noLogsHelp")} />}
+        emptyState={
+          <EmptyState
+            icon={<ListBulletsIcon size={32} />}
+            title={t("ai.noLogs")}
+            description={t("ai.noLogsHelp")}
+          />
+        }
       >
         {(list) => (
           <Table>
@@ -803,19 +937,21 @@ function AiLogsTab({ gw }: { gw: AiGateway }) {
                 <Table.Head>{t("ai.provider")}</Table.Head>
                 <Table.Head>{t("ai.model")}</Table.Head>
                 <Table.Head>{t("ai.tier")}</Table.Head>
+                <Table.Head>{t("ai.cacheStatus")}</Table.Head>
                 <Table.Head>{t("ai.tokens")}</Table.Head>
                 <Table.Head>{t("ai.cost")}</Table.Head>
+                <Table.Head>{t("ai.latency")}</Table.Head>
                 <Table.Head>{t("common.status")}</Table.Head>
               </Table.Row>
             </Table.Header>
             <Table.Body>
               {list.map((l) => (
-                <Table.Row key={l.id} className="cursor-pointer hover:bg-kumo-tint" onClick={() => setSelected(l)}>
+                <Table.Row key={l.id} className="cursor-pointer" onClick={() => setSelected(l)}>
                   <Table.Cell className="whitespace-nowrap text-xs">
                     <Time value={l.occurred_at} />
                   </Table.Cell>
                   <Table.Cell>
-                    <Mono className="text-xs">{l.provider}</Mono>
+                    <Mono className="text-xs font-medium">{l.provider}</Mono>
                   </Table.Cell>
                   <Table.Cell>
                     <Mono className="text-xs">{l.model ?? "—"}</Mono>
@@ -823,8 +959,12 @@ function AiLogsTab({ gw }: { gw: AiGateway }) {
                   <Table.Cell>
                     <Badge variant={l.credential_tier === "wholesale" ? "info" : "neutral"}>{l.credential_tier}</Badge>
                   </Table.Cell>
-                  <Table.Cell className="font-mono text-xs">{`${l.input_tokens}/${l.output_tokens}`}</Table.Cell>
-                  <Table.Cell className="font-mono text-xs">{fmtUsd(l.cost_micros)}</Table.Cell>
+                  <Table.Cell>
+                    <Badge variant={l.cached ? "success" : "neutral"}>{l.cached ? "HIT" : "MISS"}</Badge>
+                  </Table.Cell>
+                  <Table.Cell className="font-mono text-xs tabular-nums">{`${l.input_tokens}/${l.output_tokens}`}</Table.Cell>
+                  <Table.Cell className="font-mono text-xs tabular-nums">{fmtUsd(l.cost_micros)}</Table.Cell>
+                  <Table.Cell className="whitespace-nowrap font-mono text-xs tabular-nums">{`${l.duration_ms} ms`}</Table.Cell>
                   <Table.Cell>
                     <Badge variant={l.status >= 400 ? "error" : "success"}>{l.status}</Badge>
                   </Table.Cell>
@@ -964,16 +1104,18 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
         await save.mutateAsync();
       }}
     >
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-4">
         <Input label={t("ai.gatewayId")} value={id} disabled={Boolean(initial)} onChange={(e) => setId(e.target.value)} required />
-        <Switch label={t("ai.authRequired")} checked={authReq} onCheckedChange={setAuthReq} />
-        <Switch label={t("ai.byokOnly")} checked={byokOnly} onCheckedChange={setByokOnly} />
-        <Switch label={t("ai.collectLogs")} checked={collectLogs} onCheckedChange={setCollectLogs} />
-        <Switch label={t("ai.cacheEnabled")} checked={cacheEnabled} onCheckedChange={setCacheEnabled} />
-        <div className="grid grid-cols-3 gap-2">
-          <Input label={t("ai.cacheTtl")} type="number" value={cacheTtl} onChange={(e) => setCacheTtl(e.target.value)} />
-          <Input label={t("ai.rpmLimit")} type="number" value={rpm} onChange={(e) => setRpm(e.target.value)} />
-          <Input label={t("ai.tpmLimit")} type="number" value={tpm} onChange={(e) => setTpm(e.target.value)} />
+        <div className="flex flex-col gap-3 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3.5">
+          <Switch label={t("ai.authRequired")} checked={authReq} onCheckedChange={setAuthReq} />
+          <Switch label={t("ai.byokOnly")} checked={byokOnly} onCheckedChange={setByokOnly} />
+          <Switch label={t("ai.collectLogs")} checked={collectLogs} onCheckedChange={setCollectLogs} />
+          <Switch label={t("ai.cacheEnabled")} checked={cacheEnabled} onCheckedChange={setCacheEnabled} />
+        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <Input label={t("ai.cacheTtl")} type="number" min={0} value={cacheTtl} onChange={(e) => setCacheTtl(e.target.value)} />
+          <Input label={t("ai.rpmLimit")} type="number" min={0} value={rpm} onChange={(e) => setRpm(e.target.value)} />
+          <Input label={t("ai.tpmLimit")} type="number" min={0} value={tpm} onChange={(e) => setTpm(e.target.value)} />
         </div>
       </div>
     </FormDialog>

@@ -127,7 +127,7 @@
     "tokenSession": "Token {{name}}",
     "workers": "Workers",
     "workflows": "Workflows",
-    "aiGateway": "AI 网关"
+    "aiGateway": "AI Gateway"
   },
   "theme": {
     "dark": "深色",
@@ -1147,7 +1147,7 @@
       "users": "用户",
       "zones": "Zone",
       "audit": "审计日志",
-      "aiWholesale": "AI 托管与计费"
+      "aiWholesale": "AI Gateway"
     },
     "accounts": "账号",
     "noAccounts": "没有账号",
@@ -1384,7 +1384,7 @@
   "obs": {
     "title": "可观测性",
     "description": "检索持久化 Workers Logs、查看分布式 W3C Traces 瀑布图、自动聚类异常 Issues、通过 OTLP/Logpush 外发遥测数据并配置 Webhook 告警。",
-    "retentionBadge": "7 天分区日志与追踪",
+    "retentionBadge": "7 天分区保留",
     "tabs": {
       "query": "日志查询",
       "traces": "分布式追踪",
@@ -1554,7 +1554,18 @@
     "observed": "观测值 / 阈值",
     "failed": "失败",
     "deliveryError": "投递错误信息",
-    "deliveryPayload": "原始投递记录"
+    "deliveryPayload": "原始投递记录",
+    "allStatuses": "全部状态码",
+    "kpi": {
+      "invocations24h": "24h 调用数",
+      "errorsHint": "{{count}} 次异常",
+      "openIssues": "未解决异常",
+      "issuesHint": "异常自动聚类",
+      "exports": "遥测导出",
+      "exportsHint": "{{otlp}} 个 OTLP · {{logpush}} 个 Logpush",
+      "alerts": "告警规则",
+      "alertsHint": "{{active}} 条已启用"
+    }
   },
   "bulk": {
     "selected": "已选 {{count}} 项",
@@ -1564,22 +1575,22 @@
     "selectRow": "选择第 {{index}} 行"
   },
   "ai": {
-    "title": "AI 网关",
-    "selectGateway": "网关",
-    "createGateway": "创建网关",
-    "editGateway": "编辑网关",
-    "gatewayId": "网关 ID",
-    "gatewaySaved": "AI 网关已保存",
-    "gatewayDeleted": "AI 网关已删除",
-    "noGateways": "暂无 AI 网关",
-    "noGatewaysHelp": "创建 AI 网关以代理、缓存、观测和动态路由大模型请求。",
+    "title": "AI Gateway",
+    "selectGateway": "Gateway",
+    "createGateway": "创建 Gateway",
+    "editGateway": "编辑 Gateway",
+    "gatewayId": "Gateway ID",
+    "gatewaySaved": "AI Gateway 已保存",
+    "gatewayDeleted": "AI Gateway 已删除",
+    "noGateways": "暂无 AI Gateway",
+    "noGatewaysHelp": "创建 AI Gateway 以统一代理、缓存、观测与动态路由大模型请求。",
     "authRequired": "强制鉴权令牌",
     "collectLogs": "采集请求日志",
     "cacheEnabled": "启用响应缓存",
-    "cacheTtl": "默认缓存 TTL（秒）",
+    "cacheTtl": "缓存 TTL (秒)",
     "byokOnly": "仅限 BYOK（禁用平台托管 Provider）",
-    "rpmLimit": "请求速率限制（RPM，0 = 不限）",
-    "tpmLimit": "Token 速率限制（TPM，0 = 不限）",
+    "rpmLimit": "RPM 限流 (0 不限)",
+    "tpmLimit": "TPM 限流 (0 不限)",
     "tabs": {
       "overview": "概览",
       "keys": "Provider 密钥 (BYOK)",
@@ -1595,12 +1606,12 @@
       "wholesaleCredits": "平台托管额度"
     },
     "analyticsTitle": "用量分析",
-    "analyticsHelp": "按供应商、模型、凭据层级及终端用户汇总请求量、Token 消耗与费用。",
+    "analyticsHelp": "按模型、供应商、凭据层级与终端用户统计请求量、Token 消耗与费用。",
     "byProvider": "按 Provider",
     "byModel": "按模型",
     "byTier": "按凭据层级",
     "userInsights": "终端用户洞察 (cf-aig-metadata.user)",
-    "noDataYet": "所选时间范围内暂无 AI 网关流量。",
+    "noDataYet": "所选时间范围内暂无流量数据。",
     "provider": "Provider",
     "model": "模型",
     "modelRef": "模型",
@@ -1649,11 +1660,11 @@
       "redact": "脱敏（掩码替换）",
       "block": "拦截（HTTP 400）"
     },
-    "logsTitle": "网关日志",
+    "logsTitle": "请求日志",
     "logsHelp": "查看请求/响应预览、Token 统计、费用，并记录反馈评分。",
     "searchLogs": "搜索模型、Provider 或预览内容…",
-    "noLogs": "暂无 AI 网关日志",
-    "noLogsHelp": "开启网关日志采集后，请求记录将显示在此处。",
+    "noLogs": "暂无 AI Gateway 日志",
+    "noLogsHelp": "开启日志采集后，经由此 Gateway 的请求记录将显示在这里。",
     "requestPreview": "请求预览",
     "responsePreview": "响应预览",
     "upvote": "点赞",
@@ -1695,6 +1706,22 @@
       "topupDeltaUsd": "充值 / 调账金额 (USD)",
       "note": "账本备注",
       "creditsSaved": "账户额度已更新"
+    },
+    "endpointPath": "兼容端点",
+    "cacheStatus": "缓存",
+    "latency": "耗时",
+    "flags": {
+      "auth": "已启用鉴权",
+      "public": "未启用鉴权",
+      "byokOnly": "仅限 BYOK",
+      "wholesale": "BYOK + 平台托管",
+      "cache": "缓存",
+      "logs": "日志采集",
+      "guardrails": "安全护栏"
+    },
+    "kpiHints": {
+      "window24h": "近 24 小时",
+      "streamingTtft": "流式平均首字延迟"
     }
   }
 }

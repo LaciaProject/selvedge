@@ -1,7 +1,6 @@
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Table } from "@cloudflare/kumo/components/table";
-import { Text } from "@cloudflare/kumo/components/text";
 import {
   ArrowsClockwiseIcon,
   ShieldCheckIcon,
@@ -274,17 +273,15 @@ function UserDetailDrawer({ user, onClose }: { user: AccessUserSummary; onClose:
       <div className="flex flex-col gap-5">
         <Facts
           items={[
-            { label: t("access.usersTab.idpCol"), value: user.idp_name || t("access.platformSso") },
-            {
-              label: t("access.usersTab.activeSessionsCol"),
-              value: (
-                <Badge variant={activeCount > 0 ? "success" : "neutral"} appearance="dot">
-                  {t("access.usersTab.sessionsCount", { count: activeCount })}
-                </Badge>
-              ),
-            },
-            { label: t("access.usersTab.devicesCol"), value: String(devices.length || user.device_count) },
-            { label: t("access.usersTab.lastIp"), value: user.last_ip ? <Mono>{user.last_ip}</Mono> : "—" },
+            [t("access.usersTab.idpCol"), user.idp_name || t("access.platformSso")],
+            [
+              t("access.usersTab.activeSessionsCol"),
+              <Badge key="active" variant={activeCount > 0 ? "success" : "neutral"} appearance="dot">
+                {t("access.usersTab.sessionsCount", { count: activeCount })}
+              </Badge>,
+            ],
+            [t("access.usersTab.devicesCol"), String(devices.length || user.device_count)],
+            [t("access.usersTab.lastIp"), user.last_ip ? <Mono key="ip">{user.last_ip}</Mono> : "—"],
           ]}
         />
 
@@ -409,9 +406,9 @@ function UserDetailDrawer({ user, onClose }: { user: AccessUserSummary; onClose:
                           <div className="flex flex-col gap-0.5">
                             <span className="font-medium text-kumo-default">{`${d.os} · ${d.browser}`}</span>
                             {d.ua && (
-                              <Text variant="secondary" size="xs" className="max-w-md truncate font-mono">
+                              <span className="max-w-md truncate font-mono text-xs text-kumo-subtle">
                                 {d.ua}
-                              </Text>
+                              </span>
                             )}
                           </div>
                         </Table.Cell>

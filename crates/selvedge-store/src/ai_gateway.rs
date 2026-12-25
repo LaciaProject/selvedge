@@ -589,6 +589,17 @@ pub struct AiAnalyticsReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiWholesaleUsageByModel {
+    pub provider: String,
+    pub model: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_micros: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiDataset {
     pub id: String,
     pub account_id: String,
@@ -2237,6 +2248,67 @@ impl Db {
             by_tier,
             by_user,
         })
+    }
+
+    /// Aggregates platform-billed (`credential_tier = 'wholesale'`) AI usage
+    /// across all gateways in an account (Cloudflare `workers-ai/usage` model).
+    pub async fn query_ai_wholesale_usage(
+        &self,
+        account_id: &str,
+        hours: i64,
+    ) -> Result<Vec<AiWholesaleUsageByModel>> {
+        let hours = hours.clamp(1, 720);
+        let since_bucket = Utc::now().timestamp() - hours * 3600;
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                "SELECT provider, model,
+                        SUM(requests)::int8, SUM(errors)::int8,
+                        SUM(input_tokens)::int8, SUM(output_tokens)::int8,
+                        SUM(cost_micros)::int8
+                 FROM ai_analytics_hourly
+                 WHERE account_id = $1 AND credential_tier = 'wholesale' AND hour_bucket >= $2
+                 GROUP BY provider, model
+                 ORDER BY SUM(cost_micros) DESC, SUM(requests) DESC
+                 LIMIT 100",
+                &[&account_id, &since_bucket],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AiWholesaleUsageByModel {
+                provider: r.get(0),
+                model: r.get(1),
+                requests: r.get(2),
+                errors: r.get(3),
+                input_tokens: r.get(4),
+                output_tokens: r.get(5),
+                cost_micros: r.get(6),
+            })
+            .collect())
+    }
+
+    /// Lists distinct provider slugs that have at least one enabled BYOK key
+    /// configured in `gateway_id` (or across all gateways of the account when
+    /// `gateway_id` is `None`).
+    pub async fn list_account_byok_providers(
+        &self,
+        account_id: &str,
+        gateway_id: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                "SELECT DISTINCT provider
+                 FROM ai_provider_keys
+                 WHERE account_id = $1
+                   AND enabled = TRUE
+                   AND ($2::text IS NULL OR gateway_id = $2)
+                 ORDER BY provider ASC",
+                &[&account_id, &gateway_id],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
     }
 
     // ---- Datasets ----

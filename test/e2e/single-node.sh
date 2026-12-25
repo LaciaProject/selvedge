@@ -940,18 +940,40 @@ check "Worker fetch() to non-allowlisted loopback IP remains blocked by workerd"
   -H "Host: ai-app.$SUBDOMAIN.workers.test" \
   "http://127.0.0.1:$GATEWAY_PORT/fetch-blocked?target=http://127.0.0.1:$MOCK_LLM_PORT/v1/models" | json '["blocked"]')"
 
-# Verify AI Gateway x Selvedge Access (hybrid mode) + AI Gateway Policies (Beta: 403 deny + Access Service Token allow).
-AIG_ACCESS_APP=$(auth -X POST "$API/accounts/$ACCOUNT/access/apps" \
-  -d "{\"name\":\"aig-access-e2e\",\"domain\":\"ai.selvedge.test/v1/$ACCOUNT/default\"}" | json '["result"]["id"]')
+# Verify Access owned-domain enforcement, available_domains API, Cloudflare One
+# users/sessions API, managed AI Gateway Access app, and Platform Model Catalog.
+check "Access rejects unowned domain (403)" "403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"evil","domain":"evil.unowned.example"}' \
+  "$API/accounts/$ACCOUNT/access/apps")"
+check "Access rejects bare AI Gateway root domain (403)" "403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"evil-aig","domain":"ai.selvedge.test"}' \
+  "$API/accounts/$ACCOUNT/access/apps")"
+check "Access available_domains exposes account workers suffix and AI Gateway path" "yes" "$(auth "$API/accounts/$ACCOUNT/access/available_domains" \
+  | python3 -c 'import sys,json; r=json.load(sys.stdin)["result"]; print("yes" if r.get("workers_dev_suffix") and any(g["id"]=="default" for g in r.get("ai_gateways",[])) else r)')"
+check "Access users & sessions endpoints respond cleanly" "True:True" "$(python3 -c '
+import json, urllib.request
+for idx, path in enumerate(["users", "users/sessions"]):
+    req = urllib.request.Request("'"$API/accounts/$ACCOUNT/access/"'" + path, headers={"Authorization": "Bearer '"$TOKEN"'"})
+    d = json.loads(urllib.request.urlopen(req).read())
+    print(d["success"], end=":" if idx == 0 else "\n")
+')"
+check "AI Gateway platform catalog exposes model prices and wholesale usage" "yes" "$(auth "$API/accounts/$ACCOUNT/ai-gateway/credits?hours=24&gateway_id=default" \
+  | python3 -c 'import sys,json; r=json.load(sys.stdin)["result"]; pp=r.get("platform_providers",[]); print("yes" if any(p.get("model_prices") for p in pp) and isinstance(r.get("usage_by_model"), list) else r)')"
+
+# Verify AI Gateway x Selvedge Access (auto-managed app + hybrid mode) + AI Gateway Policies (Beta).
 AIG_SVC_JSON=$(auth -X POST "$API/accounts/$ACCOUNT/access/service_tokens" \
   -d '{"name":"aig-svc-e2e"}')
 AIG_SVC_ID=$(printf '%s' "$AIG_SVC_JSON" | json '["result"]["id"]')
 AIG_SVC_CID=$(printf '%s' "$AIG_SVC_JSON" | json '["result"]["client_id"]')
 AIG_SVC_CSEC=$(printf '%s' "$AIG_SVC_JSON" | json '["result"]["client_secret"]')
+AIG_MANAGED_APP_JSON=$(auth -X PUT "$API/accounts/$ACCOUNT/ai-gateway/gateways/default" \
+  -d '{"id":"default","auth_required":true,"collect_logs":true,"cache_enabled":true,"cache_ttl_secs":60,"access_mode":"optional","guardrails_json":{"enabled":true,"categories":{"secrets":"block","pii":"redact"}}}')
+AIG_ACCESS_APP=$(printf '%s' "$AIG_MANAGED_APP_JSON" | json '["result"]["access_app_id"]')
+check "AI Gateway auto-provisions managed Access app when access_mode=optional" "ai_gateway" "$(auth "$API/accounts/$ACCOUNT/access/apps/$AIG_ACCESS_APP" | json '["result"]["type"]')"
 auth -X POST "$API/accounts/$ACCOUNT/access/apps/$AIG_ACCESS_APP/policies" \
   -d "{\"name\":\"allow-aig-svc\",\"decision\":\"non_identity\",\"precedence\":1,\"include\":[{\"service_token\":{\"token_id\":\"$AIG_SVC_ID\"}}]}" > /dev/null
-auth -X PUT "$API/accounts/$ACCOUNT/ai-gateway/gateways/default" \
-  -d "{\"id\":\"default\",\"auth_required\":true,\"collect_logs\":true,\"cache_enabled\":true,\"cache_ttl_secs\":60,\"access_mode\":\"optional\",\"access_app_id\":\"$AIG_ACCESS_APP\",\"guardrails_json\":{\"enabled\":true,\"categories\":{\"secrets\":\"block\",\"pii\":\"redact\"}}}" > /dev/null
 
 # Policy 1 (priority 10): deny custom/my-llm/* for token aig-only-e2e
 POL1=$(auth -X POST "$API/accounts/$ACCOUNT/ai-gateway/gateways/default/policies" \

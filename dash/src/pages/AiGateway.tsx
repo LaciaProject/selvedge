@@ -1,4 +1,5 @@
 import { Badge } from "@cloudflare/kumo/components/badge";
+import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input, InputArea } from "@cloudflare/kumo/components/input";
 import { Select } from "@cloudflare/kumo/components/select";
@@ -36,6 +37,7 @@ import {
   defaultProtocolForProvider,
   protocolShortLabel,
 } from "../components/AiModelListEditor";
+import { AiPlatformTab } from "../components/AiPlatformTab";
 import { AiPoliciesTab } from "../components/AiPoliciesTab";
 import { ConfirmDelete, FormDialog } from "../components/dialogs";
 import { Drawer } from "../components/Drawer";
@@ -45,15 +47,17 @@ import { useAccountApi, useAccountQuery, useChange } from "../lib/hooks";
 import { notifyDone, notifyFailed } from "../lib/toast";
 import type {
   AccessApp,
+  AccessPolicy,
   AiAccountCredits,
+  AiAccountCreditsOverview,
   AiAnalyticsReport,
-  AiCreditLedgerEntry,
   AiDataset,
   AiDynamicRoute,
   AiGateway,
   AiGatewayLog,
   AiProviderKey,
   NewToken,
+  PlatformProviderSummary,
 } from "../lib/types";
 
 const BUILTIN_PROVIDERS: readonly { id: string; label: string; defaultUrl: string; sampleModel: string }[] = [
@@ -77,14 +81,6 @@ const BUILTIN_PROVIDERS: readonly { id: string; label: string; defaultUrl: strin
   { id: "cerebras", label: "Cerebras", defaultUrl: "https://api.cerebras.ai/v1", sampleModel: "llama3.3-70b" },
   { id: "huggingface", label: "Hugging Face", defaultUrl: "https://router.huggingface.co/v1", sampleModel: "Qwen/Qwen2.5-72B-Instruct" },
 ];
-
-type PlatformProviderSummary = {
-  provider: string;
-  display_name: string;
-  api_protocol?: string;
-  models?: string[];
-  is_custom?: boolean;
-};
 
 function resolveGatewayBaseUrl(aiGatewayHost: string | null | undefined, account: string, gwId: string): {
   configured: boolean;
@@ -132,12 +128,7 @@ export function AiGatewayPage() {
   const navigate = useNavigate();
   const search = useSearch({ strict: false }) as { tab?: string; gw?: string };
   const gateways = useAccountQuery<AiGateway[]>(["ai-gateways"], "/ai-gateway/gateways");
-  const creditsInfo = useAccountQuery<{
-    ai_gateway_host?: string | null;
-    credits: AiAccountCredits;
-    ledger: AiCreditLedgerEntry[];
-    platform_providers: PlatformProviderSummary[];
-  }>(["ai-credits"], "/ai-gateway/credits");
+  const creditsInfo = useAccountQuery<AiAccountCreditsOverview>(["ai-credits"], "/ai-gateway/credits");
 
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<AiGateway>();
@@ -242,6 +233,11 @@ export function AiGatewayPage() {
                 tabs={[
                   { value: "overview", label: t("ai.tabs.overview"), render: () => <AnalyticsTab gw={activeGw} /> },
                   {
+                    value: "platform",
+                    label: t("ai.tabs.platform"),
+                    render: () => <AiPlatformTab gw={activeGw} baseUrl={resolvedUrl.baseUrl} />,
+                  },
+                  {
                     value: "keys",
                     label: t("ai.tabs.keys"),
                     render: () => (
@@ -249,6 +245,7 @@ export function AiGatewayPage() {
                         gw={activeGw}
                         baseUrl={resolvedUrl.baseUrl}
                         platformProviders={platformProviders}
+                        onOpenPlatform={() => jumpTab("platform")}
                       />
                     ),
                   },
@@ -273,8 +270,14 @@ export function AiGatewayPage() {
           onClose={() => setApiDrawerProtocol(null)}
         />
       )}
-      {creating && <GatewayDialog onClose={() => setCreating(false)} />}
-      {editing && <GatewayDialog initial={editing} onClose={() => setEditing(undefined)} />}
+      {creating && <GatewayDialog aiGatewayHost={aiGatewayHost} onClose={() => setCreating(false)} />}
+      {editing && (
+        <GatewayDialog
+          initial={editing}
+          aiGatewayHost={aiGatewayHost}
+          onClose={() => setEditing(undefined)}
+        />
+      )}
       <ConfirmDelete
         open={deleting !== undefined}
         onOpenChange={(o) => !o && setDeleting(undefined)}
@@ -727,8 +730,8 @@ function GatewaySummaryStrip({
         value={creditText}
         hint={creditHint}
         icon={<ShieldCheckIcon size={16} />}
-        active={activeTab === "keys"}
-        onClick={() => onJumpTab("keys")}
+        active={activeTab === "platform"}
+        onClick={() => onJumpTab("platform")}
       />
     </div>
   );
@@ -844,10 +847,12 @@ function ProviderKeysTab({
   gw,
   baseUrl,
   platformProviders,
+  onOpenPlatform,
 }: {
   gw: AiGateway;
   baseUrl: string;
   platformProviders: PlatformProviderSummary[];
+  onOpenPlatform: () => void;
 }) {
   const { t } = useTranslation();
   const { call } = useAccountApi();
@@ -859,19 +864,32 @@ function ProviderKeysTab({
   const [deleting, setDeleting] = useState<AiProviderKey>();
   const remove = useChange(
     (id: string) => call(`/ai-gateway/gateways/${encodeURIComponent(gw.id)}/provider-keys/${id}`, { method: "DELETE" }),
-    { done: t("ai.keyDeleted"), invalidate: [["ai-keys", gw.id]], silentError: true },
+    { done: t("ai.keyDeleted"), invalidate: [["ai-keys", gw.id], ["ai-credits"]], silentError: true },
   );
+
+  const platformSet = new Set(platformProviders.map((p) => p.provider));
 
   return (
     <div className="flex flex-col gap-5">
+      <Banner
+        variant="default"
+        description={t("ai.keyPrecedenceNote")}
+      />
       <Section
         title={t("ai.keysTitle")}
         description={t("ai.keysHelp")}
         count={keys.data?.length}
         actions={
-          <Button size="sm" icon={PlusIcon} onClick={() => setEditingKey("new")}>
-            {t("ai.addKey")}
-          </Button>
+          <div className="flex items-center gap-2">
+            {platformProviders.length > 0 && (
+              <Button size="sm" variant="secondary" onClick={onOpenPlatform}>
+                {t("ai.viewPlatformCatalog", { count: platformProviders.length })}
+              </Button>
+            )}
+            <Button size="sm" icon={PlusIcon} onClick={() => setEditingKey("new")}>
+              {t("ai.addKey")}
+            </Button>
+          </div>
         }
         flush
       >
@@ -916,6 +934,9 @@ function ProviderKeysTab({
                           <div className="flex items-center gap-1.5">
                             <Mono className="text-xs font-medium">{k.provider}</Mono>
                             {isCustom && <Badge variant="info">{t("ai.customBadge")}</Badge>}
+                            {platformSet.has(k.provider) && (
+                              <Badge variant="info">{t("ai.platformTab.sourceByokOverride")}</Badge>
+                            )}
                             {(k.key_count ?? 0) > 1 && (
                               <Badge variant="success" className="tabular-nums">
                                 {t("ai.keyPoolCount", { count: k.key_count })}
@@ -1808,10 +1829,19 @@ function AiLogsTab({ gw }: { gw: AiGateway }) {
   );
 }
 
-function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () => void }) {
+function GatewayDialog({
+  initial,
+  aiGatewayHost,
+  onClose,
+}: {
+  initial?: AiGateway;
+  aiGatewayHost?: string | null;
+  onClose: () => void;
+}) {
   const { t } = useTranslation();
-  const { call } = useAccountApi();
+  const { account, call } = useAccountApi();
   const accessApps = useAccountQuery<AccessApp[]>(["access-apps"], "/access/apps");
+  const accessPolicies = useAccountQuery<AccessPolicy[]>(["access-policies"], "/access/policies");
   const [id, setId] = useState(initial?.id ?? "default");
   const [authReq, setAuthReq] = useState(initial?.auth_required ?? true);
   const [byokOnly, setByokOnly] = useState(initial?.byok_only ?? false);
@@ -1824,9 +1854,20 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
     initial?.access_mode ?? "disabled",
   );
   const [accessAppId, setAccessAppId] = useState(initial?.access_app_id ?? "");
+  const apps = accessApps.data ?? [];
+  const boundApp = apps.find((a) => a.id === (accessAppId || initial?.access_app_id));
+  const [selectedPolicyIds, setSelectedPolicyIds] = useState<string[] | null>(null);
+  const effectivePolicyIds =
+    selectedPolicyIds ?? (boundApp ? boundApp.policies.map((p) => p.id) : []);
+
+  const togglePolicy = (pid: string) => {
+    const base = effectivePolicyIds;
+    setSelectedPolicyIds(base.includes(pid) ? base.filter((x) => x !== pid) : [...base, pid]);
+  };
 
   const save = useChange(
     () => {
+      const isManagedTarget = !accessAppId.trim() || boundApp?.type === "ai_gateway";
       const body = {
         id: id.trim(),
         auth_required: authReq,
@@ -1838,13 +1879,17 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
         rate_limit_tpm: Number(tpm) || 0,
         access_mode: accessMode,
         access_app_id: accessMode === "disabled" ? null : accessAppId.trim() || null,
+        access_policy_ids:
+          accessMode !== "disabled" && isManagedTarget && selectedPolicyIds !== null
+            ? selectedPolicyIds
+            : undefined,
         guardrails_json: initial?.guardrails_json ?? {},
       };
       return initial
         ? call(`/ai-gateway/gateways/${encodeURIComponent(initial.id)}`, { method: "PUT", json: body })
         : call("/ai-gateway/gateways", { method: "POST", json: body });
     },
-    { done: t("ai.gatewaySaved"), invalidate: [["ai-gateways"]] },
+    { done: t("ai.gatewaySaved"), invalidate: [["ai-gateways"], ["access-apps"]] },
   );
 
   const accessModeItems = {
@@ -1852,11 +1897,14 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
     optional: t("ai.accessModes.optional"),
     required: t("ai.accessModes.required"),
   };
-  const apps = accessApps.data ?? [];
   const appItems: Record<string, string> = {
-    "": t("ai.accessAutoMatch"),
+    "": t("ai.accessAutoManaged"),
     ...Object.fromEntries(apps.map((a) => [a.id, `${a.name} (${a.domain})`])),
   };
+  const resolvedGwPath = aiGatewayHost?.trim()
+    ? `${aiGatewayHost.trim()}/v1/${account}/${id.trim() || "default"}`
+    : `<ai-gateway-host>/v1/${account}/${id.trim() || "default"}`;
+  const reusablePolicies = accessPolicies.data ?? [];
 
   return (
     <FormDialog
@@ -1877,33 +1925,67 @@ function GatewayDialog({ initial, onClose }: { initial?: AiGateway; onClose: () 
           <Switch label={t("ai.collectLogs")} checked={collectLogs} onCheckedChange={setCollectLogs} />
           <Switch label={t("ai.cacheEnabled")} checked={cacheEnabled} onCheckedChange={setCacheEnabled} />
         </div>
-        <div className="grid grid-cols-1 items-start gap-3 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3.5 sm:grid-cols-2">
-          <Select
-            label={t("ai.accessModeLabel")}
-            className="w-full"
-            value={accessMode}
-            onValueChange={(v) => v && setAccessMode(String(v) as "disabled" | "optional" | "required")}
-            items={accessModeItems}
-          >
-            <Select.Option value="disabled">{t("ai.accessModes.disabled")}</Select.Option>
-            <Select.Option value="optional">{t("ai.accessModes.optional")}</Select.Option>
-            <Select.Option value="required">{t("ai.accessModes.required")}</Select.Option>
-          </Select>
-          {accessMode !== "disabled" && (
+        <div className="flex flex-col gap-3 rounded-lg border border-kumo-hairline bg-kumo-canvas p-3.5">
+          <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
             <Select
-              label={t("ai.accessAppLabel")}
+              label={t("ai.accessModeLabel")}
               className="w-full"
-              value={accessAppId}
-              onValueChange={(v) => setAccessAppId(String(v ?? ""))}
-              items={appItems}
+              value={accessMode}
+              onValueChange={(v) => v && setAccessMode(String(v) as "disabled" | "optional" | "required")}
+              items={accessModeItems}
             >
-              <Select.Option value="">{t("ai.accessAutoMatch")}</Select.Option>
-              {apps.map((a) => (
-                <Select.Option key={a.id} value={a.id}>
-                  {`${a.name} (${a.domain})`}
-                </Select.Option>
-              ))}
+              <Select.Option value="disabled">{t("ai.accessModes.disabled")}</Select.Option>
+              <Select.Option value="optional">{t("ai.accessModes.optional")}</Select.Option>
+              <Select.Option value="required">{t("ai.accessModes.required")}</Select.Option>
             </Select>
+            {accessMode !== "disabled" && (
+              <Select
+                label={t("ai.accessAppLabel")}
+                className="w-full"
+                value={accessAppId}
+                onValueChange={(v) => setAccessAppId(String(v ?? ""))}
+                items={appItems}
+              >
+                <Select.Option value="">{t("ai.accessAutoManaged")}</Select.Option>
+                {apps.map((a) => (
+                  <Select.Option key={a.id} value={a.id}>
+                    {`${a.name} (${a.domain})`}
+                  </Select.Option>
+                ))}
+              </Select>
+            )}
+          </div>
+          {accessMode !== "disabled" && (
+            <div className="flex flex-col gap-2 border-t border-kumo-hairline pt-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5 text-kumo-subtle">
+                <span>{t("ai.accessProtectedPath")}</span>
+                <Mono className="text-[11px] text-kumo-default">{resolvedGwPath}</Mono>
+              </div>
+              {(!accessAppId || boundApp?.type === "ai_gateway") && reusablePolicies.length > 0 && (
+                <div className="flex flex-col gap-1.5 pt-1">
+                  <span className="font-medium text-kumo-default">{t("ai.accessAttachPolicies")}</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {reusablePolicies.map((p) => {
+                      const active = effectivePolicyIds.includes(p.id);
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => togglePolicy(p.id)}
+                          className={
+                            active
+                              ? "rounded-full border border-kumo-brand bg-kumo-brand/10 px-2.5 py-1 text-xs font-medium text-kumo-brand"
+                              : "rounded-full border border-kumo-line bg-kumo-base px-2.5 py-1 text-xs text-kumo-subtle hover:border-kumo-brand"
+                          }
+                        >
+                          {p.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
         </div>
         <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-3">

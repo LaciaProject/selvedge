@@ -1138,6 +1138,7 @@ async fn route(
             cfg,
             shared,
             AccessReq {
+                account_id: route.account_id.as_str(),
                 host,
                 host_header: raw_host_header.as_deref().unwrap_or(host),
                 proto: &proto,
@@ -1755,6 +1756,7 @@ async fn flush_analytics(http: &reqwest::Client, cfg: &GatewayConfig, shared: &S
 // ---- Selvedge Access enforcement (RFC 0005) ----
 
 struct AccessReq<'a> {
+    account_id: &'a str,
     host: &'a str,
     host_header: &'a str,
     proto: &'a str,
@@ -1872,7 +1874,7 @@ fn handle_access_builtin(
             let verified = host_apps.iter().find_map(|app| {
                 crate::access::verify_jwt(&token, &access.jwks, &app.aud, now)
                     .ok()
-                    .filter(|c| now - c.iat <= 120)
+                    .filter(|c| now - c.iat <= 120 && !crate::access::is_session_revoked(&access, c))
                     .map(|c| (*app, c))
             });
             let Some((matched_app, claims)) = verified else {
@@ -1919,7 +1921,8 @@ async fn enforce_access(
     if access.apps.is_empty() {
         return AccessDecision::Allow(InjectedAccessHeaders::default());
     }
-    let Some(app) = crate::access::match_app(&access.apps, req.host, req.path) else {
+    let Some(app) = crate::access::match_app_for_account(&access.apps, req.account_id, req.host, req.path)
+    else {
         return AccessDecision::Allow(InjectedAccessHeaders::default());
     };
     let client_ip = req.client_ip.parse::<std::net::IpAddr>().ok();
@@ -2055,72 +2058,92 @@ async fn enforce_access(
     if let Some(raw_jwt) = req.jwt_presented
         && let Ok(claims) = crate::access::verify_jwt(raw_jwt, &access.jwks, &app.aud, now)
     {
-        return match crate::access::evaluate_app(
-            app,
-            &crate::access::EvalContext {
-                client_ip,
-                country: req.country,
-                identity: Some(crate::access::UserIdentity {
-                    email: claims.email.as_deref(),
-                    groups: &claims.groups,
-                    idp_id: claims.idp_id.as_deref(),
-                }),
-                service_token_id: None,
-                groups_table: &access.groups,
-            },
-        ) {
-            crate::access::EvalOutcome::AllowUser { policy_name, .. } => {
-                record_access_log(
-                    shared,
-                    selvedge_store::access::AccessAuthLogInput {
-                        account_id: app.account_id.clone(),
-                        app_id: Some(app.id.clone()),
-                        app_name: app.name.clone(),
-                        domain: app.domain.clone(),
-                        event_type: "gateway".into(),
-                        outcome: "allow".into(),
-                        user_email: claims.email.clone(),
-                        idp_id: claims.idp_id.clone(),
-                        service_token_id: None,
-                        policy_name: Some(policy_name),
-                        client_ip: Some(req.client_ip.to_owned()),
-                        country: req.country.map(str::to_owned),
-                    },
-                );
-                AccessDecision::Allow(InjectedAccessHeaders {
-                    jwt: Some(raw_jwt.to_owned()),
-                    email: claims.email,
-                    client_id: None,
-                })
-            }
-            crate::access::EvalOutcome::Deny { reason, policy_name, .. } => {
-                record_access_log(
-                    shared,
-                    selvedge_store::access::AccessAuthLogInput {
-                        account_id: app.account_id.clone(),
-                        app_id: Some(app.id.clone()),
-                        app_name: app.name.clone(),
-                        domain: app.domain.clone(),
-                        event_type: "gateway".into(),
-                        outcome: "deny".into(),
-                        user_email: claims.email.clone(),
-                        idp_id: claims.idp_id.clone(),
-                        service_token_id: None,
-                        policy_name,
-                        client_ip: Some(req.client_ip.to_owned()),
-                        country: req.country.map(str::to_owned),
-                    },
-                );
-                AccessDecision::Respond(json_response(
+        if crate::access::is_session_revoked(&access, &claims) {
+            record_access_log(
+                shared,
+                selvedge_store::access::AccessAuthLogInput {
+                    account_id: app.account_id.clone(),
+                    app_id: Some(app.id.clone()),
+                    app_name: app.name.clone(),
+                    domain: app.domain.clone(),
+                    event_type: "gateway".into(),
+                    outcome: "revoked".into(),
+                    user_email: claims.email.clone(),
+                    idp_id: claims.idp_id.clone(),
+                    service_token_id: None,
+                    policy_name: None,
+                    client_ip: Some(req.client_ip.to_owned()),
+                    country: req.country.map(str::to_owned),
+                },
+            );
+        } else {
+            return match crate::access::evaluate_app(
+                app,
+                &crate::access::EvalContext {
+                    client_ip,
+                    country: req.country,
+                    identity: Some(crate::access::UserIdentity {
+                        email: claims.email.as_deref(),
+                        groups: &claims.groups,
+                        idp_id: claims.idp_id.as_deref(),
+                    }),
+                    service_token_id: None,
+                    groups_table: &access.groups,
+                },
+            ) {
+                crate::access::EvalOutcome::AllowUser { policy_name, .. } => {
+                    record_access_log(
+                        shared,
+                        selvedge_store::access::AccessAuthLogInput {
+                            account_id: app.account_id.clone(),
+                            app_id: Some(app.id.clone()),
+                            app_name: app.name.clone(),
+                            domain: app.domain.clone(),
+                            event_type: "gateway".into(),
+                            outcome: "allow".into(),
+                            user_email: claims.email.clone(),
+                            idp_id: claims.idp_id.clone(),
+                            service_token_id: None,
+                            policy_name: Some(policy_name),
+                            client_ip: Some(req.client_ip.to_owned()),
+                            country: req.country.map(str::to_owned),
+                        },
+                    );
+                    AccessDecision::Allow(InjectedAccessHeaders {
+                        jwt: Some(raw_jwt.to_owned()),
+                        email: claims.email,
+                        client_id: None,
+                    })
+                }
+                crate::access::EvalOutcome::Deny { reason, policy_name, .. } => {
+                    record_access_log(
+                        shared,
+                        selvedge_store::access::AccessAuthLogInput {
+                            account_id: app.account_id.clone(),
+                            app_id: Some(app.id.clone()),
+                            app_name: app.name.clone(),
+                            domain: app.domain.clone(),
+                            event_type: "gateway".into(),
+                            outcome: "deny".into(),
+                            user_email: claims.email.clone(),
+                            idp_id: claims.idp_id.clone(),
+                            service_token_id: None,
+                            policy_name,
+                            client_ip: Some(req.client_ip.to_owned()),
+                            country: req.country.map(str::to_owned),
+                        },
+                    );
+                    AccessDecision::Respond(json_response(
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({ "error": "access_denied", "message": reason }),
+                    ))
+                }
+                _ => AccessDecision::Respond(json_response(
                     StatusCode::FORBIDDEN,
-                    serde_json::json!({ "error": "access_denied", "message": reason }),
-                ))
-            }
-            _ => AccessDecision::Respond(json_response(
-                StatusCode::FORBIDDEN,
-                serde_json::json!({ "error": "access_denied", "message": "Access denied" }),
-            )),
-        };
+                    serde_json::json!({ "error": "access_denied", "message": "Access denied" }),
+                )),
+            };
+        }
     }
 
     // 4. Unauthenticated: redirect browser navigations to Dashboard OIDC login,

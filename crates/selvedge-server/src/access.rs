@@ -280,6 +280,8 @@ fn open_key(
 pub struct AccessClaims {
     pub aud: Vec<String>,
     pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -368,6 +370,76 @@ pub struct GatewayAccessTable {
     pub groups: Vec<AccessGroup>,
     #[serde(default)]
     pub service_tokens: Vec<GatewayServiceToken>,
+    /// Unexpired session IDs (`sid`) explicitly revoked by an admin or account owner.
+    #[serde(default)]
+    pub revoked_sessions: std::collections::HashSet<String>,
+}
+
+/// Returns `true` if `claims` carries a session ID (`sid`) that has been revoked.
+pub fn is_session_revoked(table: &GatewayAccessTable, claims: &AccessClaims) -> bool {
+    claims.sid.as_deref().is_some_and(|sid| table.revoked_sessions.contains(sid))
+}
+
+/// Lightweight User-Agent parser returning `(device_os, device_browser, device_type)`.
+pub fn parse_user_agent(ua: Option<&str>) -> (String, String, String) {
+    let raw = ua.map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return ("Unknown".into(), "Unknown".into(), "unknown".into());
+    }
+    let lc = raw.to_ascii_lowercase();
+    let device_os = if lc.contains("iphone") || lc.contains("ipad") || lc.contains("ios") {
+        "iOS"
+    } else if lc.contains("android") {
+        "Android"
+    } else if lc.contains("mac os x") || lc.contains("macintosh") {
+        "macOS"
+    } else if lc.contains("windows") {
+        "Windows"
+    } else if lc.contains("cros") {
+        "ChromeOS"
+    } else if lc.contains("linux") {
+        "Linux"
+    } else {
+        "Unknown"
+    };
+    let device_browser = if lc.contains("edg/") || lc.contains("edge/") {
+        "Edge"
+    } else if lc.contains("opr/") || lc.contains("opera") {
+        "Opera"
+    } else if lc.contains("firefox/") {
+        "Firefox"
+    } else if lc.contains("chrome/") || lc.contains("chromium/") {
+        "Chrome"
+    } else if lc.contains("safari/") && !lc.contains("chrome") {
+        "Safari"
+    } else if lc.contains("curl/") {
+        "curl"
+    } else if lc.contains("python") {
+        "Python"
+    } else if lc.contains("node") || lc.contains("undici") {
+        "Node.js"
+    } else if lc.contains("go-http-client") {
+        "Go"
+    } else {
+        "Other"
+    };
+    let device_type = if lc.contains("ipad") || lc.contains("tablet") {
+        "tablet"
+    } else if lc.contains("mobile") || lc.contains("iphone") || lc.contains("android") {
+        "mobile"
+    } else if lc.contains("curl/")
+        || lc.contains("bot")
+        || lc.contains("python")
+        || lc.contains("go-http-client")
+        || lc.contains("node")
+    {
+        "cli"
+    } else if device_os != "Unknown" {
+        "desktop"
+    } else {
+        "unknown"
+    };
+    (device_os.into(), device_browser.into(), device_type.into())
 }
 
 /// Validates every rule in a policy or Access Group before saving to the database.
@@ -480,10 +552,30 @@ pub fn validate_idp_config(provider_type: IdpType, cfg: &IdpConfig) -> Result<()
 /// Host match is exact (case-insensitive); path prefix match respects segment
 /// boundaries (`/admin` matches `/admin` and `/admin/foo`, not `/administrator`).
 pub fn match_app<'a>(apps: &'a [AccessApp], host: &str, path: &str) -> Option<&'a AccessApp> {
+    match_app_filtered(apps, None, host, path)
+}
+
+/// Like [`match_app`], restricted strictly to applications owned by `account_id`
+/// so one tenant's Access rules can never intercept another tenant's routes.
+pub fn match_app_for_account<'a>(
+    apps: &'a [AccessApp],
+    account_id: &str,
+    host: &str,
+    path: &str,
+) -> Option<&'a AccessApp> {
+    match_app_filtered(apps, Some(account_id), host, path)
+}
+
+fn match_app_filtered<'a>(
+    apps: &'a [AccessApp],
+    account_id: Option<&str>,
+    host: &str,
+    path: &str,
+) -> Option<&'a AccessApp> {
     let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
     let mut best: Option<(&AccessApp, usize)> = None;
     for app in apps {
-        if !app.enabled {
+        if !app.enabled || account_id.is_some_and(|acct| app.account_id != acct) {
             continue;
         }
         for domain in app.all_domains() {
@@ -1178,6 +1270,7 @@ mod tests {
             account_id: "acct1".into(),
             name: "Admin".into(),
             app_type: "self_hosted".into(),
+            managed_resource_id: None,
             domain: domain.into(),
             self_hosted_domains: Vec::new(),
             aud: "aud-123".into(),
@@ -1458,6 +1551,7 @@ mod tests {
         let claims = AccessClaims {
             aud: vec!["aud-123".into()],
             sub: "user-1".into(),
+            sid: Some("sid-test-1".into()),
             email: Some("alice@example.com".into()),
             groups: vec!["eng".into()],
             idp_id: Some("idp-1".into()),

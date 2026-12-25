@@ -45,10 +45,10 @@ import type {
   AccessPolicy,
   AccessRule,
   AccessServiceToken,
-  Domain,
-  Script,
+  AccountOwnedDomains,
 } from "../lib/types";
 import { AuthLogsTab, CertsTab, TokensTab } from "./access/TokensLogsCerts";
+import { UsersTab } from "./access/UsersTab";
 
 const DURATION_OPTIONS = [
   { secs: 3600, labelKey: "access.durations.1h" },
@@ -262,6 +262,7 @@ export function Access() {
         current={search.tab}
         tabs={[
           { value: "apps", label: t("access.tabs.apps"), render: () => <AppsTab /> },
+          { value: "users", label: t("access.tabs.users"), render: () => <UsersTab /> },
           { value: "policies", label: t("access.tabs.policies"), render: () => <PoliciesTab /> },
           { value: "groups", label: t("access.tabs.groups"), render: () => <GroupsTab /> },
           { value: "idps", label: t("access.tabs.idps"), render: () => <IdpsTab /> },
@@ -402,13 +403,18 @@ function AppsTab() {
                     return (
                       <Table.Row key={app.id} className={isSelected ? "bg-kumo-brand/5" : undefined}>
                         <Table.Cell className="font-medium">
-                          <button
-                            type="button"
-                            className="text-left hover:text-kumo-brand"
-                            onClick={() => setSelectedAppId(app.id)}
-                          >
-                            {app.name}
-                          </button>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              className="text-left hover:text-kumo-brand"
+                              onClick={() => setSelectedAppId(app.id)}
+                            >
+                              {app.name}
+                            </button>
+                            {app.type === "ai_gateway" && (
+                              <Badge variant="info">{t("access.aiGatewayBadge")}</Badge>
+                            )}
+                          </div>
                         </Table.Cell>
                       <Table.Cell>
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -690,9 +696,11 @@ function AppDialog({
   const { t } = useTranslation();
   const { call } = useAccountApi();
   const config = useQuery(authConfigQuery).data;
-  const scripts = useAccountQuery<Script[]>(["scripts"], "/workers/scripts");
-  const subdomain = useAccountQuery<{ subdomain: string }>(["subdomain"], "/workers/subdomain");
-  const domains = useAccountQuery<Domain[]>(["domains"], "/workers/domains");
+  const availableDomains = useAccountQuery<AccountOwnedDomains>(
+    ["access-available-domains"],
+    "/access/available_domains",
+  );
+  const isManagedAiGw = initial?.type === "ai_gateway";
 
   const [name, setName] = useState(initial?.name ?? "");
   const [domain, setDomain] = useState(initial?.domain ?? "");
@@ -714,10 +722,12 @@ function AppDialog({
         json: {
           name: name.trim(),
           domain: domain.trim(),
-          self_hosted_domains: extraDomains
-            .split(/[,\n]/)
-            .map((s) => s.trim())
-            .filter(Boolean),
+          self_hosted_domains: isManagedAiGw
+            ? []
+            : extraDomains
+                .split(/[,\n]/)
+                .map((s) => s.trim())
+                .filter(Boolean),
           session_duration: Number(duration) || 86400,
           enabled,
           allowed_idps: allowedIdps,
@@ -730,13 +740,13 @@ function AppDialog({
     { done: t("access.appSaved"), invalidate: [["access-apps"]], silentError: true },
   );
 
-  const suggestions: string[] = [];
-  for (const d of domains.data ?? []) suggestions.push(d.hostname);
-  if (subdomain.data && config?.workers_dev_zone) {
-    for (const s of scripts.data ?? []) {
-      suggestions.push(`${s.id}.${subdomain.data.subdomain}.${config.workers_dev_zone}`);
-    }
-  }
+  const owned = availableDomains.data;
+  const suggestions: { value: string; group: string }[] = [];
+  for (const d of owned?.custom_domains ?? []) suggestions.push({ value: d, group: "Custom" });
+  for (const h of owned?.worker_hosts ?? []) suggestions.push({ value: h, group: "Worker" });
+  for (const z of owned?.zones ?? []) suggestions.push({ value: z, group: "Zone" });
+  for (const r of owned?.r2_dev_hosts ?? []) suggestions.push({ value: r, group: "R2" });
+  for (const g of owned?.ai_gateways ?? []) suggestions.push({ value: g.domain, group: "AI GW" });
 
   const durationItems = Object.fromEntries(DURATION_OPTIONS.map((o) => [String(o.secs), t(o.labelKey)]));
   const sameSiteItems = Object.fromEntries(SAME_SITE_OPTIONS.map((s) => [s, t(`access.sameSite.${s}`)]));
@@ -755,7 +765,7 @@ function AppDialog({
       open
       onOpenChange={(o) => !o && onClose()}
       title={initial ? t("access.editApp") : t("access.addApp")}
-      description={t("access.domainHelp")}
+      description={isManagedAiGw ? t("access.managedAiGwLocked") : t("access.ownedDomainsOnly")}
       submitLabel={t("common.save")}
       disabled={!name.trim() || !domain.trim()}
       onSubmit={async () => {
@@ -773,39 +783,43 @@ function AppDialog({
         label={t("access.domain")}
         placeholder="admin.example.com"
         value={domain}
+        disabled={isManagedAiGw}
         onChange={(e) => setDomain(e.target.value)}
         autoComplete="off"
       />
-      {suggestions.length > 0 && (
+      {!isManagedAiGw && suggestions.length > 0 && (
         <div className="flex flex-col gap-1.5">
           <Text variant="secondary" size="xs">
             {t("access.quickPick")}
           </Text>
           <div className="flex flex-wrap gap-1.5">
-            {suggestions.slice(0, 6).map((h) => (
+            {suggestions.slice(0, 8).map((item) => (
               <button
-                key={h}
+                key={item.value}
                 type="button"
                 onClick={() => {
-                  setDomain(h);
-                  if (!name.trim()) setName(h.split(".")[0]);
+                  setDomain(item.value);
+                  if (!name.trim()) setName(item.value.split(".")[0]);
                 }}
-                className="rounded-md border border-kumo-line bg-kumo-canvas px-2 py-1 font-mono text-xs text-kumo-subtle transition-colors hover:border-kumo-brand hover:text-kumo-default"
+                className="inline-flex items-center gap-1 rounded-md border border-kumo-line bg-kumo-canvas px-2 py-1 font-mono text-xs text-kumo-subtle transition-colors hover:border-kumo-brand hover:text-kumo-default"
               >
-                {h}
+                <span className="font-sans text-[10px] uppercase text-kumo-subtle/70">{item.group}</span>
+                <span>{item.value}</span>
               </button>
             ))}
           </div>
         </div>
       )}
-      <Input
-        label={t("access.extraDomains")}
-        description={t("access.extraDomainsHelp")}
-        placeholder="portal.example.com, admin.example.com/v2"
-        value={extraDomains}
-        onChange={(e) => setExtraDomains(e.target.value)}
-        autoComplete="off"
-      />
+      {!isManagedAiGw && (
+        <Input
+          label={t("access.extraDomains")}
+          description={t("access.extraDomainsHelp")}
+          placeholder="portal.example.com, admin.example.com/v2"
+          value={extraDomains}
+          onChange={(e) => setExtraDomains(e.target.value)}
+          autoComplete="off"
+        />
+      )}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Select
           label={t("access.sessionDuration")}

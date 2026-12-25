@@ -51,6 +51,16 @@ spec:
               value: {{ .Values.runner.hangTimeoutSeconds | quote }}
             - name: SELVEDGE_ASSET_CACHE_MB
               value: {{ .Values.runner.assetCacheMB | quote }}
+            {{- with .Values.gateway.aiGateway }}
+            {{- if and .enabled .host }}
+            - name: SELVEDGE_AI_GATEWAY_HOST
+              value: {{ .host | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.runner.outboundAllowDomains }}
+            - name: SELVEDGE_OUTBOUND_ALLOW_DOMAINS
+              value: {{ join "," . | quote }}
+            {{- end }}
             - name: SELVEDGE_ISOLATION_MODE
               value: {{ .Values.runner.isolationMode | default "worker" | quote }}
             - name: SELVEDGE_ACCOUNT_MEMORY_MB

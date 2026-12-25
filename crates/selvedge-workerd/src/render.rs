@@ -57,6 +57,78 @@ pub const AI_HEADER: &str = "x-selvedge-ai";
 /// The system worker implementing `env.AI` and `env.AI.gateway(id)` (RFC 0014).
 pub const AI_SERVICE: &str = "selvedge-ai";
 const AI_WORKER: &str = include_str!("ai.js");
+/// The header marking allowlisted outbound `fetch()` requests relayed over
+/// the binding socket from `selvedge-outbound` to the runner agent.
+pub const OUTBOUND_HEADER: &str = "x-selvedge-outbound";
+/// The header carrying the original target URL on allowlisted outbound requests.
+pub const OUTBOUND_URL_HEADER: &str = "x-selvedge-outbound-url";
+/// The `globalOutbound` system worker routing allowlisted domains to the runner.
+pub const OUTBOUND_SERVICE: &str = "selvedge-outbound";
+const OUTBOUND_WORKER: &str = include_str!("outbound.js");
+
+/// Normalizes an operator-configured outbound allowlist domain pattern (exact
+/// hostname like `ai.example.com` or wildcard subdomain like `*.corp.internal`).
+/// Returns `None` for empty, IP-literal, or unsafe patterns (such as bare `*`,
+/// `*.`, invalid characters, or embedded wildcards).
+pub fn normalize_outbound_domain(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
+        s = rest.to_owned();
+    }
+    if let Some(idx) = s.find(['/', '?', '#']) {
+        s.truncate(idx);
+    }
+    if s.contains('[') || s.contains(']') {
+        return None;
+    }
+    if let Some((host, port)) = s.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s = host.to_owned();
+    }
+    let s = s.trim_end_matches('.');
+    if s.is_empty() {
+        return None;
+    }
+    let body = s.strip_prefix("*.").unwrap_or(s);
+    if body.is_empty()
+        || body.starts_with('.')
+        || body.ends_with('.')
+        || body.contains("..")
+        || body.contains('*')
+        || body.parse::<std::net::IpAddr>().is_ok()
+        || !body.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+/// Returns `true` if `hostname` matches any normalized pattern in `patterns`.
+pub fn matches_outbound_domain(hostname: &str, patterns: &[String]) -> bool {
+    let host = hostname.trim().to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    for pattern in patterns {
+        if let Some(suffix) = pattern.strip_prefix("*.") {
+            if host.len() > suffix.len() + 1
+                && host.ends_with(suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+            {
+                return true;
+            }
+        } else if host == pattern {
+            return true;
+        }
+    }
+    false
+}
 /// The workerd external service name backing `cacheApiOutbound`.
 pub const CACHE_SERVICE: &str = "selvedge-cache";
 /// The tail worker every script with code reports to (`wrangler tail`).
@@ -164,6 +236,11 @@ pub struct RenderOptions {
     /// Give Durable Object classes that have a container application their
     /// container. Without it, `ctx.container` is undefined.
     pub containers: Option<ContainerOptions>,
+    /// Hostname / wildcard patterns (`ai.example.com`, `*.corp.internal`) that
+    /// tenant `fetch()` may reach through the runner's controlled outbound
+    /// proxy, bypassing `workerd`'s `deny = ["private", "local"]` filter for
+    /// those domains only. Empty keeps `globalOutbound = "internet"`.
+    pub outbound_allow_domains: Vec<String>,
 }
 
 /// How an account process reaches its containers (RFC 0002).
@@ -741,6 +818,29 @@ fn render_inner(
             quote(&format!("unix:{}", opts.binding_socket.display())),
             quote(CACHE_HEADER),
         ));
+        let mut seen_domains = BTreeSet::new();
+        let outbound_allow_domains: Vec<String> = opts
+            .outbound_allow_domains
+            .iter()
+            .filter_map(|d| normalize_outbound_domain(d))
+            .filter(|d| seen_domains.insert(d.clone()))
+            .collect();
+        if !outbound_allow_domains.is_empty() {
+            std::fs::write(opts.dir.join("m").join("selvedge-outbound.js"), OUTBOUND_WORKER)?;
+            services.push(format!(
+                "(name = {}, worker = (modules = [(name = \"outbound.js\", esModule = embed \"m/selvedge-outbound.js\")], \
+                 compatibilityDate = \"2025-09-01\", bindings = [(name = \"INTERNET\", service = \"internet\"), \
+                 (name = \"PROXY\", service = \"selvedge-outbound-sink\"), (name = \"ALLOW_DOMAINS\", json = {})]))",
+                quote(OUTBOUND_SERVICE),
+                quote(&serde_json::json!(outbound_allow_domains).to_string()),
+            ));
+            services.push(format!(
+                "(name = \"selvedge-outbound-sink\", external = (address = {}, http = (injectRequestHeaders = \
+                 [(name = {}, value = \"1\")])))",
+                quote(&format!("unix:{}", opts.binding_socket.display())),
+                quote(OUTBOUND_HEADER),
+            ));
+        }
     }
     let uses_ai = bundle.scripts.iter().any(|s| {
         s.bindings.iter().any(|b| matches!(b, Binding::Ai { .. }))
@@ -1072,6 +1172,13 @@ fn render_worker(
         compat_flags.push("enable_ctx_exports");
     }
 
+    let global_outbound =
+        if opts.outbound_allow_domains.iter().any(|d| normalize_outbound_domain(d).is_some()) {
+            OUTBOUND_SERVICE
+        } else {
+            "internet"
+        };
+
     let mut fields = vec![
         format!("modules = [{}]", module_cfg.join(", ")),
         format!("compatibilityDate = {}", quote(&date)),
@@ -1080,7 +1187,7 @@ fn render_worker(
             compat_flags.into_iter().map(quote).collect::<Vec<_>>().join(", ")
         ),
         format!("bindings = [{}]", bindings.join(", ")),
-        "globalOutbound = \"internet\"".to_owned(),
+        format!("globalOutbound = {}", quote(global_outbound)),
         format!("cacheApiOutbound = {}", quote(CACHE_SERVICE)),
         format!(
             "tails = [(name = {}, props = (json = {}))]",
@@ -1209,6 +1316,7 @@ mod tests {
             do_storage_dir: dir.path().join("do"),
             cluster: None,
             containers: None,
+            outbound_allow_domains: vec![],
         };
         let src = |sha: &str| Ok(format!("// {sha}").into_bytes());
         let r = render(&bundle, &opts, &src).unwrap();
@@ -1275,6 +1383,7 @@ mod tests {
                 stop_timeout_ms: 8000,
             }),
             containers: None,
+            outbound_allow_domains: vec![],
         };
         let src = |sha: &str| Ok(format!("// {sha}").into_bytes());
         let r = render(&bundle, &opts, &src).unwrap();
@@ -1334,6 +1443,7 @@ mod tests {
                 interceptor_image: "selvedge/container-egress".into(),
                 session: "ab12-0123456789ab-g1-1".into(),
             }),
+            outbound_allow_domains: vec![],
         };
         let src = |sha: &str| Ok(format!("// {sha}").into_bytes());
         let text = std::fs::read_to_string(render(&bundle, &opts, &src).unwrap().config_path).unwrap();
@@ -1404,6 +1514,7 @@ mod tests {
                 interceptor_image: "selvedge/container-egress".into(),
                 session: "sess-1".into(),
             }),
+            outbound_allow_domains: vec![],
         };
         let src = |sha: &str| Ok(format!("// {sha}").into_bytes());
         let rendered = render(&bundle, &opts, &src).unwrap();
@@ -1484,6 +1595,7 @@ mod tests {
             do_storage_dir: dir.path().join("do-iso"),
             cluster: None,
             containers: None,
+            outbound_allow_domains: vec![],
         };
         let src = |sha: &str| Ok(format!("// {sha}").into_bytes());
         let rendered = render_isolated_worker(&bundle, "stateless", &opts, &src).unwrap();
@@ -1503,6 +1615,7 @@ mod tests {
             do_storage_dir: dir.path().join("do-shared"),
             cluster: None,
             containers: None,
+            outbound_allow_domains: vec![],
         };
         let shared = render_shared_subset(&bundle, &plan, &shared_opts, &src).unwrap();
         let shared_text = std::fs::read_to_string(&shared.config_path).unwrap();
@@ -1516,5 +1629,100 @@ mod tests {
         bundle2.generation = 99;
         let iso_b = isolated_worker_bundle(&bundle2, "stateless").unwrap();
         assert_eq!(process_fingerprint(&iso_a), process_fingerprint(&iso_b));
+    }
+
+    #[test]
+    fn outbound_allowlist_normalization_matching_and_rendering() {
+        assert_eq!(normalize_outbound_domain("  AI.Selvedge.Test  "), Some("ai.selvedge.test".into()));
+        assert_eq!(
+            normalize_outbound_domain("https://llm.corp.internal:8443/v1"),
+            Some("llm.corp.internal".into())
+        );
+        assert_eq!(normalize_outbound_domain("*.Corp.Internal."), Some("*.corp.internal".into()));
+        assert_eq!(normalize_outbound_domain(""), None);
+        assert_eq!(normalize_outbound_domain("*"), None);
+        assert_eq!(normalize_outbound_domain("*."), None);
+        assert_eq!(normalize_outbound_domain("a.*.internal"), None);
+        assert_eq!(normalize_outbound_domain("127.0.0.1"), None);
+        assert_eq!(normalize_outbound_domain("169.254.169.254"), None);
+        assert_eq!(normalize_outbound_domain("[::1]"), None);
+
+        let patterns = vec!["ai.selvedge.test".to_owned(), "*.corp.internal".to_owned()];
+        assert!(matches_outbound_domain("ai.selvedge.test", &patterns));
+        assert!(matches_outbound_domain("AI.SELVEDGE.TEST.", &patterns));
+        assert!(matches_outbound_domain("vllm.corp.internal", &patterns));
+        assert!(matches_outbound_domain("a.b.corp.internal", &patterns));
+        assert!(!matches_outbound_domain("corp.internal", &patterns));
+        assert!(!matches_outbound_domain("evilcorp.internal", &patterns));
+        assert!(!matches_outbound_domain("127.0.0.1", &patterns));
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = AccountBundle {
+            account_id: HexId::random(),
+            generation: 1,
+            scripts: vec![BundleScript {
+                name: "hello".into(),
+                version_id: selvedge_core::new_version_id(),
+                main_module: "index.js".into(),
+                compatibility_date: "2026-01-01".into(),
+                compatibility_flags: vec![],
+                modules: vec![Module {
+                    name: "index.js".into(),
+                    kind: ModuleKind::EsModule,
+                    sha256: "aa".into(),
+                }],
+                bindings: vec![],
+                assets: None,
+                canary: None,
+                do_classes: vec![],
+                has_exports: false,
+                observability: Default::default(),
+            }],
+            d1_databases: vec![],
+            workflows: vec![],
+            containers: vec![],
+        };
+        let src = |sha: &str| Ok(format!("// {sha}").into_bytes());
+
+        // Empty allowlist keeps direct `internet` globalOutbound with no router worker.
+        let opts_empty = RenderOptions {
+            dir: dir.path().join("g1"),
+            socket_dir: dir.path().join("s1"),
+            binding_socket: dir.path().join("b.sock"),
+            max_compatibility_date: "2026-11-29".into(),
+            do_storage_dir: dir.path().join("do1"),
+            cluster: None,
+            containers: None,
+            outbound_allow_domains: vec![],
+        };
+        let text_empty =
+            std::fs::read_to_string(render(&bundle, &opts_empty, &src).unwrap().config_path).unwrap();
+        assert!(text_empty.contains("globalOutbound = \"internet\""), "{text_empty}");
+        assert!(!text_empty.contains("selvedge-outbound"), "{text_empty}");
+
+        // Non-empty allowlist injects `selvedge-outbound` router + sink.
+        let opts_allow = RenderOptions {
+            dir: dir.path().join("g2"),
+            socket_dir: dir.path().join("s2"),
+            binding_socket: dir.path().join("b.sock"),
+            max_compatibility_date: "2026-11-29".into(),
+            do_storage_dir: dir.path().join("do2"),
+            cluster: None,
+            containers: None,
+            outbound_allow_domains: vec![
+                "AI.Selvedge.Test".into(),
+                "ai.selvedge.test".into(),
+                "*.corp.internal".into(),
+                "*".into(),
+            ],
+        };
+        let text_allow =
+            std::fs::read_to_string(render(&bundle, &opts_allow, &src).unwrap().config_path).unwrap();
+        assert!(text_allow.contains("globalOutbound = \"selvedge-outbound\""), "{text_allow}");
+        assert!(text_allow.contains("name = \"selvedge-outbound\""), "{text_allow}");
+        assert!(text_allow.contains("name = \"selvedge-outbound-sink\""), "{text_allow}");
+        assert!(text_allow.contains("x-selvedge-outbound"), "{text_allow}");
+        assert!(text_allow.contains("ai.selvedge.test"), "{text_allow}");
+        assert!(text_allow.contains("*.corp.internal"), "{text_allow}");
     }
 }

@@ -826,7 +826,37 @@ admin -X POST "$API/admin/ai-gateway/accounts/$ACCOUNT/credits" \
   -d '{"entry_type":"topup","delta_micros":5000,"note":"worker-e2e"}' > /dev/null
 cat > "$WORK/ai_worker.js" <<'EOF'
 export default {
-  async fetch(_req, env) {
+  async fetch(req, env) {
+    const u = new URL(req.url);
+    if (u.pathname === "/fetch-gw") {
+      const target = u.searchParams.get("target");
+      const token = req.headers.get("x-test-token") || "";
+      const r = await fetch(target, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`,
+          "cf-aig-skip-cache": "true",
+        },
+        body: JSON.stringify({
+          model: "openai/gpt-4o-mini",
+          messages: [{ role: "user", content: "from-fetch" }],
+        }),
+      });
+      return new Response(await r.text(), {
+        status: r.status,
+        headers: { "Content-Type": r.headers.get("content-type") || "application/json" },
+      });
+    }
+    if (u.pathname === "/fetch-blocked") {
+      const target = u.searchParams.get("target");
+      try {
+        const r = await fetch(target);
+        return Response.json({ blocked: false, status: r.status });
+      } catch (e) {
+        return Response.json({ blocked: true, error: String(e) });
+      }
+    }
     const url = await env.AI.gateway("default").getUrl("openai");
     const out = await env.AI.run(
       "openai/gpt-4o-mini",
@@ -894,6 +924,21 @@ RESP_OUT=$(curl -s -X POST \
   -d '{"model":"custom/my-llm/gpt-4o-mini","input":"resp-hello"}' \
   "$AI_URL/compat/responses")
 check "OpenAI Responses compat accepts ai_gateway Authorization Bearer token and routes custom/<slug>/<model>" "yes" "$(printf '%s' "$RESP_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if d.get("object")=="response" and "mock-resp:resp-hello" in d.get("output_text","") else d)')"
+
+# Verify Worker standard fetch() to allowlisted AI Gateway domain succeeds with
+# normal API Key enforcement, while non-allowlisted loopback IPs remain blocked.
+FETCH_GW_URL="http://ai.selvedge.test/v1/$ACCOUNT/default/compat/chat/completions"
+FETCH_GW_OUT=$(curl -s -H "Host: ai-app.$SUBDOMAIN.workers.test" \
+  -H "x-test-token: $AIG_ONLY_TOKEN" \
+  "http://127.0.0.1:$GATEWAY_PORT/fetch-gw?target=$FETCH_GW_URL")
+check "Worker standard fetch() reaches allowlisted AI Gateway domain" "yes" "$(printf '%s' "$FETCH_GW_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); txt=(d.get("choices") or [{}])[0].get("message",{}).get("content",""); print("yes" if "mock-reply:from-fetch" in txt else d)')"
+check "Worker standard fetch() to AI Gateway still enforces API token (401)" "401" "$(curl -s -o /dev/null -w '%{http_code}' \
+  -H "Host: ai-app.$SUBDOMAIN.workers.test" \
+  -H "x-test-token: bad-token-value" \
+  "http://127.0.0.1:$GATEWAY_PORT/fetch-gw?target=$FETCH_GW_URL")"
+check "Worker fetch() to non-allowlisted loopback IP remains blocked by workerd" "True" "$(curl -s \
+  -H "Host: ai-app.$SUBDOMAIN.workers.test" \
+  "http://127.0.0.1:$GATEWAY_PORT/fetch-blocked?target=http://127.0.0.1:$MOCK_LLM_PORT/v1/models" | json '["blocked"]')"
 
 # Verify AI Gateway x Selvedge Access (hybrid mode) + AI Gateway Policies (Beta: 403 deny + Access Service Token allow).
 AIG_ACCESS_APP=$(auth -X POST "$API/accounts/$ACCOUNT/access/apps" \

@@ -267,6 +267,10 @@ runner:
   hangTimeoutSeconds: 30
   # Local disk (the pod's state emptyDir) for cached static assets.
   assetCacheMB: 1024
+  # Domain allowlist for tenant `fetch()` outbound calls that resolve to
+  # private/cluster IPs (e.g. `llm.corp.internal`, `*.corp.internal`).
+  # `gateway.aiGateway.host` is automatically allowlisted when enabled.
+  outboundAllowDomains: []
   # Process isolation granularity:
   # - `worker` (default): independent scripts run in separate workerd processes
   #   with independent memory/CPU/hang limits and idle eviction; scripts using

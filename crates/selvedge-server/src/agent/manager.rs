@@ -685,6 +685,7 @@ impl Manager {
                 }
                 _ => None,
             },
+            outbound_allow_domains: self.cfg.effective_outbound_allow_domains(),
         };
         if self.shim.is_none() && !is_isolated_worker && !scope_bundle.containers.is_empty() {
             tracing::warn!(%account, "the account has container applications, but this agent does not run containers (--containers-url)");

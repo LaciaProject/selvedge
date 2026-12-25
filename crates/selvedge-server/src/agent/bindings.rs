@@ -17,7 +17,8 @@ use http::{HeaderValue, StatusCode};
 use selvedge_core::AccountId;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Frame;
 
 use super::AgentConfig;
 use crate::data::ACCOUNT_HEADER;
@@ -179,6 +180,11 @@ pub fn serve(
     let auth = HeaderValue::from_str(&format!("Bearer {}", cfg.internal_token))?;
     let cache_dir = cfg.state_dir.join("assets").join(account.as_str());
     let worker_cache = Arc::new(crate::edge_cache::EdgeCache::new(32 << 20));
+    let outbound_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .read_timeout(std::time::Duration::from_secs(120))
+        .build()?;
     let handler = Arc::new(move |mut req: http::Request<hyper::body::Incoming>| {
         let cfg = cfg.clone();
         let account_header = account_header.clone();
@@ -188,6 +194,7 @@ pub fn serve(
         let tailed = tailed.clone();
         let obs = obs.clone();
         let http = http.clone();
+        let outbound_http = outbound_http.clone();
         let account = account.clone();
         let d1_lookup = d1_lookup.clone();
         async move {
@@ -224,6 +231,9 @@ pub fn serve(
             }
             if req.headers().contains_key(selvedge_workerd::render::AI_HEADER) {
                 return forward_ai_binding(&cfg, &http, &account, req).await;
+            }
+            if req.headers().contains_key(selvedge_workerd::render::OUTBOUND_HEADER) {
+                return forward_outbound_allowlisted(&cfg, &outbound_http, req).await;
             }
             let asset = req.headers().contains_key(selvedge_workerd::render::ASSETS_HEADER)
                 && req.method() == http::Method::GET;
@@ -599,6 +609,173 @@ async fn forward_ai_binding(
             crate::metrics::AGENT_BINDING_REQUESTS.inc(&["ai", "error"]);
             tracing::warn!(error = %e, "AI binding relay request failed");
             proxy::full(StatusCode::BAD_GATEWAY, "AI Gateway unavailable")
+        }
+    }
+}
+
+/// Largest request body forwarded through the allowlisted outbound proxy.
+const MAX_OUTBOUND_REQ_BYTES: usize = 32 << 20;
+
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+/// Relays tenant `fetch()` requests whose destination hostname matches the
+/// operator-configured outbound allowlist (`SELVEDGE_AI_GATEWAY_HOST` and
+/// `SELVEDGE_OUTBOUND_ALLOW_DOMAINS`). Re-validates the URL in Rust and
+/// disables HTTP redirects to prevent SSRF pivots to private IPs.
+async fn forward_outbound_allowlisted(
+    cfg: &AgentConfig,
+    outbound_http: &reqwest::Client,
+    mut req: http::Request<hyper::body::Incoming>,
+) -> http::Response<Body> {
+    let raw_url = match req
+        .headers()
+        .get(selvedge_workerd::render::OUTBOUND_URL_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    {
+        Some(u) if !u.is_empty() => u,
+        _ => {
+            crate::metrics::AGENT_BINDING_REQUESTS.inc(&["outbound", "4xx"]);
+            return proxy::full(StatusCode::BAD_REQUEST, "missing outbound target URL");
+        }
+    };
+
+    let parsed = match url::Url::parse(&raw_url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        _ => {
+            crate::metrics::AGENT_BINDING_REQUESTS.inc(&["outbound", "4xx"]);
+            return proxy::full(StatusCode::BAD_REQUEST, "invalid outbound target URL");
+        }
+    };
+
+    let Some(host) = parsed.host_str().map(str::to_owned) else {
+        crate::metrics::AGENT_BINDING_REQUESTS.inc(&["outbound", "4xx"]);
+        return proxy::full(StatusCode::BAD_REQUEST, "missing outbound target host");
+    };
+
+    let allow_domains = cfg.effective_outbound_allow_domains();
+    if !selvedge_workerd::matches_outbound_domain(&host, &allow_domains) {
+        crate::metrics::AGENT_BINDING_REQUESTS.inc(&["outbound", "4xx"]);
+        return proxy::full(StatusCode::FORBIDDEN, "outbound host is not allowlisted");
+    }
+
+    // Fast path for the platform's own AI Gateway when a direct local/internal
+    // gateway URL is configured (e.g. `selvedge all`). Never inject
+    // `x-selvedge-ai-internal` so standard API Key / Access / Policies apply.
+    let is_own_ai_gw = cfg
+        .ai_gateway_host
+        .as_deref()
+        .and_then(selvedge_workerd::normalize_outbound_domain)
+        .is_some_and(|h| h == host.to_ascii_lowercase().trim_end_matches('.'));
+    if is_own_ai_gw && let Some(gw_url) = cfg.ai_gateway_url.as_deref().filter(|s| !s.is_empty()) {
+        proxy::strip_internal(req.headers_mut());
+        let host_hdr = match parsed.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.clone(),
+        };
+        if let Ok(v) = HeaderValue::from_str(&host_hdr) {
+            req.headers_mut().insert(http::header::HOST, v);
+        }
+        let target_pq = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_owned(),
+        };
+        if let Ok(uri) = target_pq.parse::<http::Uri>() {
+            *req.uri_mut() = uri;
+        }
+        let addr = gw_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or(gw_url)
+            .to_owned();
+        let sent = proxy::POOL
+            .request(&addr, crate::tls::Role::Gateway, req.map(http_body_util::BodyExt::boxed))
+            .await;
+        let code = sent.as_ref().map_or("error", |r| crate::metrics::code_class(r.status()));
+        crate::metrics::AGENT_BINDING_REQUESTS.inc(&["outbound", code]);
+        return match sent {
+            Ok(r) => r,
+            Err(proxy::Failed::Sent(e) | proxy::Failed::NotSent(_, e)) => {
+                tracing::warn!(error = %e, host = %host, "allowlisted outbound request to AI Gateway failed");
+                proxy::full(StatusCode::BAD_GATEWAY, "outbound target unavailable")
+            }
+        };
+    }
+
+    let method = req.method().clone();
+    let mut forwarded_headers = Vec::new();
+    for (k, v) in req.headers() {
+        let lower = k.as_str();
+        if lower.starts_with("x-selvedge-")
+            || is_hop_by_hop(lower)
+            || lower == "host"
+            || lower == "content-length"
+            || lower == "accept-encoding"
+        {
+            continue;
+        }
+        forwarded_headers.push((k.clone(), v.clone()));
+    }
+    let body = match http_body_util::Limited::new(req.into_body(), MAX_OUTBOUND_REQ_BYTES).collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(_) => {
+            crate::metrics::AGENT_BINDING_REQUESTS.inc(&["outbound", "4xx"]);
+            return proxy::full(StatusCode::PAYLOAD_TOO_LARGE, "outbound request body too large");
+        }
+    };
+
+    let mut out = outbound_http.request(method, parsed.as_str());
+    for (k, v) in forwarded_headers {
+        out = out.header(k, v);
+    }
+    if !body.is_empty() {
+        out = out.body(body);
+    }
+    match out.send().await {
+        Ok(mut resp) => {
+            let status = resp.status();
+            let code = crate::metrics::code_class(status);
+            crate::metrics::AGENT_BINDING_REQUESTS.inc(&["outbound", code]);
+            let mut builder = http::Response::builder().status(status);
+            for (k, v) in resp.headers() {
+                if !is_hop_by_hop(k.as_str()) {
+                    builder = builder.header(k, v);
+                }
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::convert::Infallible>>(32);
+            tokio::spawn(async move {
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if !chunk.is_empty() && tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let out_stream =
+                futures::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|item| (item, rx)) });
+            let stream_body: Body = StreamBody::new(out_stream).map_err(|e| match e {}).boxed();
+            builder
+                .body(stream_body)
+                .unwrap_or_else(|_| proxy::full(StatusCode::BAD_GATEWAY, "outbound response build failed"))
+        }
+        Err(e) => {
+            crate::metrics::AGENT_BINDING_REQUESTS.inc(&["outbound", "error"]);
+            tracing::warn!(error = %e, host = %host, "allowlisted outbound request failed");
+            proxy::full(StatusCode::BAD_GATEWAY, "outbound target unavailable")
         }
     }
 }

@@ -411,6 +411,7 @@ export type AccessApp = {
   account_id: string;
   name: string;
   type?: string;
+  managed_resource_id?: string | null;
   domain: string;
   self_hosted_domains?: string[];
   aud: string;
@@ -424,6 +425,53 @@ export type AccessApp = {
   policies: AccessPolicy[];
   created_at: string;
   updated_at: string;
+};
+
+export type AccountOwnedDomains = {
+  workers_dev_suffix?: string | null;
+  worker_hosts: string[];
+  zones: string[];
+  custom_domains: string[];
+  r2_dev_hosts: string[];
+  ai_gateways: { id: string; domain: string }[];
+};
+
+export type AccessUserSummary = {
+  email: string;
+  name: string | null;
+  idp_name: string | null;
+  active_sessions: number;
+  total_sessions: number;
+  device_count: number;
+  last_seen_at: string;
+  last_ip: string | null;
+  last_country: string | null;
+  apps_accessed: string[];
+};
+
+export type AccessSession = {
+  id: string;
+  account_id: string;
+  app_id: string;
+  app_name: string;
+  app_domain: string;
+  user_email: string;
+  user_name: string | null;
+  user_sub: string;
+  idp_id: string | null;
+  idp_name: string | null;
+  client_ip: string | null;
+  country: string | null;
+  user_agent: string | null;
+  device_os: string;
+  device_browser: string;
+  device_type: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  active: boolean;
 };
 
 export type AccessServiceToken = {
@@ -874,6 +922,44 @@ export type AiAnalyticsReport = {
   by_provider: AiAnalyticsBreakdown[];
   by_tier: AiAnalyticsBreakdown[];
   by_user: AiAnalyticsBreakdown[];
+};
+
+export type AiWholesaleUsageByModel = {
+  provider: string;
+  model: string;
+  requests: number;
+  errors: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+};
+
+export type PlatformModelPriceSummary = {
+  model: string;
+  input_per_1m_micros: number;
+  output_per_1m_micros: number;
+  cache_read_per_1m_micros: number;
+  cache_write_per_1m_micros: number;
+};
+
+export type PlatformProviderSummary = {
+  provider: string;
+  display_name: string;
+  api_protocol?: string;
+  models?: string[];
+  model_prices?: PlatformModelPriceSummary[];
+  has_byok_override?: boolean;
+  is_custom?: boolean;
+};
+
+export type AiAccountCreditsOverview = {
+  ai_gateway_host?: string | null;
+  credits: AiAccountCredits;
+  ledger: AiCreditLedgerEntry[];
+  platform_providers: PlatformProviderSummary[];
+  byok_providers?: string[];
+  usage_by_model?: AiWholesaleUsageByModel[];
+  usage_hours?: number;
 };
 
 export type AiDataset = {

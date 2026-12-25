@@ -25,6 +25,10 @@ pub fn routes() -> Router<State> {
             "/client/v4/accounts/{account}/ai-gateway/gateways/{id}",
             get(get_gateway).put(update_gateway).delete(delete_gateway),
         )
+        .route(
+            "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/access-app",
+            post(provision_gateway_access_app),
+        )
         // Tenant BYOK Provider Keys & Model Discovery
         .route(
             "/client/v4/accounts/{account}/ai-gateway/gateways/{id}/provider-keys",
@@ -166,6 +170,9 @@ struct GatewayBody {
     access_mode: String,
     #[serde(default)]
     access_app_id: Option<String>,
+    /// Optional reusable Access Policy IDs to sync onto the managed AI Gateway Access app.
+    #[serde(default)]
+    access_policy_ids: Option<Vec<String>>,
 }
 
 fn validate_gateway(id_raw: &str, body: GatewayBody) -> ApiResult<AiGatewayInput> {
@@ -230,6 +237,124 @@ async fn get_gateway(
     Ok(ok(json!(gw)))
 }
 
+async fn ensure_managed_gateway_access_app(
+    state: &State,
+    account: &selvedge_core::AccountId,
+    gateway_id: &str,
+    policy_ids: Option<&[String]>,
+) -> ApiResult<selvedge_store::access::AccessApp> {
+    let host =
+        state.ai_gateway_host.as_deref().map(str::trim).filter(|h| !h.is_empty()).ok_or_else(|| {
+            ApiError::bad_request(
+                "SELVEDGE_AI_GATEWAY_HOST must be configured before enabling managed Access on an AI Gateway",
+            )
+        })?;
+    let domain = format!("{}/v1/{}/{}", host.to_ascii_lowercase(), account.as_str(), gateway_id);
+    let refs: Option<Vec<(String, i32)>> = policy_ids.map(|ids| {
+        ids.iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let id = id.trim();
+                (!id.is_empty()).then(|| (id.to_owned(), (i as i32) + 1))
+            })
+            .collect()
+    });
+    if let Some(existing) = state.db.find_managed_access_app(account, "ai_gateway", gateway_id).await? {
+        if let Some(ref policy_refs) = refs {
+            let updated = state
+                .db
+                .update_access_app(
+                    account,
+                    &existing.id,
+                    selvedge_store::access::AppInput {
+                        name: &existing.name,
+                        app_type: "ai_gateway",
+                        managed_resource_id: Some(gateway_id),
+                        domain: &domain,
+                        self_hosted_domains: &[],
+                        session_duration: existing.session_duration,
+                        enabled: existing.enabled,
+                        allowed_idps: &existing.allowed_idps,
+                        auto_redirect_to_identity: existing.auto_redirect_to_identity,
+                        http_only_cookie_attribute: existing.http_only_cookie_attribute,
+                        same_site_cookie_attribute: &existing.same_site_cookie_attribute,
+                        app_launcher_visible: existing.app_launcher_visible,
+                        policies: Some(policy_refs.as_slice()),
+                    },
+                )
+                .await?
+                .unwrap_or(existing);
+            return Ok(updated);
+        }
+        return Ok(existing);
+    }
+    let _ = crate::access::ensure_active_key(&state.db, &state.secrets).await?;
+    let app_name = format!("AI Gateway: {gateway_id}");
+    let app = state
+        .db
+        .create_access_app(
+            account,
+            selvedge_store::access::AppInput {
+                name: &app_name,
+                app_type: "ai_gateway",
+                managed_resource_id: Some(gateway_id),
+                domain: &domain,
+                self_hosted_domains: &[],
+                session_duration: 86_400,
+                enabled: true,
+                allowed_idps: &[],
+                auto_redirect_to_identity: false,
+                http_only_cookie_attribute: true,
+                same_site_cookie_attribute: "lax",
+                app_launcher_visible: false,
+                policies: refs.as_deref(),
+            },
+        )
+        .await?;
+    Ok(app)
+}
+
+#[derive(Deserialize, Default)]
+struct ProvisionAccessAppBody {
+    #[serde(default)]
+    policy_ids: Option<Vec<String>>,
+}
+
+async fn provision_gateway_access_app(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, id)): Path<(String, String)>,
+    JsonBody(body): JsonBody<ProvisionAccessAppBody>,
+) -> ApiResult<Response> {
+    let account_id = account_access(&state, &caller, &account).await?;
+    let gw = state
+        .db
+        .get_ai_gateway(account_id.as_str(), &id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("AI Gateway not found"))?;
+    let app = ensure_managed_gateway_access_app(&state, &account_id, &id, body.policy_ids.as_deref()).await?;
+    if gw.access_app_id.as_deref() != Some(app.id.as_str()) {
+        let updated_input = AiGatewayInput {
+            id: gw.id.clone(),
+            auth_required: gw.auth_required,
+            byok_only: gw.byok_only,
+            collect_logs: gw.collect_logs,
+            log_retention_days: gw.log_retention_days,
+            cache_enabled: gw.cache_enabled,
+            cache_ttl_secs: gw.cache_ttl_secs,
+            rate_limit_rpm: gw.rate_limit_rpm,
+            rate_limit_tpm: gw.rate_limit_tpm,
+            rate_limit_technique: gw.rate_limit_technique.clone(),
+            guardrails_json: gw.guardrails_json.clone(),
+            otlp_destinations: gw.otlp_destinations.clone(),
+            access_mode: gw.access_mode.clone(),
+            access_app_id: Some(app.id.clone()),
+        };
+        let _ = state.db.update_ai_gateway(account_id.as_str(), &id, &updated_input).await?;
+    }
+    Ok(ok(json!(app)))
+}
+
 async fn create_gateway(
     AxState(state): AxState<State>,
     caller: Caller,
@@ -238,7 +363,26 @@ async fn create_gateway(
 ) -> ApiResult<Response> {
     let account_id = account_access(&state, &caller, &account).await?;
     let id = body.id.clone().unwrap_or_default();
-    let input = validate_gateway(&id, body)?;
+    let policy_ids = body.access_policy_ids.clone();
+    let mut input = validate_gateway(&id, body)?;
+    if input.access_mode != "disabled" {
+        if let Some(ref app_id) = input.access_app_id {
+            let app =
+                state.db.get_access_app(&account_id, app_id).await?.ok_or_else(|| {
+                    ApiError::bad_request("Bound Access application not found in this account")
+                })?;
+            if app.app_type == "ai_gateway" && policy_ids.is_some() {
+                let _ =
+                    ensure_managed_gateway_access_app(&state, &account_id, &input.id, policy_ids.as_deref())
+                        .await?;
+            }
+        } else if state.ai_gateway_host.as_deref().is_some_and(|h| !h.trim().is_empty()) {
+            let app =
+                ensure_managed_gateway_access_app(&state, &account_id, &input.id, policy_ids.as_deref())
+                    .await?;
+            input.access_app_id = Some(app.id);
+        }
+    }
     let gw = state.db.create_ai_gateway(account_id.as_str(), &input).await.map_err(|e| {
         if e.to_string().contains("unique") || e.to_string().contains("duplicate") {
             ApiError::new(
@@ -260,7 +404,24 @@ async fn update_gateway(
     JsonBody(body): JsonBody<GatewayBody>,
 ) -> ApiResult<Response> {
     let account_id = account_access(&state, &caller, &account).await?;
-    let input = validate_gateway(&id, body)?;
+    let policy_ids = body.access_policy_ids.clone();
+    let mut input = validate_gateway(&id, body)?;
+    if input.access_mode != "disabled" {
+        if let Some(ref app_id) = input.access_app_id {
+            let app =
+                state.db.get_access_app(&account_id, app_id).await?.ok_or_else(|| {
+                    ApiError::bad_request("Bound Access application not found in this account")
+                })?;
+            if app.app_type == "ai_gateway" && policy_ids.is_some() {
+                let _ = ensure_managed_gateway_access_app(&state, &account_id, &id, policy_ids.as_deref())
+                    .await?;
+            }
+        } else if state.ai_gateway_host.as_deref().is_some_and(|h| !h.trim().is_empty()) {
+            let app =
+                ensure_managed_gateway_access_app(&state, &account_id, &id, policy_ids.as_deref()).await?;
+            input.access_app_id = Some(app.id);
+        }
+    }
     let gw = state
         .db
         .update_ai_gateway(account_id.as_str(), &id, &input)
@@ -277,6 +438,9 @@ async fn delete_gateway(
     let account_id = account_access(&state, &caller, &account).await?;
     if !state.db.delete_ai_gateway(account_id.as_str(), &id).await? {
         return Err(ApiError::not_found("AI Gateway not found"));
+    }
+    if let Some(app) = state.db.find_managed_access_app(&account_id, "ai_gateway", &id).await? {
+        let _ = state.db.delete_access_app(&account_id, &app.id).await;
     }
     Ok(ok(json!({ "id": id })))
 }
@@ -874,14 +1038,26 @@ async fn delete_dataset(
     Ok(ok(json!({ "id": dataset_id })))
 }
 
+#[derive(Deserialize)]
+struct CreditsQuery {
+    hours: Option<i64>,
+    gateway_id: Option<String>,
+}
+
 async fn get_account_credits(
     AxState(state): AxState<State>,
     caller: Caller,
     Path(account): Path<String>,
+    Query(q): Query<CreditsQuery>,
 ) -> ApiResult<Response> {
     let account_id = account_access(&state, &caller, &account).await?;
+    let usage_hours = q.hours.unwrap_or(168).clamp(1, 720);
+    let gw_filter = q.gateway_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let credits = state.db.get_ai_account_credits(account_id.as_str()).await?;
     let ledger = state.db.list_ai_credit_ledger(account_id.as_str(), 50).await?;
+    let prices = state.db.list_ai_model_prices(Some(account_id.as_str())).await?;
+    let byok_providers = state.db.list_account_byok_providers(account_id.as_str(), gw_filter).await?;
+    let usage_by_model = state.db.query_ai_wholesale_usage(account_id.as_str(), usage_hours).await?;
     let providers: Vec<_> = state
         .db
         .list_ai_platform_providers(&state.secrets)
@@ -891,11 +1067,36 @@ async fn get_account_credits(
             p.enabled && (p.default_allowed || p.allowed_accounts.iter().any(|a| a == account_id.as_str()))
         })
         .map(|p| {
+            let has_byok_override = byok_providers.iter().any(|b| b == &p.provider);
+            let mut model_names = p.models.clone();
+            for pr in &prices {
+                if pr.provider == p.provider && !model_names.iter().any(|m| m == &pr.model) {
+                    model_names.push(pr.model.clone());
+                }
+            }
+            let model_prices: Vec<_> = model_names
+                .iter()
+                .map(|m| {
+                    let matched = prices
+                        .iter()
+                        .find(|pr| pr.provider == p.provider && pr.model == *m && pr.account_id.is_some())
+                        .or_else(|| prices.iter().find(|pr| pr.provider == p.provider && pr.model == *m));
+                    json!({
+                        "model": m,
+                        "input_per_1m_micros": matched.map_or(0, |pr| pr.input_per_1m_micros),
+                        "output_per_1m_micros": matched.map_or(0, |pr| pr.output_per_1m_micros),
+                        "cache_read_per_1m_micros": matched.map_or(0, |pr| pr.cache_read_per_1m_micros),
+                        "cache_write_per_1m_micros": matched.map_or(0, |pr| pr.cache_write_per_1m_micros),
+                    })
+                })
+                .collect();
             json!({
                 "provider": p.provider,
                 "display_name": p.display_name,
                 "api_protocol": p.api_protocol,
                 "models": p.models,
+                "model_prices": model_prices,
+                "has_byok_override": has_byok_override,
                 "is_custom": p.provider.starts_with("custom/"),
             })
         })
@@ -905,6 +1106,9 @@ async fn get_account_credits(
         "credits": credits,
         "ledger": ledger,
         "platform_providers": providers,
+        "byok_providers": byok_providers,
+        "usage_by_model": usage_by_model,
+        "usage_hours": usage_hours,
     })))
 }
 

@@ -18,7 +18,8 @@ pub fn is_experimental_flag(flag: &str) -> bool {
 
 pub use render::{
     ClusterOptions, ContainerOptions, IsolationPlan, ModuleSource, RenderOptions, Rendered,
-    isolated_worker_bundle, partition_bundle, process_fingerprint, render, render_isolated_worker,
-    render_shared_subset, shared_subset_bundle, workerd_max_date,
+    isolated_worker_bundle, matches_outbound_domain, normalize_outbound_domain, partition_bundle,
+    process_fingerprint, render, render_isolated_worker, render_shared_subset, shared_subset_bundle,
+    workerd_max_date,
 };
 pub use supervisor::WorkerdProcess;

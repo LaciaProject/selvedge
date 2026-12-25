@@ -777,6 +777,13 @@ fn try_verify_access_identity(
         let Ok(claims) = crate::access::verify_jwt(raw_jwt, &ctx.table.jwks, &app.aud, now) else {
             return Err(aig_error(StatusCode::UNAUTHORIZED, 2003, "Invalid or expired Selvedge Access JWT"));
         };
+        if crate::access::is_session_revoked(&ctx.table, &claims) {
+            return Err(aig_error(
+                StatusCode::UNAUTHORIZED,
+                2003,
+                "Selvedge Access session has been revoked",
+            ));
+        }
         return match crate::access::evaluate_app(
             app,
             &crate::access::EvalContext {

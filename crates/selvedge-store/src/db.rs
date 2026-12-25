@@ -42,6 +42,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (34, include_str!("../migrations/0034_ai_provider_protocol.sql")),
     (35, include_str!("../migrations/0035_token_permissions.sql")),
     (36, include_str!("../migrations/0036_ai_gateway_policies.sql")),
+    (37, include_str!("../migrations/0037_access_sessions_and_managed_apps.sql")),
 ];
 
 /// An arbitrary constant identifying Selvedge's migration lock.

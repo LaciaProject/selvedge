@@ -106,6 +106,7 @@ export default {
         do_storage_dir: dir.path().join("do"),
         cluster: None,
         containers: None,
+        outbound_allow_domains: vec![],
     };
     let src = |sha: &str| {
         blobs
@@ -237,6 +238,7 @@ export default {
         do_storage_dir: dir.path().join("do"),
         cluster: None,
         containers: None,
+        outbound_allow_domains: vec![],
     };
     let blobs = [app.to_vec(), encoded];
     let src = |sha: &str| {
@@ -314,6 +316,7 @@ async fn a_busy_loop_stops_the_health_worker() {
         do_storage_dir: dir.path().join("do"),
         cluster: None,
         containers: None,
+        outbound_allow_domains: vec![],
     };
     let src = |_: &str| Ok(code.to_vec());
     let rendered = render(&bundle, &opts, &src).unwrap();
@@ -421,6 +424,7 @@ export default {
         do_storage_dir: dir.path().join("do"),
         cluster: None,
         containers: None,
+        outbound_allow_domains: vec![],
     };
     let src = |_: &str| Ok(code.to_vec());
     let rendered = render(&bundle, &opts, &src).unwrap();

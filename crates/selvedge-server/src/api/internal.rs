@@ -51,13 +51,15 @@ async fn routes_table(
     let patterns = state.db.pattern_routes().await?;
     // Access apps, reusable access groups, service tokens and public JWKS (RFC 0005, RFC 0009).
     let access_apps = state.db.list_all_enabled_access_apps().await?;
-    let (access_groups, access_tokens, access_jwks) = if access_apps.is_empty() {
-        (Vec::new(), Vec::new(), Vec::new())
+    let (access_groups, access_tokens, access_jwks, revoked_sessions) = if access_apps.is_empty() {
+        (Vec::new(), Vec::new(), Vec::new(), std::collections::HashSet::new())
     } else {
         let groups = state.db.list_all_access_groups().await?;
         let tokens = state.db.list_all_gateway_service_tokens().await?;
         let jwks = crate::access::public_jwks(&state.db, &state.secrets).await?;
-        (groups, tokens, jwks)
+        let revoked: std::collections::HashSet<String> =
+            state.db.list_active_revoked_access_sessions().await?.into_iter().collect();
+        (groups, tokens, jwks, revoked)
     };
     let access = crate::access::GatewayAccessTable {
         dash_url: state.dash_url.clone(),
@@ -65,6 +67,7 @@ async fn routes_table(
         apps: access_apps,
         groups: access_groups,
         service_tokens: access_tokens,
+        revoked_sessions,
     };
     let governance = state.db.gateway_governance(&state.default_quotas).await?;
     let edge = state.db.gateway_edge_table().await?;
@@ -384,6 +387,7 @@ async fn access_service_jwt(
     let claims = crate::access::AccessClaims {
         aud: vec![app.aud],
         sub: body.token_id,
+        sid: None,
         email: None,
         groups: Vec::new(),
         idp_id: None,

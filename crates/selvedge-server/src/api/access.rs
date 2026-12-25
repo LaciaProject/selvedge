@@ -25,7 +25,8 @@ use crate::error::{ApiError, ApiResult, ok};
 
 pub fn routes() -> Router<State> {
     Router::new()
-        // Applications
+        // Applications & Available Owned Domains
+        .route("/client/v4/accounts/{account}/access/available_domains", get(list_available_domains))
         .route("/client/v4/accounts/{account}/access/apps", get(list_apps).post(create_app))
         .route(
             "/client/v4/accounts/{account}/access/apps/{app}",
@@ -40,6 +41,11 @@ pub fn routes() -> Router<State> {
             put(update_app_policy).delete(detach_app_policy),
         )
         .route("/client/v4/accounts/{account}/access/apps/{app}/test", post(test_app_policies))
+        // Cloudflare One Users, Devices & Active Sessions
+        .route("/client/v4/accounts/{account}/access/users", get(list_users))
+        .route("/client/v4/accounts/{account}/access/users/sessions", get(list_user_sessions))
+        .route("/client/v4/accounts/{account}/access/users/revoke", post(revoke_user_sessions))
+        .route("/client/v4/accounts/{account}/access/sessions/{sid}/revoke", post(revoke_session))
         // Reusable account-level policies
         .route(
             "/client/v4/accounts/{account}/access/policies",
@@ -153,6 +159,78 @@ fn check_app_body(b: &AppBody) -> ApiResult<(String, String)> {
     Ok((name.to_owned(), same_site))
 }
 
+fn actor_label(caller: &Caller) -> String {
+    match &caller.0 {
+        selvedge_store::Principal::Admin => "admin".into(),
+        selvedge_store::Principal::Account { .. } => "api-token".into(),
+        selvedge_store::Principal::User { id, .. } => format!("user:{id}"),
+    }
+}
+
+async fn verify_owned_domains_and_uniqueness(
+    state: &State,
+    account: &selvedge_core::AccountId,
+    primary: &str,
+    extras: &[String],
+    exclude_app_id: Option<&str>,
+) -> ApiResult<()> {
+    let owned = state
+        .db
+        .list_account_owned_domains(
+            account,
+            state.workers_dev_zone.as_deref(),
+            state.r2_dev_zone.as_deref(),
+            state.ai_gateway_host.as_deref(),
+        )
+        .await?;
+    let mut domains = vec![normalize_domain(primary).map_err(|e| ApiError::bad_request(e.to_string()))?];
+    for extra in extras {
+        if !extra.trim().is_empty() {
+            let norm = normalize_domain(extra).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            if !domains.contains(&norm) {
+                domains.push(norm);
+            }
+        }
+    }
+    for d in &domains {
+        if !owned.owns_domain(d) {
+            return Err(ApiError::new(
+                http::StatusCode::FORBIDDEN,
+                10012,
+                format!(
+                    "Domain `{d}` is not owned by this account. Select a domain from your account's Zones, Workers, R2 custom domains, or AI Gateways."
+                ),
+            ));
+        }
+        if state.db.access_domain_conflict(d, exclude_app_id).await?.is_some() {
+            return Err(ApiError::new(
+                http::StatusCode::CONFLICT,
+                10013,
+                format!("Domain `{d}` is already protected by another Access application."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn list_available_domains(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+) -> ApiResult<Response> {
+    let account = account_access(&state, &caller, &account).await?;
+    let owned = state
+        .db
+        .list_account_owned_domains(
+            &account,
+            state.workers_dev_zone.as_deref(),
+            state.r2_dev_zone.as_deref(),
+            state.ai_gateway_host.as_deref(),
+        )
+        .await?;
+    Ok(ok(json!(owned)))
+}
+
 async fn list_apps(
     AxState(state): AxState<State>,
     caller: Caller,
@@ -171,6 +249,8 @@ async fn create_app(
 ) -> ApiResult<Response> {
     let account = account_access(&state, &caller, &account).await?;
     let (name, same_site) = check_app_body(&body)?;
+    verify_owned_domains_and_uniqueness(&state, &account, &body.domain, &body.self_hosted_domains, None)
+        .await?;
     super::enforce_quota(&state, &account, super::QuotaResource::AccessApps).await?;
     let _ = crate::access::ensure_active_key(&state.db, &state.secrets).await?;
     let policy_refs = body.policies.as_deref().map(normalize_policy_refs);
@@ -180,6 +260,8 @@ async fn create_app(
             &account,
             AppInput {
                 name: &name,
+                app_type: "self_hosted",
+                managed_resource_id: None,
                 domain: &body.domain,
                 self_hosted_domains: &body.self_hosted_domains,
                 session_duration: body.session_duration,
@@ -217,7 +299,26 @@ async fn update_app(
     JsonBody(body): JsonBody<AppBody>,
 ) -> ApiResult<Response> {
     let account = account_access(&state, &caller, &account).await?;
+    let existing = state
+        .db
+        .get_access_app(&account, &app_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Access application not found"))?;
     let (name, same_site) = check_app_body(&body)?;
+    let is_managed_aig = existing.app_type == "ai_gateway";
+    let effective_domain = if is_managed_aig { existing.domain.as_str() } else { body.domain.as_str() };
+    let empty_extras: Vec<String> = Vec::new();
+    let effective_extras: &[String] = if is_managed_aig { &empty_extras } else { &body.self_hosted_domains };
+    if !is_managed_aig {
+        verify_owned_domains_and_uniqueness(
+            &state,
+            &account,
+            effective_domain,
+            effective_extras,
+            Some(&app_id),
+        )
+        .await?;
+    }
     let policy_refs = body.policies.as_deref().map(normalize_policy_refs);
     let app = state
         .db
@@ -226,8 +327,10 @@ async fn update_app(
             &app_id,
             AppInput {
                 name: &name,
-                domain: &body.domain,
-                self_hosted_domains: &body.self_hosted_domains,
+                app_type: existing.app_type.as_str(),
+                managed_resource_id: existing.managed_resource_id.as_deref(),
+                domain: effective_domain,
+                self_hosted_domains: effective_extras,
                 session_duration: body.session_duration,
                 enabled: body.enabled,
                 allowed_idps: &body.allowed_idps,
@@ -881,12 +984,88 @@ async fn rotate_keys(
     Ok(ok(json!({ "rotated_kid": active.kid, "alg": active.alg.as_str(), "keys": keys })))
 }
 
+// ---- Cloudflare One Users, Devices & Active Sessions ----
+
+#[derive(Deserialize)]
+struct UsersQuery {
+    search: Option<String>,
+}
+
+async fn list_users(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+    Query(q): Query<UsersQuery>,
+) -> ApiResult<Response> {
+    let account = account_access(&state, &caller, &account).await?;
+    let users = state.db.list_access_users(&account, q.search.as_deref()).await?;
+    Ok(ok(json!(users)))
+}
+
+#[derive(Deserialize)]
+struct UserSessionsQuery {
+    email: Option<String>,
+    app_id: Option<String>,
+    #[serde(default)]
+    active_only: bool,
+    limit: Option<i64>,
+}
+
+async fn list_user_sessions(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+    Query(q): Query<UserSessionsQuery>,
+) -> ApiResult<Response> {
+    let account = account_access(&state, &caller, &account).await?;
+    let email = q.email.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let app_id = q.app_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(100).clamp(1, 200);
+    let sessions = state.db.list_access_sessions(&account, email, app_id, q.active_only, limit).await?;
+    Ok(ok(json!(sessions)))
+}
+
+async fn revoke_session(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path((account, sid)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let account = account_access(&state, &caller, &account).await?;
+    let actor = actor_label(&caller);
+    if !state.db.revoke_access_session(&account, &sid, Some(&actor)).await? {
+        return Err(ApiError::not_found("Access session not found"));
+    }
+    Ok(ok(json!({ "id": sid, "revoked": true })))
+}
+
+#[derive(Deserialize)]
+struct RevokeUserBody {
+    email: String,
+}
+
+async fn revoke_user_sessions(
+    AxState(state): AxState<State>,
+    caller: Caller,
+    Path(account): Path<String>,
+    JsonBody(body): JsonBody<RevokeUserBody>,
+) -> ApiResult<Response> {
+    let account = account_access(&state, &caller, &account).await?;
+    let email = body.email.trim();
+    if email.is_empty() {
+        return Err(ApiError::bad_request("email is required"));
+    }
+    let actor = actor_label(&caller);
+    let revoked = state.db.revoke_user_access_sessions(&account, email, Some(&actor)).await?;
+    Ok(ok(json!({ "email": email, "revoked_count": revoked })))
+}
+
 // ---- Access Authentication Logs (RFC 0010) ----
 
 #[derive(Deserialize)]
 struct AuthLogsQuery {
     app_id: Option<String>,
     outcome: Option<String>,
+    email: Option<String>,
     limit: Option<i64>,
 }
 
@@ -899,7 +1078,8 @@ async fn list_auth_logs(
     let account = account_access(&state, &caller, &account).await?;
     let app_id = q.app_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let outcome = q.outcome.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let email = q.email.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let logs = state.db.list_access_auth_logs(&account, app_id, outcome, limit).await?;
+    let logs = state.db.list_access_auth_logs(&account, app_id, outcome, email, limit).await?;
     Ok(ok(json!(logs)))
 }

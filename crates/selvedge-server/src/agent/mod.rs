@@ -116,6 +116,14 @@ pub struct AgentConfig {
     pub api_url: String,
     /// Optional internal gateway URL for `env.AI` / `env.AI.gateway(id)` forwarding (RFC 0014).
     pub ai_gateway_url: Option<String>,
+    /// Dedicated AI Gateway hostname (e.g. `ai.example.com`). Automatically
+    /// added to the worker outbound domain allowlist so tenant `fetch()` / SDKs
+    /// can reach the platform's own AI Gateway even when it resolves privately.
+    pub ai_gateway_host: Option<String>,
+    /// Additional operator-allowlisted outbound domain patterns (`llm.corp.internal`,
+    /// `*.corp.internal`) reachable from tenant `fetch()` via the runner's
+    /// controlled outbound proxy.
+    pub outbound_allow_domains: Vec<String>,
     /// The data service, `host:port`.
     pub data_addr: String,
     pub internal_token: String,
@@ -141,6 +149,24 @@ pub struct AgentConfig {
     pub hang_timeout: Option<Duration>,
     /// Run Durable Objects' containers (RFC 0002).
     pub containers: Option<dockershim::ContainersConfig>,
+}
+
+impl AgentConfig {
+    /// Returns the deduplicated, normalized list of domain patterns allowed to
+    /// bypass `workerd`'s default `deny = ["private", "local"]` outbound rule,
+    /// combining `ai_gateway_host` (when set) with `outbound_allow_domains`.
+    pub fn effective_outbound_allow_domains(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for raw in self.ai_gateway_host.iter().chain(self.outbound_allow_domains.iter()) {
+            if let Some(norm) = selvedge_workerd::normalize_outbound_domain(raw)
+                && seen.insert(norm.clone())
+            {
+                out.push(norm);
+            }
+        }
+        out
+    }
 }
 
 pub async fn run(cfg: AgentConfig, shutdown: impl std::future::Future<Output = ()>) -> Result<()> {

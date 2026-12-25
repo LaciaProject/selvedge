@@ -577,14 +577,33 @@ fn app_allows_idp(app: &selvedge_store::access::AccessApp, idp_id: &str) -> bool
     app.allowed_idps.is_empty() || app.allowed_idps.iter().any(|x| x == idp_id)
 }
 
+struct AccessLoginActor<'a> {
+    sub: &'a str,
+    email: Option<&'a str>,
+    name: Option<&'a str>,
+    groups: &'a [String],
+    idp_id: Option<&'a str>,
+    idp_name: Option<&'a str>,
+}
+
+fn header_client_ip(headers: &HeaderMap) -> Option<String> {
+    for key in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
+        if let Some(raw) = headers.get(key).and_then(|v| v.to_str().ok()) {
+            let first = raw.split(',').next().map(str::trim).unwrap_or("");
+            if !first.is_empty() {
+                return Some(first.to_owned());
+            }
+        }
+    }
+    None
+}
+
 async fn issue_access_redirect(
     d: &Dash,
+    headers: &HeaderMap,
     app: &selvedge_store::access::AccessApp,
     redirect_url: &url::Url,
-    sub: &str,
-    email: Option<&str>,
-    groups: &[String],
-    idp_id: Option<&str>,
+    actor: AccessLoginActor<'_>,
 ) -> Response {
     let groups_table = match app.account_id.parse::<selvedge_core::AccountId>() {
         Ok(acct) => match d.api.db.list_access_groups(&acct).await {
@@ -596,11 +615,17 @@ async fn issue_access_redirect(
     let outcome = crate::access::evaluate_app(
         app,
         &crate::access::EvalContext {
-            identity: Some(crate::access::UserIdentity { email, groups, idp_id }),
+            identity: Some(crate::access::UserIdentity {
+                email: actor.email,
+                groups: actor.groups,
+                idp_id: actor.idp_id,
+            }),
             groups_table: &groups_table,
             ..Default::default()
         },
     );
+    let client_ip = header_client_ip(headers);
+    let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(str::to_owned);
     match outcome {
         crate::access::EvalOutcome::AllowUser { ref policy_name, .. }
         | crate::access::EvalOutcome::Bypass { ref policy_name, .. } => {
@@ -610,22 +635,50 @@ async fn issue_access_redirect(
             };
             let now = crate::access::unix_now();
             let duration = crate::access::effective_session_duration(app, &outcome);
+            let exp = now + duration as i64;
+            let sid = selvedge_core::new_uuid_v7();
             let claims = crate::access::AccessClaims {
                 aud: vec![app.aud.clone()],
-                sub: sub.to_owned(),
-                email: email.map(str::to_owned),
-                groups: groups.to_vec(),
-                idp_id: idp_id.map(str::to_owned),
+                sub: actor.sub.to_owned(),
+                sid: Some(sid.clone()),
+                email: actor.email.map(str::to_owned),
+                groups: actor.groups.to_vec(),
+                idp_id: actor.idp_id.map(str::to_owned),
                 common_name: None,
                 iss: d.origin.clone(),
                 iat: now,
-                exp: now + duration as i64,
+                exp,
                 token_type: "app".into(),
             };
             let jwt = match crate::access::sign_jwt(&key, &claims) {
                 Ok(t) => t,
                 Err(e) => return ApiError::from(e).into_response(),
             };
+            let (device_os, device_browser, device_type) =
+                crate::access::parse_user_agent(user_agent.as_deref());
+            let _ = d
+                .api
+                .db
+                .create_access_session(&selvedge_store::access::NewAccessSessionInput {
+                    id: sid,
+                    account_id: app.account_id.clone(),
+                    app_id: app.id.clone(),
+                    app_name: app.name.clone(),
+                    app_domain: app.domain.clone(),
+                    user_email: actor.email.unwrap_or(actor.sub).to_owned(),
+                    user_name: actor.name.map(str::to_owned),
+                    user_sub: actor.sub.to_owned(),
+                    idp_id: actor.idp_id.map(str::to_owned),
+                    idp_name: actor.idp_name.map(str::to_owned),
+                    client_ip: client_ip.clone(),
+                    country: None,
+                    user_agent,
+                    device_os,
+                    device_browser,
+                    device_type,
+                    expires_at_unix: exp,
+                })
+                .await;
             let mut rel = redirect_url.path().to_owned();
             if let Some(qs) = redirect_url.query() {
                 rel.push('?');
@@ -647,20 +700,20 @@ async fn issue_access_redirect(
                     domain: app.domain.clone(),
                     event_type: "login".into(),
                     outcome: "allow".into(),
-                    user_email: email.map(str::to_owned),
-                    idp_id: idp_id.map(str::to_owned),
+                    user_email: actor.email.map(str::to_owned),
+                    idp_id: actor.idp_id.map(str::to_owned),
                     service_token_id: None,
                     policy_name: Some(policy_name.clone()),
-                    client_ip: None,
+                    client_ip: client_ip.clone(),
                     country: None,
                 }])
                 .await;
             tracing::info!(
                 app = %app.id,
                 domain = %app.domain,
-                user = %sub,
-                email,
-                idp_id,
+                user = %actor.sub,
+                email = actor.email,
+                idp_id = actor.idp_id,
                 "access login granted"
             );
             ([(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"))], Redirect::to(&cb))
@@ -677,28 +730,28 @@ async fn issue_access_redirect(
                     domain: app.domain.clone(),
                     event_type: "login".into(),
                     outcome: "deny".into(),
-                    user_email: email.map(str::to_owned),
-                    idp_id: idp_id.map(str::to_owned),
+                    user_email: actor.email.map(str::to_owned),
+                    idp_id: actor.idp_id.map(str::to_owned),
                     service_token_id: None,
                     policy_name,
-                    client_ip: None,
+                    client_ip,
                     country: None,
                 }])
                 .await;
             tracing::info!(
                 app = %app.id,
                 domain = %app.domain,
-                user = %sub,
-                email,
-                idp_id,
+                user = %actor.sub,
+                email = actor.email,
+                idp_id = actor.idp_id,
                 %reason,
                 "access login denied"
             );
-            access_denied_page(&app.name, email, &reason)
+            access_denied_page(&app.name, actor.email, &reason)
         }
         crate::access::EvalOutcome::Unauthenticated
         | crate::access::EvalOutcome::AllowServiceToken { .. } => {
-            access_denied_page(&app.name, email, "Access policy denied this request.")
+            access_denied_page(&app.name, actor.email, "Access policy denied this request.")
         }
     }
 }
@@ -805,14 +858,20 @@ async fn continue_platform_access_login(
             "OpenID Connect single sign-on is not configured on this platform.",
         );
     };
+    let idp_name = d.oidc.as_ref().map(|p| p.cfg.name.as_str()).or(Some("Platform SSO"));
     issue_access_redirect(
         d,
+        headers,
         app,
         redirect_url,
-        &user.id,
-        user.email.as_deref(),
-        &user.groups,
-        Some("platform"),
+        AccessLoginActor {
+            sub: &user.id,
+            email: user.email.as_deref(),
+            name: user.name.as_deref(),
+            groups: &user.groups,
+            idp_id: Some("platform"),
+            idp_name,
+        },
     )
     .await
 }
@@ -961,12 +1020,17 @@ async fn finish_access_idp_callback(d: &Dash, headers: &HeaderMap, q: &CallbackQ
     let sub = format!("{}:{}", idp.provider.id, idp_user.subject);
     issue_access_redirect(
         d,
+        headers,
         &app,
         &redirect_url,
-        &sub,
-        idp_user.email.as_deref(),
-        &idp_user.groups,
-        Some(&idp.provider.id),
+        AccessLoginActor {
+            sub: &sub,
+            email: idp_user.email.as_deref(),
+            name: idp_user.name.as_deref(),
+            groups: &idp_user.groups,
+            idp_id: Some(&idp.provider.id),
+            idp_name: Some(&idp.provider.name),
+        },
     )
     .await
 }

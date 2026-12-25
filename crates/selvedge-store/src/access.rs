@@ -223,6 +223,8 @@ pub struct AccessApp {
     pub name: String,
     #[serde(rename = "type", default = "default_app_type")]
     pub app_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_resource_id: Option<String>,
     pub domain: String,
     #[serde(default)]
     pub self_hosted_domains: Vec<String>,
@@ -333,6 +335,154 @@ pub struct AccessAuthLogInput {
     pub country: Option<String>,
 }
 
+/// An AI Gateway protected path owned by an account (`<ai_gateway_host>/v1/<account>/<gw>`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnedAiGatewayDomain {
+    pub id: String,
+    pub domain: String,
+}
+
+/// All domains and hostname suffixes owned by a tenant account that may be
+/// protected with Selvedge Access applications.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccountOwnedDomains {
+    /// `<subdomain>.<workers_dev_zone>` when both are configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workers_dev_suffix: Option<String>,
+    /// Concrete `<script>.<subdomain>.<workers_dev_zone>` hostnames.
+    #[serde(default)]
+    pub worker_hosts: Vec<String>,
+    /// DNS zones assigned to this account (allows root and any subdomain).
+    #[serde(default)]
+    pub zones: Vec<String>,
+    /// Worker custom domains and R2 custom domains bound to this account.
+    #[serde(default)]
+    pub custom_domains: Vec<String>,
+    /// Public R2 dev URLs (`pub-<id>.<r2_dev_zone>`) belonging to this account.
+    #[serde(default)]
+    pub r2_dev_hosts: Vec<String>,
+    /// AI Gateway paths (`<ai_gateway_host>/v1/<account_id>/<gateway_id>`).
+    #[serde(default)]
+    pub ai_gateways: Vec<OwnedAiGatewayDomain>,
+}
+
+impl AccountOwnedDomains {
+    /// Returns `true` if `normalized_domain` (`host` or `host/path`) falls
+    /// strictly within the hostnames or paths owned by this account.
+    pub fn owns_domain(&self, normalized_domain: &str) -> bool {
+        let (host, path) = split_domain(normalized_domain);
+        let host = host.to_ascii_lowercase();
+        if host.is_empty() {
+            return false;
+        }
+        // 1. Account's workers.dev subdomain (`*.<subdomain>.<workers_dev_zone>`)
+        if let Some(suffix) = self.workers_dev_suffix.as_deref() {
+            let suffix = suffix.to_ascii_lowercase();
+            if host.len() > suffix.len() + 1
+                && host.ends_with(&suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+            {
+                return true;
+            }
+        }
+        // 2. Account DNS zones (`zone` or `*.zone`)
+        for z in &self.zones {
+            let z = z.to_ascii_lowercase();
+            if host == z
+                || (host.len() > z.len() + 1
+                    && host.ends_with(&z)
+                    && host.as_bytes()[host.len() - z.len() - 1] == b'.')
+            {
+                return true;
+            }
+        }
+        // 3. Account custom domains (Worker custom domains & R2 custom domains) & R2 dev hosts
+        if self.custom_domains.iter().any(|d| d.eq_ignore_ascii_case(&host))
+            || self.r2_dev_hosts.iter().any(|d| d.eq_ignore_ascii_case(&host))
+        {
+            return true;
+        }
+        // 4. Account's own AI Gateway paths (`<ai_gateway_host>/v1/<account>/<gw>[/...]`).
+        // Never allow bare `<ai_gateway_host>` or another account's `/v1/<other>/...`.
+        for gw in &self.ai_gateways {
+            let (gw_host, gw_path) = split_domain(&gw.domain);
+            if host.eq_ignore_ascii_case(gw_host)
+                && let (Some(req_path), Some(prefix)) = (path, gw_path)
+                && (req_path == prefix
+                    || (req_path.len() > prefix.len()
+                        && req_path.starts_with(prefix)
+                        && req_path.as_bytes()[prefix.len()] == b'/'))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Active or historical Access user session with device metadata (Cloudflare One Users).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessSession {
+    pub id: String,
+    pub account_id: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub app_domain: String,
+    pub user_email: String,
+    pub user_name: Option<String>,
+    pub user_sub: String,
+    pub idp_id: Option<String>,
+    pub idp_name: Option<String>,
+    pub client_ip: Option<String>,
+    pub country: Option<String>,
+    pub user_agent: Option<String>,
+    pub device_os: String,
+    pub device_browser: String,
+    pub device_type: String,
+    pub created_at: String,
+    pub last_seen_at: String,
+    pub expires_at: String,
+    pub revoked_at: Option<String>,
+    pub revoked_by: Option<String>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAccessSessionInput {
+    pub id: String,
+    pub account_id: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub app_domain: String,
+    pub user_email: String,
+    pub user_name: Option<String>,
+    pub user_sub: String,
+    pub idp_id: Option<String>,
+    pub idp_name: Option<String>,
+    pub client_ip: Option<String>,
+    pub country: Option<String>,
+    pub user_agent: Option<String>,
+    pub device_os: String,
+    pub device_browser: String,
+    pub device_type: String,
+    pub expires_at_unix: i64,
+}
+
+/// Aggregated Access user identity summary (Cloudflare One Users directory).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessUserSummary {
+    pub email: String,
+    pub name: Option<String>,
+    pub idp_name: Option<String>,
+    pub active_sessions: i64,
+    pub total_sessions: i64,
+    pub device_count: i64,
+    pub last_seen_at: String,
+    pub last_ip: Option<String>,
+    pub last_country: Option<String>,
+    pub apps_accessed: Vec<String>,
+}
+
 /// Normalizes and validates an Access application `domain` (`host` or `host/path`).
 /// Strips optional `http(s)://` scheme and trailing slashes, lowercases host.
 pub fn normalize_domain(raw: &str) -> Result<String> {
@@ -410,6 +560,8 @@ fn normalize_domains_list(primary: &str, extras: &[String]) -> Result<(String, V
 
 pub struct AppInput<'a> {
     pub name: &'a str,
+    pub app_type: &'a str,
+    pub managed_resource_id: Option<&'a str>,
     pub domain: &'a str,
     pub self_hosted_domains: &'a [String],
     pub session_duration: i32,
@@ -451,10 +603,10 @@ pub struct IdpInput<'a> {
     pub enabled: bool,
 }
 
-const APP_SELECT: &str = "id, account_id, name, app_type, domain, self_hosted_domains, aud, \
-    session_duration, enabled, allowed_idps, auto_redirect_to_identity, \
-    http_only_cookie_attribute, same_site_cookie_attribute, app_launcher_visible, \
-    created_at, updated_at";
+const APP_SELECT: &str = "id, account_id, name, app_type, managed_resource_id, domain, \
+    self_hosted_domains, aud, session_duration, enabled, allowed_idps, \
+    auto_redirect_to_identity, http_only_cookie_attribute, same_site_cookie_attribute, \
+    app_launcher_visible, created_at, updated_at";
 
 impl Db {
     // ---- Signing keys ----
@@ -644,14 +796,16 @@ impl Db {
         let tx = client.transaction().await?;
         tx.execute(
             "INSERT INTO access_apps (
-                id, account_id, name, domain, self_hosted_domains, aud, session_duration, enabled,
-                allowed_idps, auto_redirect_to_identity, http_only_cookie_attribute,
-                same_site_cookie_attribute, app_launcher_visible
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                id, account_id, name, app_type, managed_resource_id, domain, self_hosted_domains,
+                aud, session_duration, enabled, allowed_idps, auto_redirect_to_identity,
+                http_only_cookie_attribute, same_site_cookie_attribute, app_launcher_visible
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
             &[
                 &id,
                 &account.as_str(),
                 &input.name,
+                &input.app_type,
+                &input.managed_resource_id,
                 &domain,
                 &extras_json,
                 &aud,
@@ -687,15 +841,18 @@ impl Db {
         let n = tx
             .execute(
                 "UPDATE access_apps
-                 SET name = $3, domain = $4, self_hosted_domains = $5, session_duration = $6,
-                     enabled = $7, allowed_idps = $8, auto_redirect_to_identity = $9,
-                     http_only_cookie_attribute = $10, same_site_cookie_attribute = $11,
-                     app_launcher_visible = $12, updated_at = now()
+                 SET name = $3, app_type = $4, managed_resource_id = $5, domain = $6,
+                     self_hosted_domains = $7, session_duration = $8, enabled = $9,
+                     allowed_idps = $10, auto_redirect_to_identity = $11,
+                     http_only_cookie_attribute = $12, same_site_cookie_attribute = $13,
+                     app_launcher_visible = $14, updated_at = now()
                  WHERE account_id = $1 AND id = $2",
                 &[
                     &account.as_str(),
                     &app_id,
                     &input.name,
+                    &input.app_type,
+                    &input.managed_resource_id,
                     &domain,
                     &extras_json,
                     &duration,
@@ -727,6 +884,353 @@ impl Db {
             )
             .await?;
         Ok(n > 0)
+    }
+
+    /// Finds a managed Access application (e.g. `app_type = 'ai_gateway'`) by its
+    /// owning resource ID within the account.
+    pub async fn find_managed_access_app(
+        &self,
+        account: &AccountId,
+        app_type: &str,
+        managed_resource_id: &str,
+    ) -> Result<Option<AccessApp>> {
+        let client = self.client().await?;
+        let app_rows = client
+            .query(
+                &format!(
+                    "SELECT {APP_SELECT} FROM access_apps
+                     WHERE account_id = $1 AND app_type = $2 AND managed_resource_id = $3
+                     LIMIT 1"
+                ),
+                &[&account.as_str(), &app_type, &managed_resource_id],
+            )
+            .await?;
+        if app_rows.is_empty() {
+            return Ok(None);
+        }
+        let app_id: String = app_rows[0].get(0);
+        let policy_rows = client
+            .query(
+                "SELECT p.id, p.account_id, ap.app_id, p.name, p.decision, ap.precedence,
+                        p.session_duration, p.include, p.exclude, p.require, p.created_at, p.updated_at
+                 FROM access_app_policies ap
+                 JOIN access_policies p ON p.id = ap.policy_id
+                 WHERE ap.app_id = $1
+                 ORDER BY ap.precedence ASC, p.created_at ASC",
+                &[&app_id],
+            )
+            .await?;
+        Ok(assemble_apps(app_rows, policy_rows)?.into_iter().next())
+    }
+
+    /// Collects all hostnames, DNS zones, Worker/R2 domains, and AI Gateway
+    /// endpoints owned by `account`.
+    pub async fn list_account_owned_domains(
+        &self,
+        account: &AccountId,
+        workers_dev_zone: Option<&str>,
+        r2_dev_zone: Option<&str>,
+        ai_gateway_host: Option<&str>,
+    ) -> Result<AccountOwnedDomains> {
+        let client = self.client().await?;
+        let acct = account.as_str();
+        let mut out = AccountOwnedDomains::default();
+
+        if let Some(zone) = workers_dev_zone.map(str::trim).filter(|z| !z.is_empty()) {
+            let sub_row = client.query_opt("SELECT subdomain FROM accounts WHERE id = $1", &[&acct]).await?;
+            if let Some(sub) = sub_row.and_then(|r| r.get::<_, Option<String>>(0)).filter(|s| !s.is_empty()) {
+                let suffix = format!("{}.{}", sub.to_ascii_lowercase(), zone.to_ascii_lowercase());
+                let scripts = client
+                    .query(
+                        "SELECT name FROM scripts
+                         WHERE account_id = $1 AND workers_dev = TRUE
+                         ORDER BY name ASC",
+                        &[&acct],
+                    )
+                    .await?;
+                out.worker_hosts =
+                    scripts.into_iter().map(|r| format!("{}.{suffix}", r.get::<_, String>(0))).collect();
+                out.workers_dev_suffix = Some(suffix);
+            }
+        }
+
+        let zone_rows =
+            client.query("SELECT name FROM zones WHERE account_id = $1 ORDER BY name ASC", &[&acct]).await?;
+        out.zones = zone_rows.into_iter().map(|r| r.get::<_, String>(0).to_ascii_lowercase()).collect();
+
+        let mut custom_set = std::collections::BTreeSet::new();
+        let wd_rows = client
+            .query(
+                "SELECT hostname FROM worker_domains WHERE account_id = $1 ORDER BY hostname ASC",
+                &[&acct],
+            )
+            .await?;
+        for r in wd_rows {
+            custom_set.insert(r.get::<_, String>(0).to_ascii_lowercase());
+        }
+        let r2_cd_rows = client
+            .query(
+                "SELECT c.domain FROM r2_custom_domains c
+                 JOIN zones z ON z.id = c.zone_id
+                 WHERE z.account_id = $1
+                 ORDER BY c.domain ASC",
+                &[&acct],
+            )
+            .await?;
+        for r in r2_cd_rows {
+            custom_set.insert(r.get::<_, String>(0).to_ascii_lowercase());
+        }
+        out.custom_domains = custom_set.into_iter().collect();
+
+        if let Some(r2z) = r2_dev_zone.map(str::trim).filter(|z| !z.is_empty()) {
+            let r2_dev_rows = client
+                .query(
+                    "SELECT dev_url_id FROM r2_buckets
+                     WHERE account_id = $1 AND dev_url_enabled = TRUE AND dev_url_id IS NOT NULL
+                     ORDER BY name ASC",
+                    &[&acct],
+                )
+                .await?;
+            let r2z_lower = r2z.to_ascii_lowercase();
+            out.r2_dev_hosts = r2_dev_rows
+                .into_iter()
+                .map(|r| format!("pub-{}.{r2z_lower}", r.get::<_, String>(0)))
+                .collect();
+        }
+
+        if let Some(aig_host) = ai_gateway_host.map(str::trim).filter(|h| !h.is_empty()) {
+            let gw_rows = client
+                .query("SELECT id FROM ai_gateways WHERE account_id = $1 ORDER BY id ASC", &[&acct])
+                .await?;
+            let host_lower = aig_host.to_ascii_lowercase();
+            out.ai_gateways = gw_rows
+                .into_iter()
+                .map(|r| {
+                    let id: String = r.get(0);
+                    let domain = format!("{host_lower}/v1/{acct}/{id}");
+                    OwnedAiGatewayDomain { id, domain }
+                })
+                .collect();
+        }
+
+        Ok(out)
+    }
+
+    /// Checks whether another Access application already claims `normalized_domain`
+    /// as its primary `domain` or one of its `self_hosted_domains`.
+    pub async fn access_domain_conflict(
+        &self,
+        normalized_domain: &str,
+        exclude_app_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT id FROM access_apps
+                 WHERE (domain = $1 OR self_hosted_domains ? $1)
+                   AND ($2::text IS NULL OR id <> $2)
+                 LIMIT 1",
+                &[&normalized_domain, &exclude_app_id],
+            )
+            .await?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
+    // ---- Cloudflare One Users & Active Sessions ----
+
+    pub async fn create_access_session(&self, input: &NewAccessSessionInput) -> Result<()> {
+        let client = self.client().await?;
+        let expires_at = UNIX_EPOCH + std::time::Duration::from_secs(input.expires_at_unix.max(0) as u64);
+        client
+            .execute(
+                "INSERT INTO access_sessions (
+                    id, account_id, app_id, app_name, app_domain, user_email, user_name, user_sub,
+                    idp_id, idp_name, client_ip, country, user_agent, device_os, device_browser,
+                    device_type, expires_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+                 ON CONFLICT (id) DO NOTHING",
+                &[
+                    &input.id,
+                    &input.account_id,
+                    &input.app_id,
+                    &input.app_name,
+                    &input.app_domain,
+                    &input.user_email,
+                    &input.user_name,
+                    &input.user_sub,
+                    &input.idp_id,
+                    &input.idp_name,
+                    &input.client_ip,
+                    &input.country,
+                    &input.user_agent,
+                    &input.device_os,
+                    &input.device_browser,
+                    &input.device_type,
+                    &expires_at,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Returns all unexpired revoked session IDs so gateways reject revoked JWTs immediately.
+    pub async fn list_active_revoked_access_sessions(&self) -> Result<Vec<String>> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id FROM access_sessions
+                 WHERE revoked_at IS NOT NULL AND expires_at > now()
+                 ORDER BY revoked_at DESC
+                 LIMIT 50000",
+                &[],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
+    pub async fn list_access_users(
+        &self,
+        account: &AccountId,
+        search: Option<&str>,
+    ) -> Result<Vec<AccessUserSummary>> {
+        let client = self.client().await?;
+        let pattern = search.map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("%{s}%"));
+        let rows = client
+            .query(
+                "SELECT
+                    s.user_email,
+                    MAX(s.user_name) AS user_name,
+                    MAX(s.idp_name) AS idp_name,
+                    COUNT(*) FILTER (WHERE s.revoked_at IS NULL AND s.expires_at > now())::int8 AS active_sessions,
+                    COUNT(*)::int8 AS total_sessions,
+                    COUNT(DISTINCT s.device_os || '|' || s.device_browser || '|' || s.device_type)::int8 AS device_count,
+                    MAX(s.last_seen_at) AS last_seen_at,
+                    (ARRAY_AGG(s.client_ip ORDER BY s.last_seen_at DESC) FILTER (WHERE s.client_ip IS NOT NULL))[1] AS last_ip,
+                    (ARRAY_AGG(s.country ORDER BY s.last_seen_at DESC) FILTER (WHERE s.country IS NOT NULL))[1] AS last_country,
+                    COALESCE(ARRAY_REMOVE(ARRAY_AGG(DISTINCT NULLIF(s.app_name, '')), NULL), ARRAY[]::text[]) AS apps_accessed
+                 FROM access_sessions s
+                 WHERE s.account_id = $1
+                   AND ($2::text IS NULL OR s.user_email ILIKE $2 OR COALESCE(s.user_name, '') ILIKE $2)
+                 GROUP BY s.user_email
+                 ORDER BY MAX(s.last_seen_at) DESC
+                 LIMIT 200",
+                &[&account.as_str(), &pattern],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AccessUserSummary {
+                email: r.get(0),
+                name: r.get(1),
+                idp_name: r.get(2),
+                active_sessions: r.get(3),
+                total_sessions: r.get(4),
+                device_count: r.get(5),
+                last_seen_at: rfc3339(r.get(6)),
+                last_ip: r.get(7),
+                last_country: r.get(8),
+                apps_accessed: r.get(9),
+            })
+            .collect())
+    }
+
+    pub async fn list_access_sessions(
+        &self,
+        account: &AccountId,
+        email: Option<&str>,
+        app_id: Option<&str>,
+        active_only: bool,
+        limit: i64,
+    ) -> Result<Vec<AccessSession>> {
+        let limit = limit.clamp(1, 200);
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, account_id, app_id, app_name, app_domain, user_email, user_name,
+                        user_sub, idp_id, idp_name, client_ip, country, user_agent, device_os,
+                        device_browser, device_type, created_at, last_seen_at, expires_at,
+                        revoked_at, revoked_by,
+                        (revoked_at IS NULL AND expires_at > now()) AS active
+                 FROM access_sessions
+                 WHERE account_id = $1
+                   AND ($2::text IS NULL OR lower(user_email) = lower($2))
+                   AND ($3::text IS NULL OR app_id = $3)
+                   AND (NOT $4::bool OR (revoked_at IS NULL AND expires_at > now()))
+                 ORDER BY created_at DESC
+                 LIMIT $5",
+                &[&account.as_str(), &email, &app_id, &active_only, &limit],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let revoked_at: Option<SystemTime> = r.get(19);
+                AccessSession {
+                    id: r.get(0),
+                    account_id: r.get(1),
+                    app_id: r.get(2),
+                    app_name: r.get(3),
+                    app_domain: r.get(4),
+                    user_email: r.get(5),
+                    user_name: r.get(6),
+                    user_sub: r.get(7),
+                    idp_id: r.get(8),
+                    idp_name: r.get(9),
+                    client_ip: r.get(10),
+                    country: r.get(11),
+                    user_agent: r.get(12),
+                    device_os: r.get(13),
+                    device_browser: r.get(14),
+                    device_type: r.get(15),
+                    created_at: rfc3339(r.get(16)),
+                    last_seen_at: rfc3339(r.get(17)),
+                    expires_at: rfc3339(r.get(18)),
+                    revoked_at: revoked_at.map(rfc3339),
+                    revoked_by: r.get(20),
+                    active: r.get(21),
+                }
+            })
+            .collect())
+    }
+
+    pub async fn revoke_access_session(
+        &self,
+        account: &AccountId,
+        session_id: &str,
+        revoked_by: Option<&str>,
+    ) -> Result<bool> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "UPDATE access_sessions
+                 SET revoked_at = COALESCE(revoked_at, now()),
+                     revoked_by = COALESCE(revoked_by, $3)
+                 WHERE account_id = $1 AND id = $2",
+                &[&account.as_str(), &session_id, &revoked_by],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    pub async fn revoke_user_access_sessions(
+        &self,
+        account: &AccountId,
+        email: &str,
+        revoked_by: Option<&str>,
+    ) -> Result<u64> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "UPDATE access_sessions
+                 SET revoked_at = now(), revoked_by = $3
+                 WHERE account_id = $1
+                   AND lower(user_email) = lower($2)
+                   AND revoked_at IS NULL
+                   AND expires_at > now()",
+                &[&account.as_str(), &email, &revoked_by],
+            )
+            .await?;
+        Ok(n)
     }
 
     // ---- Reusable Account-Level Policies (RFC 0009) ----
@@ -1434,6 +1938,7 @@ impl Db {
         account: &AccountId,
         app_id: Option<&str>,
         outcome: Option<&str>,
+        email: Option<&str>,
         limit: i64,
     ) -> Result<Vec<AccessAuthLog>> {
         let limit = limit.clamp(1, 200);
@@ -1446,9 +1951,10 @@ impl Db {
                  WHERE account_id = $1
                    AND ($2::text IS NULL OR app_id = $2)
                    AND ($3::text IS NULL OR outcome = $3)
+                   AND ($4::text IS NULL OR lower(user_email) = lower($4))
                  ORDER BY created_at DESC, id DESC
-                 LIMIT $4",
-                &[&account.as_str(), &app_id, &outcome, &limit],
+                 LIMIT $5",
+                &[&account.as_str(), &app_id, &outcome, &email, &limit],
             )
             .await?;
         Ok(rows
@@ -1587,26 +2093,27 @@ fn assemble_apps(
     for r in app_rows {
         let id: String = r.get(0);
         let policies = by_app.remove(&id).unwrap_or_default();
-        let self_hosted_domains: Vec<String> = serde_json::from_value(r.get(5))?;
-        let allowed_idps: Vec<String> = serde_json::from_value(r.get(9))?;
+        let self_hosted_domains: Vec<String> = serde_json::from_value(r.get(6))?;
+        let allowed_idps: Vec<String> = serde_json::from_value(r.get(10))?;
         out.push(AccessApp {
             id,
             account_id: r.get(1),
             name: r.get(2),
             app_type: r.get(3),
-            domain: r.get(4),
+            managed_resource_id: r.get(4),
+            domain: r.get(5),
             self_hosted_domains,
-            aud: r.get(6),
-            session_duration: r.get(7),
-            enabled: r.get(8),
+            aud: r.get(7),
+            session_duration: r.get(8),
+            enabled: r.get(9),
             allowed_idps,
-            auto_redirect_to_identity: r.get(10),
-            http_only_cookie_attribute: r.get(11),
-            same_site_cookie_attribute: r.get(12),
-            app_launcher_visible: r.get(13),
+            auto_redirect_to_identity: r.get(11),
+            http_only_cookie_attribute: r.get(12),
+            same_site_cookie_attribute: r.get(13),
+            app_launcher_visible: r.get(14),
             policies,
-            created_at: rfc3339(r.get(14)),
-            updated_at: rfc3339(r.get(15)),
+            created_at: rfc3339(r.get(15)),
+            updated_at: rfc3339(r.get(16)),
         });
     }
     Ok(out)
@@ -1636,5 +2143,37 @@ mod tests {
             assert_eq!(IdpType::parse(t.as_str()).unwrap(), t);
         }
         assert!(IdpType::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn owned_domain_check_enforces_account_boundaries() {
+        let owned = AccountOwnedDomains {
+            workers_dev_suffix: Some("alice.workers.test".into()),
+            worker_hosts: vec!["app.alice.workers.test".into()],
+            zones: vec!["acme.example".into()],
+            custom_domains: vec!["api.partner.io".into()],
+            r2_dev_hosts: vec!["pub-123.r2.test".into()],
+            ai_gateways: vec![OwnedAiGatewayDomain {
+                id: "default".into(),
+                domain: "ai.selvedge.test/v1/acct-a/default".into(),
+            }],
+        };
+        assert!(owned.owns_domain("app.alice.workers.test"));
+        assert!(owned.owns_domain("app.alice.workers.test/admin"));
+        assert!(owned.owns_domain("acme.example"));
+        assert!(owned.owns_domain("sub.acme.example/v1"));
+        assert!(owned.owns_domain("api.partner.io"));
+        assert!(owned.owns_domain("pub-123.r2.test"));
+        assert!(owned.owns_domain("ai.selvedge.test/v1/acct-a/default"));
+        assert!(owned.owns_domain("ai.selvedge.test/v1/acct-a/default/compat"));
+
+        // Must reject other tenants' subdomains, bare workers.dev, evil suffix, and bare/foreign AI Gateway!
+        assert!(!owned.owns_domain("alice.workers.test"));
+        assert!(!owned.owns_domain("app.bob.workers.test"));
+        assert!(!owned.owns_domain("evilacme.example"));
+        assert!(!owned.owns_domain("ai.selvedge.test"));
+        assert!(!owned.owns_domain("ai.selvedge.test/v1/acct-b/default"));
+        assert!(!owned.owns_domain("ai.selvedge.test/v1/acct-a/default-other"));
+        assert!(!owned.owns_domain("unrelated.com"));
     }
 }

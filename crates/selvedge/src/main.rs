@@ -476,6 +476,15 @@ struct AgentArgs {
     /// Optional direct gateway URL for `env.AI` bindings (RFC 0014; defaults to API mTLS relay).
     #[arg(long, env = "SELVEDGE_AI_GATEWAY_URL")]
     ai_gateway_url: Option<String>,
+    /// Dedicated AI Gateway hostname (e.g. `ai.example.com`). Automatically
+    /// allowlisted for tenant `fetch()` outbound calls.
+    #[arg(long, env = "SELVEDGE_AI_GATEWAY_HOST")]
+    ai_gateway_host: Option<String>,
+    /// Comma-separated or repeatable domain patterns (`llm.corp.internal`,
+    /// `*.corp.internal`) allowed for tenant `fetch()` even if they resolve to
+    /// private/local IPs.
+    #[arg(long = "outbound-allow-domain", env = "SELVEDGE_OUTBOUND_ALLOW_DOMAINS", value_delimiter = ',')]
+    outbound_allow_domains: Vec<String>,
     /// The data service, host:port.
     #[arg(long, env = "SELVEDGE_DATA_ADDR", default_value = "127.0.0.1:8788")]
     data_addr: String,
@@ -609,6 +618,11 @@ struct AllArgs {
     /// Idle read timeout in seconds between SSE chunks for upstream LLMs (RFC 0014).
     #[arg(long, env = "SELVEDGE_AI_GATEWAY_IDLE_READ_TIMEOUT", default_value_t = 120)]
     ai_gateway_idle_read_timeout: u64,
+    /// Comma-separated or repeatable domain patterns (`llm.corp.internal`,
+    /// `*.corp.internal`) allowed for tenant `fetch()` even if they resolve to
+    /// private/local IPs.
+    #[arg(long = "outbound-allow-domain", env = "SELVEDGE_OUTBOUND_ALLOW_DOMAINS", value_delimiter = ',')]
+    outbound_allow_domains: Vec<String>,
     /// Trust X-Forwarded-For/-Proto from a reverse proxy (e.g. Caddy / Nginx) in front.
     #[arg(long, env = "SELVEDGE_TRUST_FORWARDED")]
     trust_forwarded: bool,
@@ -965,6 +979,13 @@ fn agent_config(a: &AgentArgs) -> Result<AgentConfig> {
         listen: a.listen,
         api_url: a.api_url.trim_end_matches('/').to_owned(),
         ai_gateway_url: a.ai_gateway_url.as_ref().map(|u| u.trim_end_matches('/').to_owned()),
+        ai_gateway_host: a
+            .ai_gateway_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned),
+        outbound_allow_domains: a.outbound_allow_domains.clone(),
         data_addr: a.data_addr.clone(),
         internal_token: a.internal.internal_token.clone(),
         workerd: a.workerd.clone(),
@@ -1424,6 +1445,8 @@ async fn run_all(mut args: AllArgs) -> Result<()> {
         listen: args.agent_listen,
         api_url: api_url.clone(),
         ai_gateway_url: Some(format!("http://{}", loopback(args.gateway_listen))),
+        ai_gateway_host: args.api.ai_gateway_host.clone(),
+        outbound_allow_domains: args.outbound_allow_domains,
         data_addr: loopback(args.data_listen).to_string(),
         workerd: args.workerd,
         state_dir: args.state_dir,

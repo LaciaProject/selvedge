@@ -285,18 +285,6 @@ async fn delete_object(
     Ok(ok(Value::Null))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn bucket_names() {
-        assert!(super::valid_bucket_name("my-bucket-1"));
-        assert!(!super::valid_bucket_name("ab"));
-        assert!(!super::valid_bucket_name("-ab"));
-        assert!(!super::valid_bucket_name("My-Bucket"));
-        assert_eq!(&super::iso(std::time::UNIX_EPOCH)[..19], "1970-01-01T00:00:00");
-    }
-}
-
 // ---- public access: the r2.dev-style URL and custom domains ----
 
 fn dev_url_json(state: &State, bucket: &str, url: &selvedge_store::r2public::DevUrl) -> Value {
@@ -545,4 +533,16 @@ async fn delete_cors(
     let bucket_id = bucket_id(&state, &id, &bucket).await?;
     state.db.set_r2_cors(&bucket_id, &json!([])).await?;
     Ok(ok(Value::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bucket_names() {
+        assert!(super::valid_bucket_name("my-bucket-1"));
+        assert!(!super::valid_bucket_name("ab"));
+        assert!(!super::valid_bucket_name("-ab"));
+        assert!(!super::valid_bucket_name("My-Bucket"));
+        assert_eq!(&super::iso(std::time::UNIX_EPOCH)[..19], "1970-01-01T00:00:00");
+    }
 }
